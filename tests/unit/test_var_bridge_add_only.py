@@ -224,7 +224,11 @@ def test_variable_bridge_nominal_good_enough_never_logs_stop_probing(caplog):
         f"expected the good-enough nominal chain to short-circuit at nominal=3, got {hits[0]}"
     )
 
-    stop_hits = [r.getMessage() for r in caplog.records if _VAR_BRIDGE_STOP_RE.search(r.getMessage())]
+    # Substring, not _VAR_BRIDGE_STOP_RE: that regex requires interior=(\d+), so the
+    # pre-fix guard's malformed "interior=?" output slipped straight through it and this
+    # assertion passed vacuously. Matching on the invariant part of the message makes the
+    # test fail if the guard is ever reverted to the count-only form.
+    stop_hits = [r.getMessage() for r in caplog.records if "stopped probing" in r.getMessage()]
     assert not stop_hits, (
         f"nominal was good-enough (single build, nothing failed) -- 'stopped probing' must not "
         f"fire, but got: {stop_hits}"
