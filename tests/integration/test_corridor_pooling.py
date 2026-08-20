@@ -125,10 +125,36 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
         cohesion_mode="narrow", genre_mode="narrow", sonic_mode="narrow", pace_mode="narrow",
     )
 
+    # Fixture recalibration (2026-08-20), required by the re-entry guard below.
+    #
+    # Re-entry needs a segment whose nominal bottleneck is weak but BUILDABLE
+    # (-inf < b < variable_bridge_min_edge) -- that is the only case where
+    # choose_segment_length goes on to try other lengths. At this fixture's stock
+    # 0.30 threshold NO segment qualifies: segment 0's nominal has no path at all,
+    # and segments 1-3 clear 0.30 outright and short-circuit after a single build.
+    #
+    # Segment 0 used to satisfy the guard by accident -- its nominal had no path, so
+    # the old code probed the longer lengths anyway. `variable_bridge_stop_on_no_path`
+    # (production default ON) now correctly declines that provably-useless work, which
+    # left this fixture with zero flexing segments. Raising the threshold moves
+    # segments 1-3 into the weak-but-buildable band and restores GENUINE re-entry
+    # (measured: 3 segments flex, and segment 2 actually lands on 5 instead of 4).
+    #
+    # This tunes WHEN flex triggers; it disables nothing. Both variable_bridge_length
+    # and variable_bridge_stop_on_no_path stay at their production defaults, so the
+    # membership recheck still runs against real production behaviour -- and segment 0
+    # keeps exercising the stop rule in the very same run.
+    reentry_overrides = {
+        "playlists": {"ds_pipeline": {"pier_bridge": {
+            **CORRIDOR_OVERRIDES["playlists"]["ds_pipeline"]["pier_bridge"],
+            "variable_bridge_min_edge": 0.95,
+        }}}
+    }
+
     with caplog.at_level(logging.INFO, logger="src.playlist.pier_bridge_builder"):
         res = generate_like_gui(
             seeds=SEEDS, ui=ui, length=20, random_seed=0,
-            config_overrides=CORRIDOR_OVERRIDES,
+            config_overrides=reentry_overrides,
         )
 
     # Loaded AFTER generate_like_gui (not before): generate_like_gui's config
