@@ -2790,6 +2790,8 @@ def build_pier_bridge_playlist(
             if _vbl_flexed >= _vbl_max_flex:
                 lo = hi = nominal
 
+            _vbl_builds: list[tuple[int, bool]] = []   # (length, had_path) — logging only
+
             def _build_and_score(length: int) -> tuple[dict[str, Any], float]:
                 r = _build_segment_at(length)
                 ar = r["attempt_result"]
@@ -2799,12 +2801,26 @@ def build_pier_bridge_playlist(
                     b = segment_bottleneck(nodes, _edge_T)[0]
                 else:
                     b = float("-inf")
+                _vbl_builds.append((int(length), bool(p)))
                 return (r, b)
 
+            _vbl_stop = bool(getattr(cfg, "variable_bridge_stop_on_no_path", True))
             chosen_len, _seg_build, _vbl_seg_flexed = choose_segment_length(
                 nominal, lo, hi, _build_and_score,
                 good_enough=_vbl_good, eps=_vbl_eps,
+                stop_on_no_path=_vbl_stop,
             )
+            _vbl_candidates = hi - lo + 1
+            if _vbl_stop and len(_vbl_builds) < _vbl_candidates:
+                _vbl_failed = [ln for ln, ok in _vbl_builds if not ok]
+                logger.info(
+                    "Var-bridge seg %d: no path at interior=%s — stopped probing "
+                    "(built %d of %d candidate lengths, skipped %d)",
+                    seg_idx,
+                    (str(_vbl_failed[0]) if _vbl_failed else "?"),
+                    len(_vbl_builds), _vbl_candidates,
+                    _vbl_candidates - len(_vbl_builds),
+                )
             if _vbl_seg_flexed:
                 _vbl_flexed += 1
             interior_len = int(chosen_len)
