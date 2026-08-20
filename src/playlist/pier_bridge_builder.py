@@ -2453,10 +2453,11 @@ def build_pier_bridge_playlist(
                 widen_stopped_early = True
                 logger.info(
                     "CorridorWiden[seg %d] STOPPED after attempt %d: improvement "
-                    "%.3f < epsilon %.3f — handing to repair stack",
+                    "%.3f < epsilon %.3f — handing to repair stack (last_reason=%s)",
                     seg_idx, attempt,
                     (improvement if improvement is not None else float("-inf")),
                     epsilon,
+                    (best_result or {}).get("last_failure_reason"),
                 )
                 break
 
@@ -2465,10 +2466,11 @@ def build_pier_bridge_playlist(
                 logger.warning(
                     "CorridorWiden[seg %d] EXHAUSTED after %d widen attempt(s) "
                     "(initial width=%.2f, final width=%.2f): best min_edge_T=%s "
-                    "vs floor=%.3f — accepting best-effort path; below-floor "
-                    "reporting + repair stack proceed unchanged.",
+                    "vs floor=%.3f (last_reason=%s) — accepting best-effort path; "
+                    "below-floor reporting + repair stack proceed unchanged.",
                     seg_idx, attempt, float(cfg_base.corridor_width_percentile),
                     width, _best_t_repr, floor,
+                    (best_result or {}).get("last_failure_reason"),
                 )
                 break
             attempt += 1
