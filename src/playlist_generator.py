@@ -287,6 +287,9 @@ def _build_artist_pier_config(
         variable_bridge_min_edge=float(pier.get("variable_bridge_min_edge", 0.30)),
         variable_bridge_epsilon=float(pier.get("variable_bridge_epsilon", 0.02)),
         variable_bridge_max_flex_segments=int(pier.get("variable_bridge_max_flex_segments", 3)),
+        variable_bridge_stop_on_no_path=bool(
+            pier.get("variable_bridge_stop_on_no_path", True)
+        ),
     )
 
 

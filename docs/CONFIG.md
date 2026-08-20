@@ -241,6 +241,7 @@ the dataclass rollback **off** for two of the three:
 | Lever | Key(s) | Shipped value | Dataclass rollback | What it does |
 |---|---|---|---|---|
 | Variable bridge length | `variable_bridge_length` | `true` | `False` | A segment flexes its interior length (deterministic flex cap `variable_bridge_max_flex_segments`, soft total band) to lift the worst edge instead of padding to a rigid count. ~2.5-3x generation cost on a playlist with a weak segment. |
+| No-path probe stop | `variable_bridge_stop_on_no_path` (`bool`) | `true` | `True` | Stops probing longer interior lengths once one returns no path at all — a no-path build is the most expensive kind, and longer lengths are strictly harder to fill. Set `false` to restore exhaustive probing. |
 | Anti-center (SP2) | `seed_character_mode`, `seed_character_strength` | `anti_center`, `2.0` | `"off"`, `0.0` | Demotes bridge-interior candidates that sit closer to the local pool centroid than to their own piers — the direct anti-sag *score*. The alternative `hubness` mode was deleted (weaker, non-scaling); only `off`\|`anti_center` exist now. |
 | Mini-piers (SP3) | `mini_pier_enabled`, `mini_pier_max_interior`, `mini_pier_smoothness_margin` | `true`, `5`, `0.12` | `False`, `5`, `0.12` | Splits an over-long segment by pinning a high-character waypoint as an extra pier — a *structural* guarantee the beam can't sag past it. Fixes the residual sag anti-center alone plateaus on (dreampop 103%→63%). |
 

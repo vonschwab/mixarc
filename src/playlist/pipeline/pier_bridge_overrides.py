@@ -110,6 +110,13 @@ def apply_pier_bridge_overrides(
         pb_cfg = replace(pb_cfg, pace_bridge_floor=float(pb_overrides.get("pace_bridge_floor")))
     if isinstance(pb_overrides.get("variable_bridge_length"), bool):
         pb_cfg = replace(pb_cfg, variable_bridge_length=bool(pb_overrides.get("variable_bridge_length")))
+    if isinstance(pb_overrides.get("variable_bridge_stop_on_no_path"), bool):
+        pb_cfg = replace(
+            pb_cfg,
+            variable_bridge_stop_on_no_path=bool(
+                pb_overrides.get("variable_bridge_stop_on_no_path")
+            ),
+        )
     if isinstance(pb_overrides.get("seed_character_mode"), str):
         pb_cfg = replace(pb_cfg, seed_character_mode=str(pb_overrides.get("seed_character_mode")))
     if isinstance(pb_overrides.get("mini_pier_enabled"), bool):

@@ -332,6 +332,10 @@ playlists:
       # min_edge=only flex a segment whose worst edge is below this; max_flex_segments=
       # deterministic cap on how many segments may flex.
       variable_bridge_length: true
+      # Stop probing longer interior lengths once one returns no path at all.
+      # A no-path build is the most expensive kind, and longer lengths are
+      # strictly harder to fill. Set false to restore exhaustive probing.
+      variable_bridge_stop_on_no_path: true
       # variable_bridge_flex: 2
       # variable_bridge_min_edge: 0.30
       # variable_bridge_max_flex_segments: 3

@@ -389,6 +389,12 @@ class PierBridgeConfig:
     variable_bridge_min_edge: float = 0.30  # only flex a segment whose nominal worst edge is below this
     variable_bridge_epsilon: float = 0.02   # prefer nominal length unless a flex beats it by > eps
     variable_bridge_max_flex_segments: int = 3  # max segments that may actually flex (deterministic cap)
+    # Stop probing interior lengths past one that returned no path. ON by default:
+    # a no-path build is the most expensive kind (the corridor ladder widens
+    # unconditionally to its full attempt budget on hard infeasibility), and
+    # lengths further from the nominal are strictly harder to fill. Set False to
+    # restore exhaustive probing. Spec 2026-07-29.
+    variable_bridge_stop_on_no_path: bool = True
 
     # ── Corridor segment pooling (Phase 1) ──
     # Corridor pooling (a library-wide eligible universe --
