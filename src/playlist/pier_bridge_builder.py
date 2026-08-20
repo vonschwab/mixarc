@@ -2811,13 +2811,12 @@ def build_pier_bridge_playlist(
                 stop_on_no_path=_vbl_stop,
             )
             _vbl_candidates = hi - lo + 1
-            if _vbl_stop and len(_vbl_builds) < _vbl_candidates:
-                _vbl_failed = [ln for ln, ok in _vbl_builds if not ok]
+            _vbl_failed = [ln for ln, ok in _vbl_builds if not ok]
+            if _vbl_stop and _vbl_failed and len(_vbl_builds) < _vbl_candidates:
                 logger.info(
-                    "Var-bridge seg %d: no path at interior=%s — stopped probing "
+                    "Var-bridge seg %d: no path at interior=%d — stopped probing "
                     "(built %d of %d candidate lengths, skipped %d)",
-                    seg_idx,
-                    (str(_vbl_failed[0]) if _vbl_failed else "?"),
+                    seg_idx, _vbl_failed[0],
                     len(_vbl_builds), _vbl_candidates,
                     _vbl_candidates - len(_vbl_builds),
                 )
