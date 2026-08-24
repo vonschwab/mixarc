@@ -324,6 +324,7 @@ medoid per cluster as a pier, instead of picking piers by the legacy heuristic.
 | `energy_slot_lo_pct` / `_hi_pct` | `10.0` / `90.0` | Robust-percentile span for arousal slot targets. |
 | `dedupe_versions` | `true` | Collapse to one canonical version per song before clustering (studio/remaster preferred over live/demo) so duplicate releases don't multiply as seeds. |
 | `medoid_popularity_weight` | `0.0` | Off. Within-slot bias toward Last.fm-popular tracks. |
+| `popular_seeds_mode` | `"off"` | Pier selection from the artist's most-popular tracks: `off` (cluster medoids) / `on` (popularity-weighted) / `fire` (pure hits). Also settable per-CLI-run via `--popular-seeds` (flag overrides this key). **NOTE: the browser GUI sends its own per-request checkbox value and does NOT read this key, so setting it changes CLI runs only.** **NOTE: `popularity_mode: "oops"` forces `"fire"` regardless of this setting** (see `_resolve_popular_seeds_mode`, `playlist_generator.py:193-194`). |
 | `toptracks_min_artist_tracks` | `8` | Minimum local tracks before fetching Last.fm top-tracks for popularity scoring — independent of `enabled`. |
 
 ### `multi_artist`

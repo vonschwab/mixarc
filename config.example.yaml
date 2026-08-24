@@ -225,6 +225,12 @@ playlists:
       # releases don't become seeds. A live cut is kept only if it's the sole version.
       dedupe_versions: true
       medoid_popularity_weight: 0.0    # within-slot bias toward Last.fm-popular tracks; keep < medoid_energy_weight
+      # Pier selection from the artist's most-popular tracks (CLI + config only).
+      # off  = cluster medoids (default)   on = popularity-weighted   fire = pure hits
+      # NOTE: the browser GUI sends its own per-request checkbox value and does NOT
+      # read this key, so setting it changes CLI runs only. NOTE: popularity_mode:
+      # "oops" forces "fire" regardless of this setting.
+      popular_seeds_mode: "off"
       popular_seeds_weight: 1.0   # ON-mode medoid popularity weight (was 0.5)
       popularity_max_age_days: 30      # refetch an artist's top tracks if the cache entry is older
       # Pier bridgeability veto (artist mode; fire piers exempt). A track can
