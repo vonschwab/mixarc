@@ -55,8 +55,9 @@ def choose_segment_length(nominal: int, lo: int, hi: int,
 
     # Walk outward from the nominal in each direction independently, so a failure
     # while walking down can never suppress candidates above the nominal. Order is
-    # irrelevant to the outcome: selection below is order-independent and
-    # build_and_score is side-effect-free.
+    # irrelevant to the outcome: selection below is order-independent, and while
+    # build_and_score is not strictly side-effect-free (the builder's closure
+    # appends to a logging-only ledger), its side effect is order-insensitive.
     if math.isfinite(nom_b) or not stop_on_no_path:
         for step in (1, -1):
             length = nom + step

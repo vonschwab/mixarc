@@ -395,6 +395,15 @@ class PierBridgeConfig:
     # lengths further from the nominal are strictly harder to fill. Set False to
     # restore exhaustive probing. Spec 2026-07-29.
     variable_bridge_stop_on_no_path: bool = True
+    # Corridor-widening budget for PROBE builds (any interior length != the
+    # segment's nominal). The nominal build keeps the full
+    # corridor_widen_attempts. Rationale: on hard infeasibility the widening
+    # ladder widens UNCONDITIONALLY to its full attempt budget (see
+    # _run_corridor_widening_ladder's docstring) -- that is the expensive case,
+    # and a probe pays it for a length that was never going to contribute.
+    # Deterministic, unlike a wall-clock bound, so it is A/B-validatable and can
+    # be the live default. Set == corridor_widen_attempts to disable.
+    variable_bridge_probe_widen_attempts: int = 2
 
     # ── Corridor segment pooling (Phase 1) ──
     # Corridor pooling (a library-wide eligible universe --

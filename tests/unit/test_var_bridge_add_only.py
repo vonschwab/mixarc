@@ -233,3 +233,87 @@ def test_variable_bridge_nominal_good_enough_never_logs_stop_probing(caplog):
         f"nominal was good-enough (single build, nothing failed) -- 'stopped probing' must not "
         f"fire, but got: {stop_hits}"
     )
+
+
+def test_probe_builds_get_reduced_widen_attempts_nominal_does_not(caplog):
+    """The nominal build keeps the full corridor_widen_attempts; probe builds get
+    variable_bridge_probe_widen_attempts. This is where the ~100s cost lives: a
+    no-path build widens unconditionally to its FULL attempt budget, and probes
+    pay that for lengths that were never going to contribute.
+
+    Uses the outlier bundle with corridor_width_percentile=0.0 (keep the whole
+    4-candidate pool): the nominal (4) build is forced to include the outlier
+    and finds a path immediately (bridge_floor=-1.0 means no widening needed at
+    nominal at all -- zero CorridorWiden lines for it). The add-only
+    walk-outward then probes interior=5, which has no path at all (only 4
+    candidates in the pool) -- a genuine probe no-path build, which is exactly
+    the expensive case this knob caps."""
+    cfg = PierBridgeConfig(
+        transition_floor=-1.0,
+        bridge_floor=-1.0,
+        progress_enabled=False,
+        center_transitions=False,
+        collapse_segment_pool_by_artist=False,
+        genre_steering_enabled=False,
+        edge_repair_enabled=False,
+        edge_delete_enabled=False,
+        variable_bridge_length=True,
+        corridor_width_percentile=0.0,
+        corridor_widen_attempts=2,
+        variable_bridge_probe_widen_attempts=1,
+    )
+    bundle = _close_pier_pair_with_outlier_bundle()
+    with caplog.at_level(logging.INFO, logger="src.playlist.pier_bridge_builder"):
+        result = build_pier_bridge_playlist(
+            seed_track_ids=["t0", "t5"],
+            total_tracks=6,
+            bundle=bundle,
+            candidate_pool_indices=[1, 2, 3, 4],
+            cfg=cfg,
+            X_genre_smoothed=bundle.X_genre_smoothed,
+        )
+    assert result.success
+    # The CorridorWiden lines carry the attempt index; a probe must never log a
+    # higher attempt number than the probe cap allows.
+    widen = [r.getMessage() for r in caplog.records if "CorridorWiden[" in r.getMessage()]
+    assert widen, "expected the interior=5 probe to actually widen (and hit no-path)"
+    for line in widen:
+        if "attempt " in line:
+            n = int(line.split("attempt ")[1].split(" ")[0].rstrip(":"))
+            assert n <= 1, f"probe attempt {n} exceeds the probe cap (1): {line}"
+
+
+def test_probe_cap_defaults_leave_skip_log_numbers_unchanged(caplog):
+    """Guard against the cap silently changing the no-path skip accounting: this
+    knob reduces a probe's COST, it must not suppress probes."""
+    def run(probe_attempts):
+        caplog.clear()
+        cfg = PierBridgeConfig(
+            transition_floor=-1.0,
+            bridge_floor=-1.0,
+            progress_enabled=False,
+            center_transitions=False,
+            collapse_segment_pool_by_artist=False,
+            genre_steering_enabled=False,
+            edge_repair_enabled=False,
+            edge_delete_enabled=False,
+            variable_bridge_length=True,
+            corridor_width_percentile=0.0,
+            corridor_widen_attempts=2,
+            variable_bridge_probe_widen_attempts=probe_attempts,
+        )
+        bundle = _close_pier_pair_with_outlier_bundle()
+        with caplog.at_level(logging.INFO, logger="src.playlist.pier_bridge_builder"):
+            build_pier_bridge_playlist(
+                seed_track_ids=["t0", "t5"],
+                total_tracks=6,
+                bundle=bundle,
+                candidate_pool_indices=[1, 2, 3, 4],
+                cfg=cfg,
+                X_genre_smoothed=bundle.X_genre_smoothed,
+            )
+        return [r.getMessage() for r in caplog.records if "stopped probing" in r.getMessage()]
+
+    hits = run(1)
+    assert hits, "expected a genuine 'stopped probing' line for the interior=5 no-path probe"
+    assert run(2) == hits, "probe widen cap must not change WHICH probes are skipped"

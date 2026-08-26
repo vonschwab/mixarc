@@ -2740,8 +2740,19 @@ def build_pier_bridge_playlist(
             # one baseline cfg; the ladder itself handles retrying at wider
             # corridor widths internally.
             if not _deadline_exceeded_at_segment_start:
+                # Probe builds (any length != this segment's nominal) get a smaller
+                # corridor-widening budget than the nominal build. Compare against
+                # segment_lengths[seg_idx] directly, NOT the `nominal` local: that is
+                # assigned below this closure's definition and relying on closure
+                # timing here would be a trap.
+                _probe_cap = max(0, int(getattr(cfg_base, "variable_bridge_probe_widen_attempts", 2)))
+                _is_probe = int(interior_len) != int(segment_lengths[seg_idx])
+                _ladder_cfg = cfg_base
+                if _is_probe and _probe_cap < int(cfg_base.corridor_widen_attempts):
+                    _ladder_cfg = replace(cfg_base, corridor_widen_attempts=_probe_cap)
+
                 _attempt_result = _run_corridor_widening_ladder(
-                    cfg_base=cfg_base,
+                    cfg_base=_ladder_cfg,
                     segment_allow_detours=segment_allow_detours_base,
                     segment_g_targets=_g_targets,
                     segment_g_targets_dense=_g_targets_dense,

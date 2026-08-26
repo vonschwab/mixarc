@@ -193,6 +193,7 @@
   "variable_bridge_length": false,
   "variable_bridge_max_flex_segments": 3,
   "variable_bridge_min_edge": 0.3,
+  "variable_bridge_probe_widen_attempts": 2,
   "variable_bridge_stop_on_no_path": true,
   "weight_bridge": 0.6,
   "weight_end_start": 0.7,
