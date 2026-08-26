@@ -290,9 +290,6 @@ def _build_artist_pier_config(
         variable_bridge_stop_on_no_path=bool(
             pier.get("variable_bridge_stop_on_no_path", True)
         ),
-        variable_bridge_probe_widen_attempts=int(
-            pier.get("variable_bridge_probe_widen_attempts", 2)
-        ),
     )
 
 

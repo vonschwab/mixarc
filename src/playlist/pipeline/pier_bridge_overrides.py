@@ -126,7 +126,6 @@ def apply_pier_bridge_overrides(
     for _k, _cast in (("variable_bridge_flex", int),
                       ("variable_bridge_min_edge", float), ("variable_bridge_epsilon", float),
                       ("variable_bridge_max_flex_segments", int),
-                      ("variable_bridge_probe_widen_attempts", int),
                       # generation_budget_s: the beam's soft deadline. Was never read
                       # from config (only the 60s dataclass default), so the 90s ceiling
                       # was unreachable. Wire it here with the other pier_bridge knobs.

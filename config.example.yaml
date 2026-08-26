@@ -342,10 +342,6 @@ playlists:
       # A no-path build is the most expensive kind, and longer lengths are
       # strictly harder to fill. Set false to restore exhaustive probing.
       variable_bridge_stop_on_no_path: true
-      # Corridor-widening budget for probe builds (interior lengths other than the
-      # segment's nominal). The nominal build keeps corridor_widen_attempts.
-      # Lower = cheaper probes; set equal to corridor_widen_attempts to disable.
-      variable_bridge_probe_widen_attempts: 2
       # variable_bridge_flex: 2
       # variable_bridge_min_edge: 0.30
       # variable_bridge_max_flex_segments: 3
