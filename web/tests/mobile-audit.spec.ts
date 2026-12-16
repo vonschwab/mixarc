@@ -101,6 +101,13 @@ test("mobile audit sweep @ 390x844", async ({ page }) => {
   await shot(page, "03-playlist-generated");
   measurements.push(await measure(page, "playlist-generated"));
 
+  // The Jobs list with a finished playlist in it (date/time, restore, remove).
+  await page.getByTestId("tab-mobile-jobs").tap();
+  await expect(page.getByTestId("job-row").first()).toBeVisible();
+  await shot(page, "03b-tab-jobs-with-playlist");
+  measurements.push(await measure(page, "tab-jobs-with-playlist"));
+  await page.getByTestId("tab-mobile-playlist").tap();
+
   // Center Tools tab, if present in the mobile path
   const tools = page.getByRole("button", { name: /^Tools$/i }).first();
   if (await tools.isVisible().catch(() => false)) {

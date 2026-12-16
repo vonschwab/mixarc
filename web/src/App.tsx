@@ -32,6 +32,7 @@ import { RelaxationNotice } from "./components/RelaxationNotice";
 import { GeneratingIndicator } from "./components/GeneratingIndicator";
 import { defaultPlaylistName, defaultRadioShowName } from "./lib/playlistName";
 import { replacePlaylistTrack } from "./lib/playlistEdit";
+import { createPlaylistSaver, type SaveOutcome } from "./lib/playlistSaver";
 import SetupPage from "./components/SetupPage";
 
 // The last generated playlist, persisted so it survives a page reload.
@@ -44,6 +45,8 @@ function loadStoredPlaylist(): PlaylistOut | null {
     return null;
   }
 }
+
+const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 export default function App() {
   // Setup gate (Task 5): fetched once on mount, alongside the rest of the
@@ -100,6 +103,16 @@ export default function App() {
   const [tab, setTab] = useState<"generate" | "tools">("generate");
   const [busy, setBusy] = useState(false);
   const [playlist, setPlaylist] = useState<PlaylistOut | null>(loadStoredPlaylist);
+  // The playlist on screen, readable the moment an edit is applied (a second edit
+  // must build on the first even before React has re-rendered).
+  const playlistRef = useRef(playlist);
+  playlistRef.current = playlist;
+  // The job whose on-screen edit never reached the server (a failed save). It is
+  // kept in browser storage so a reload still knows the edit is only here.
+  const [unsavedJobId, setUnsavedJobId] = useLocalStorage<string | null>("pg_unsaved_edit", null);
+  const unsavedJobRef = useRef(unsavedJobId);
+  unsavedJobRef.current = unsavedJobId;
+  const [saveProblem, setSaveProblem] = useState<{ jobId: string; message: string } | null>(null);
   const displayedTrackIds = useMemo(() => playlist?.tracks.map((track) => track.rating_key ?? "") ?? [], [playlist]);
   // Persist the current playlist so it survives a reload; clear on reset.
   useEffect(() => {
@@ -122,19 +135,20 @@ export default function App() {
   const [controlsOpen, setControlsOpen] = useState(() => playlist == null);
   const showPlaylist = useCallback((pl: PlaylistOut, jobId: string) => {
     restoreRequest.current++;
+    // Whatever was only on screen is gone now, so there is nothing left to warn about.
+    if (unsavedJobRef.current) setUnsavedJobId(null);
+    setSaveProblem(null);
     setPlaylist({ ...pl, job_id: jobId });
     if (!desktopRef.current) setControlsOpen(false);
-  }, []);
+  }, [setUnsavedJobId]);
   const controlsCollapsed = !isDesktop && !controlsOpen && playlist != null;
   const [logs, setLogs] = useState<string[]>([]);
   const logRequest = useRef(0);
-  const [jobs, setJobs] = useState<JobOut[]>(() => {
-    try {
-      const raw = localStorage.getItem("pg_jobs_history");
-      if (!raw) return [];
-      return (JSON.parse(raw) as Array<Omit<JobOut, "playlist">>).map((j) => ({ ...j, playlist: null }));
-    } catch { return []; }
-  });
+  // The Jobs list is the server's list (live jobs plus saved playlists); nothing is
+  // rebuilt from browser storage, so a removed or cleared entry cannot come back.
+  const [jobs, setJobs] = useState<JobOut[]>([]);
+  const [jobsLoaded, setJobsLoaded] = useState(false);
+  const [jobsFailed, setJobsFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTarget, setMenuTarget] = useState<MenuTarget | null>(null);
@@ -159,60 +173,108 @@ export default function App() {
   const [radioOpen, setRadioOpen] = useState(false);
   const [radioTidalName, setRadioTidalName] = useState<string>();
 
-  // Persist slim job history (no playlist payload) across server restarts.
-  useEffect(() => {
-    try {
-      const slim = jobs.slice(0, 30).map((job) => ({ ...job, playlist: undefined, playlist_summary: undefined }));
-      localStorage.setItem("pg_jobs_history", JSON.stringify(slim));
-    } catch {
-      // Keep the in-memory history when browser storage is unavailable.
-    }
-  }, [jobs]);
-
-  // Merge server jobs into local history; server wins for the same job_id.
-  const refreshJobs = useCallback(() => {
-    api.jobs().then((serverJobs) => {
-      setJobs((prev) => {
-        const byId = new Map(prev.map((j) => [j.job_id, j]));
-        for (const sj of serverJobs) byId.set(sj.job_id, sj);
-        return [...byId.values()]
-          .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0))
-          .slice(0, 30);
-      });
-    }).catch(() => {});
+  const jobsRequest = useRef(0);
+  const adoptJobs = useCallback((serverJobs: JobOut[]) => {
+    setJobs([...serverJobs].sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0)));
+    setJobsLoaded(true);
+    setJobsFailed(false);
   }, []);
-  useEffect(() => { refreshJobs(); }, [refreshJobs]);
+  // Newest request wins, so a slow older answer can never put back a removed row.
+  const refreshJobs = useCallback(() => {
+    const request = ++jobsRequest.current;
+    api.jobs().then((serverJobs) => {
+      if (jobsRequest.current === request) adoptJobs(serverJobs);
+    }).catch(() => {
+      if (jobsRequest.current === request) { setJobsFailed(true); setJobsLoaded(true); }
+    });
+  }, [adoptJobs]);
+  useEffect(() => {
+    // The browser no longer keeps its own copy of the list; drop the one older versions left.
+    try { localStorage.removeItem("pg_jobs_history"); } catch { /* storage unavailable */ }
+    refreshJobs();
+  }, [refreshJobs]);
+
+  // Saves go out one at a time per playlist, the newest edit last (see playlistSaver).
+  const handleSaveSettled = useCallback((jobId: string, outcome: SaveOutcome) => {
+    if (outcome.ok) {
+      if (unsavedJobRef.current === jobId) setUnsavedJobId(null);
+      setSaveProblem((p) => (p?.jobId === jobId ? null : p));
+      refreshJobs();
+      return;
+    }
+    // A save that finishes after the listener moved to another playlist concerns nothing on screen.
+    if (playlistRef.current?.job_id !== jobId) return;
+    setUnsavedJobId(jobId);
+    setSaveProblem({
+      jobId,
+      message: outcome.status === 404
+        ? "This playlist is from before saving was added (or was removed from the list), so your replacement is kept only in this browser."
+        : `Couldn't save your replacement. ${sentence(friendlyError(outcome.error))} It is still on screen, and your next replacement will try saving again.`,
+    });
+  }, [refreshJobs, setUnsavedJobId]);
+  const settledRef = useRef(handleSaveSettled);
+  settledRef.current = handleSaveSettled;
+  const [saver] = useState(() => createPlaylistSaver(
+    (jobId, pl) => api.savePlaylist(jobId, pl),
+    (jobId, outcome) => settledRef.current(jobId, outcome),
+  ));
 
   const handleCancel = useCallback(async (j: JobOut) => {
     try { await api.cancelJob(j.job_id); refreshJobs(); }
     catch (e) { setError(friendlyError(e)); }
   }, [refreshJobs]);
 
-  // Clear finished (and dead-"running") jobs. The server keeps only a genuinely
-  // in-flight job; we then adopt its post-clear list as the truth so client-only
-  // stale entries (a "running" job localStorage kept across a worker death, which
-  // the server no longer tracks) are dropped too — a plain status filter would
-  // leave those zombies behind.
+  // Clear finished (and dead-"running") jobs. The server keeps a genuinely in-flight
+  // job and every edited playlist; we then adopt its post-clear list as the truth, so
+  // a dead "running" entry the server no longer tracks goes too.
   const handleClearJobs = useCallback(async () => {
     try { await api.clearJobs(); }
     catch (e) { setError(friendlyError(e)); return; }
-    try { setJobs(await api.jobs()); }
-    catch { setJobs((prev) => prev.filter((j) => j.status === "running" || j.status === "pending")); }
-  }, []);
+    const request = ++jobsRequest.current;
+    try {
+      const serverJobs = await api.jobs();
+      if (jobsRequest.current === request) adoptJobs(serverJobs);
+    } catch {
+      setJobs((prev) => prev.filter((j) => j.status === "running" || j.status === "pending"
+        || Boolean((j.playlist ?? j.playlist_summary)?.edited)));
+    }
+  }, [adoptJobs]);
+
+  const handleRemoveJob = useCallback(async (job: JobOut) => {
+    try {
+      await api.deleteJob(job.job_id);
+    } catch (e) {
+      // Already gone on the server: the list should say so too.
+      if ((e as { status?: number })?.status !== 404) { setError(friendlyError(e)); return; }
+    }
+    setJobs((prev) => prev.filter((j) => j.job_id !== job.job_id));
+    refreshJobs();
+  }, [refreshJobs]);
 
   const handleRestore = useCallback(async (job: JobOut) => {
-    // The job's stored copy is the original, so restoring drops replacements made since.
-    if (playlist?.edited && !window.confirm(
-      "Restoring this job replaces the playlist you edited here, and your track replacements will be lost. Continue?",
+    // Let a save that is still on its way land first, so the restored copy is current.
+    await saver.whenIdle();
+    const shown = playlistRef.current;
+    if (shown?.job_id && unsavedJobRef.current === shown.job_id && !window.confirm(
+      "The replacements on screen haven't been saved, so restoring this playlist will lose them. Continue?",
     )) return;
     const request = ++restoreRequest.current;
     try {
-      const result = job.playlist ?? (await api.job(job.job_id)).playlist;
-      if (result && restoreRequest.current === request) showPlaylist(result, job.job_id);
+      // The list only carries summaries; the saved playlist (edited version) comes from the job itself.
+      const result = (await api.job(job.job_id)).playlist;
+      if (restoreRequest.current !== request) return;
+      if (result) showPlaylist(result, job.job_id);
+      else setError("That playlist is no longer saved.");
     } catch (err) {
-      if (restoreRequest.current === request) setError(friendlyError(err));
+      if (restoreRequest.current !== request) return;
+      if ((err as { status?: number })?.status === 404) {
+        setError("That playlist is no longer saved. It may have been removed.");
+        refreshJobs();
+      } else {
+        setError(friendlyError(err));
+      }
     }
-  }, [playlist, showPlaylist]);
+  }, [saver, showPlaylist, refreshJobs]);
 
   const openMenu = useCallback((track: TrackOut, index: number, x: number, y: number) => {
     const last = (playlist?.tracks.length ?? 0) - 1;
@@ -264,9 +326,14 @@ export default function App() {
   }, [playlist, displayedTrackIds]);
 
   const applyReplacement = useCallback((position: number, cand: CandidateOut) => {
-    setPlaylist((current) => current && current === replacement?.playlist
-      ? replacePlaylistTrack(current, position, cand) : current);
-  }, [replacement]);
+    const current = playlistRef.current;
+    if (!current || current !== replacement?.playlist) return;
+    const next = replacePlaylistTrack(current, position, cand);
+    if (next === current) return;
+    playlistRef.current = next;
+    setPlaylist(next);
+    saver.save(next);
+  }, [replacement, saver]);
 
   const handleEditGenres = useCallback((t: MenuTarget) => {
     setMenuOpen(false);
@@ -316,21 +383,14 @@ export default function App() {
     setError(null); setBusy(true); setLogs([]);
     try {
       const { job_id } = await api.generate(body);
-      setJobs((prev) => {
-        const pending: JobOut = {
-          job_id,
-          status: "pending",
-          stage: "queued",
-          created_at: Date.now() / 1000,
-          request_params: body as unknown as Record<string, unknown>,
-          playlist: null,
-        };
-        const byId = new Map(prev.map((j) => [j.job_id, j]));
-        byId.set(job_id, pending);
-        return [...byId.values()]
-          .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0))
-          .slice(0, 30);
-      });
+      setJobs((prev) => [{
+        job_id,
+        status: "pending",
+        stage: "queued",
+        created_at: Date.now() / 1000,
+        request_params: body as unknown as Record<string, unknown>,
+        playlist: null,
+      } as JobOut, ...prev.filter((j) => j.job_id !== job_id)]);
       setPendingJobId(job_id);
       refreshJobs();
     } catch (err) {
@@ -379,7 +439,11 @@ export default function App() {
             {error && <div className="text-danger text-xs ml-auto">{error}</div>}
           </>
         }
-        jobs={<JobsPanel jobs={jobs} onSelect={handleRestore} onCancel={handleCancel} onRerun={submit} onClear={handleClearJobs} busy={busy} />}
+        jobs={<JobsPanel
+          jobs={jobs} onSelect={handleRestore} onCancel={handleCancel} onRerun={submit}
+          onClear={handleClearJobs} onRemove={handleRemoveJob} busy={busy}
+          loading={!jobsLoaded} loadFailed={jobsFailed}
+        />}
         center={
           tab === "tools" ? (
             <ToolsPanel externalBusy={busy} refreshJobs={refreshJobs} />
@@ -466,6 +530,11 @@ export default function App() {
                     </p>
                   )}
                   <RelaxationNotice relaxations={playlist?.relaxations ?? []} />
+                  {saveProblem && saveProblem.jobId === playlist?.job_id && (
+                    <p role="alert" data-testid="save-problem" className="border-b border-border bg-warn/10 px-3 py-2 text-xs text-warn">
+                      {saveProblem.message}
+                    </p>
+                  )}
                   <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
                     <TrackTable
                       tracks={playlist?.tracks ?? []}

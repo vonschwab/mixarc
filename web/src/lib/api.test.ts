@@ -65,3 +65,35 @@ describe("jsonOrThrow error shape", () => {
     await expect(api.writeConfig({ music_directory: "/m" })).rejects.toMatchObject({ message: "HTTP 422" });
   });
 });
+
+describe("saved playlist api", () => {
+  it("savePlaylist PUTs the whole playlist to the job", async () => {
+    mockFetch({ job_id: "j 1", edited: true, replacement_count: 1, updated_at: 5 });
+    const playlist = { job_id: "j 1", name: "Mix", track_count: 0, tracks: [], metrics: {}, edited: true };
+    const r = await api.savePlaylist("j 1", playlist);
+    expect(r.replacement_count).toBe(1);
+    const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0];
+    expect(url).toBe("/api/jobs/j%201/playlist");
+    expect(init).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual(playlist);
+  });
+
+  it("savePlaylist rejects with the status so a 404 can be told apart", async () => {
+    mockFetch({ detail: "Job not found" }, false, 404);
+    await expect(api.savePlaylist("gone", { name: "x", track_count: 0, tracks: [], metrics: {} }))
+      .rejects.toMatchObject({ status: 404, message: "Job not found" });
+  });
+
+  it("deleteJob sends DELETE for one job", async () => {
+    mockFetch({ deleted: "j1" });
+    await api.deleteJob("j1");
+    const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0];
+    expect(url).toBe("/api/jobs/j1");
+    expect(init).toMatchObject({ method: "DELETE" });
+  });
+
+  it("deleteJob surfaces the running-job conflict", async () => {
+    mockFetch({ detail: "That job is still running." }, false, 409);
+    await expect(api.deleteJob("j1")).rejects.toMatchObject({ status: 409 });
+  });
+});

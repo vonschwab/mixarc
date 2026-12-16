@@ -155,8 +155,15 @@ export interface PlaylistOut {
    *  purpose; `degraded` means a stated guarantee was broken. */
   warnings?: string[];
   degraded?: boolean;
-  /** Tracks were replaced in the browser, so this differs from the job's stored original. */
+  /** Tracks were replaced, so this differs from the playlist as first generated. */
   edited?: boolean;
+}
+
+export interface SavedPlaylistResult {
+  job_id: string;
+  edited: boolean;
+  replacement_count: number;
+  updated_at: number;
 }
 
 export interface JobOut {
@@ -165,7 +172,7 @@ export interface JobOut {
   stage: string;
   error?: string | null;
   playlist?: PlaylistOut | null;
-  playlist_summary?: Pick<PlaylistOut, "name" | "track_count" | "metrics"> | null;
+  playlist_summary?: Pick<PlaylistOut, "name" | "track_count" | "metrics" | "edited"> | null;
   tool_result?: Record<string, unknown> | null;
   created_at?: number | null;
   request_params?: Record<string, unknown> | null;

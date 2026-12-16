@@ -139,9 +139,9 @@ describe("generate flow reconcile backstop (dead WebSocket)", () => {
 
   it("re-runs the complete saved request with its original seeds", async () => {
     const request = { mode: "seeds", tracks: 35, seed_track_ids: ["older-a", "older-b"], instrumental: true, seed_epoch: 4 };
-    localStorage.setItem("pg_jobs_history", JSON.stringify([
-      { job_id: "prior", status: "success", request_params: request },
-    ]));
+    fixtures.api.jobs.mockResolvedValueOnce([
+      { job_id: "prior", status: "success", stage: "done", request_params: request },
+    ] as unknown as JobOut[]);
     localStorage.setItem("pg_seed_tracks", JSON.stringify([{ track_id: "current-seed" }]));
     render(<App />);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });

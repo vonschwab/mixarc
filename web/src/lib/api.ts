@@ -15,6 +15,7 @@ import type {
   JobOut,
   LiveAlbumsResponse,
   Page,
+  PlaylistOut,
   PlexExportRequest,
   PlexExportResponse,
   RadioJob,
@@ -29,6 +30,7 @@ import type {
   EscalationDecisionRequest,
   EscalationQueueResponse,
   ReplaceSuggestionsResponse,
+  SavedPlaylistResult,
   SeedTrack,
   SetupConfigDraft,
   SetupStatus,
@@ -199,7 +201,7 @@ export const api = {
     }));
   },
   async job(id: string): Promise<JobOut> {
-    return jsonOrThrow(await fetch(`/api/jobs/${id}`));
+    return jsonOrThrow(await fetch(`/api/jobs/${encodeURIComponent(id)}`));
   },
   async jobLogs(id: string): Promise<{ logs: string[] }> {
     return jsonOrThrow(await fetch(`/api/jobs/${id}/logs`));
@@ -207,8 +209,20 @@ export const api = {
   async jobs(): Promise<JobOut[]> {
     return jsonOrThrow(await fetch("/api/jobs?summary=true"));
   },
-  async clearJobs(): Promise<{ cleared: number }> {
+  async clearJobs(): Promise<{ cleared: number; kept_edited: number }> {
     return jsonOrThrow(await fetch("/api/jobs", { method: "DELETE" }));
+  },
+  /** Remove one finished job (an edited playlist too). 409 while it is still running. */
+  async deleteJob(id: string): Promise<{ deleted: string }> {
+    return jsonOrThrow(await fetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }));
+  },
+  /** Save the displayed playlist as this job's current version. 404 for a job the server no longer has. */
+  async savePlaylist(id: string, playlist: PlaylistOut): Promise<SavedPlaylistResult> {
+    return jsonOrThrow(await fetch(`/api/jobs/${encodeURIComponent(id)}/playlist`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(playlist),
+    }));
   },
   async autocomplete(q: string, offset = 0, limit = 30): Promise<Page<string>> {
     const params = new URLSearchParams({ q, offset: String(offset), limit: String(limit) });

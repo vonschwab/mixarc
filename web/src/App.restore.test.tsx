@@ -1,23 +1,26 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 
-// Restoring a job from the Jobs panel reloads the job's stored original, so it
-// must not silently drop track replacements made since.
+// Restoring a job brings back its saved version, replacements included. A
+// confirmation is only for an on-screen edit that was never saved.
 
 const fixtures = vi.hoisted(() => {
   const track = (title: string) => ({
     position: 0, rating_key: title, artist: "Acetone", title, album: "York Blvd",
     duration_ms: 1000, file_path: "x/y.flac", genres: ["slowcore"],
   });
-  const original = { name: "Original", track_count: 1, tracks: [track("Sundown")], metrics: {} };
-  const job = { job_id: "j-1", status: "success", stage: "done", playlist: original, request_params: { mode: "artist" } };
+  // What the server returns for the job: the saved (edited) version.
+  const saved = { name: "Saved", track_count: 1, tracks: [track("Sundown")], metrics: {}, edited: true };
+  const summary = { name: "Saved", track_count: 1, metrics: {}, edited: true };
+  const listed = { job_id: "j-1", status: "success", stage: "done", playlist_summary: summary, request_params: { mode: "artist" } };
+  const full = { ...listed, playlist: saved };
   const impl: Record<string, ReturnType<typeof vi.fn>> = {
-    jobs: vi.fn(async () => [job]),
-    job: vi.fn(async () => job),
+    jobs: vi.fn(async () => [listed]),
+    job: vi.fn(async () => full),
     autocomplete: vi.fn(async () => ({ items: [], has_more: false })),
   };
   const api = new Proxy(impl, { get: (t, p: string) => (t[p] ??= vi.fn(async () => ({}))) });
-  return { track, job, api: api as typeof impl };
+  return { track, listed, full, api: api as typeof impl };
 });
 
 vi.mock("./lib/api", () => ({ api: fixtures.api }));
@@ -40,10 +43,11 @@ async function restoreJob() {
   fireEvent.click(screen.getByTestId("tab-mobile-playlist"));
 }
 
-async function openJobsWithCurrent(edited: boolean) {
+async function openJobsWithCurrent(opts: { edited: boolean; unsaved?: boolean }) {
   localStorage.setItem("pg_current_playlist", JSON.stringify({
-    name: "Edited", track_count: 1, job_id: "j-1", edited, metrics: {}, tracks: [fixtures.track("Replacement")],
+    name: "On screen", track_count: 1, job_id: "j-1", edited: opts.edited, metrics: {}, tracks: [fixtures.track("Replacement")],
   }));
+  if (opts.unsaved) localStorage.setItem("pg_unsaved_edit", JSON.stringify("j-1"));
   render(<App />);
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
   fireEvent.click(screen.getByTestId("tab-mobile-jobs"));
@@ -61,31 +65,51 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  fixtures.api.job.mockClear();
 });
 
-describe("restoring a job over an edited playlist", () => {
-  it("asks first and keeps the edited playlist when declined", async () => {
+describe("restoring a job", () => {
+  it("shows the saved version without asking when the on-screen edit was saved", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    await openJobsWithCurrent(true);
+    await openJobsWithCurrent({ edited: true });
+    await restoreJob();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.getByText("Sundown")).toBeTruthy();
+  });
+
+  it("fetches the full playlist, because the list only carries a summary", async () => {
+    await openJobsWithCurrent({ edited: false });
+    await restoreJob();
+    expect(fixtures.api.job).toHaveBeenCalledWith("j-1");
+    expect(screen.getByText("Sundown")).toBeTruthy();
+  });
+
+  it("asks first when an on-screen edit was never saved, and keeps it on a no", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await openJobsWithCurrent({ edited: true, unsaved: true });
     await restoreJob();
     expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0][0]).toMatch(/replacements will be lost/);
+    expect(confirm.mock.calls[0][0]).toMatch(/haven.t been saved/);
     expect(screen.getByText("Replacement")).toBeTruthy();
     expect(screen.queryByText("Sundown")).toBeNull();
   });
 
-  it("restores the original once the owner agrees", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    await openJobsWithCurrent(true);
+  it("restores after the owner agrees to lose the unsaved edit, and stops asking", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await openJobsWithCurrent({ edited: true, unsaved: true });
     await restoreJob();
     expect(screen.getByText("Sundown")).toBeTruthy();
+    expect(localStorage.getItem("pg_unsaved_edit")).not.toBe(JSON.stringify("j-1"));
+    fireEvent.click(screen.getByTestId("tab-mobile-jobs"));
+    await restoreJob();
+    expect(confirm).toHaveBeenCalledTimes(1);
   });
 
-  it("does not ask when nothing was edited", async () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    await openJobsWithCurrent(false);
+  it("says so when the playlist is gone, and keeps the one on screen", async () => {
+    fixtures.api.job.mockRejectedValueOnce(Object.assign(new Error("Job not found"), { status: 404 }));
+    await openJobsWithCurrent({ edited: false });
     await restoreJob();
-    expect(confirm).not.toHaveBeenCalled();
-    expect(screen.getByText("Sundown")).toBeTruthy();
+    expect(screen.getAllByText(/no longer saved/).length).toBeGreaterThan(0);
+    expect(screen.getByText("Replacement")).toBeTruthy();
   });
 });

@@ -13,6 +13,14 @@ export const btnGhost =
 export const btnCompact =
   "border border-border text-muted hover:text-text text-xs px-2.5 py-[3px] pointer-coarse:min-h-11 rounded whitespace-nowrap disabled:opacity-50";
 
+// Small action under a list row (restore, remove, re-run): 24px tall on a mouse
+// (WCAG 2.5.8 floor), 44px on touch. Tones only recolor the label and border.
+export const btnRow =
+  "inline-flex items-center justify-center border text-xs px-2 min-h-6 pointer-coarse:min-h-11 pointer-coarse:px-3 rounded whitespace-nowrap disabled:opacity-40";
+export const btnRowNeutral = `${btnRow} border-border text-muted enabled:hover:text-text`;
+export const btnRowAccent = `${btnRow} border-accent/30 text-accent`;
+export const btnRowDanger = `${btnRow} border-danger/30 text-danger`;
+
 export const toolbarLabel = "text-2xs uppercase tracking-[.08em] text-faint font-medium whitespace-nowrap select-none";
 
 export const chip =

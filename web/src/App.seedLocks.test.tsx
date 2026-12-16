@@ -196,7 +196,7 @@ describe("seed locks in the App", () => {
 
   it("re-running a saved job posts its request, locks included", async () => {
     const request = { mode: "seeds", tracks: 30, seed_track_ids: ["x", "y"], seed_positions: { x: 0, y: -1 } };
-    localStorage.setItem("pg_jobs_history", JSON.stringify([{ job_id: "prior", status: "success", request_params: request }]));
+    fixtures.api.jobs.mockResolvedValueOnce([{ job_id: "prior", status: "success", stage: "done", request_params: request }]);
     await mount();
     fireEvent.click(screen.getByTestId("tab-mobile-jobs"));
     fireEvent.click(screen.getByTestId("job-rerun"));
