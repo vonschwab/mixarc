@@ -122,6 +122,9 @@ class PlaylistOut(BaseModel):
     # returned; `degraded` tells the UI to say so rather than presenting it as clean.
     warnings: list[str] = Field(default_factory=list)
     degraded: bool = False
+    # True once the listener's replacements make this differ from what was generated.
+    # Never sent by the worker: the saved-playlist store sets it (saved_playlists.py).
+    edited: bool = False
 
     @classmethod
     def from_worker(cls, raw: dict[str, Any]) -> "PlaylistOut":
@@ -182,6 +185,7 @@ class PlaylistSummary(BaseModel):
     name: str
     track_count: int
     metrics: MetricsOut
+    edited: bool = False
 
 
 class JobOut(BaseModel):

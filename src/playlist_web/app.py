@@ -27,6 +27,8 @@ from .jobs import JobRegistry
 from .lan_access import LanAccessMiddleware, LoopbackGuardMiddleware
 from .plex_export import PlexNotConfigured, run_plex_export
 from .radio_routes import install_radio_routes
+from .saved_playlist_routes import install_saved_playlist_routes
+from .saved_playlists import SavedPlaylistService, SavedPlaylistStore
 from .schemas import (
     AnalyzeToolRequest,
     ArtistLinksSaveRequest,
@@ -37,7 +39,6 @@ from .schemas import (
     EnrichToolRequest,
     EscalationDecisionRequest,
     GenerateRequestBody,
-    JobOut,
     LiveAlbumSetRequest,
     LiveAlbumsResponse,
     PlexExportRequest,
@@ -236,6 +237,10 @@ def create_app(
     DB_PATH, SIDECAR_DB_PATH = _resolve_db_paths(config_path, anchor=home.anchor_dir)
     radio_folders = EpisodeFolders(home.anchor_dir / "exports" / "radio")
     radio_archive = RadioArchive(home.anchor_dir / "data" / "radio_history.db", radio_folders)
+    # Web-server-owned store of finished/edited playlists; the worker owns its own
+    # replacement-context DB next to it and is told where by every command that needs it.
+    saved_playlists = SavedPlaylistService(SavedPlaylistStore(home.anchor_dir / "data" / "saved_playlists.db"))
+    replacement_context_path = str(home.anchor_dir / "data" / "replacement_context.db")
     tidal_config_error = None
     if tidal_export is None:
         try:
@@ -252,6 +257,7 @@ def create_app(
 
     async def on_event(event: dict) -> None:
         registry.apply_event(event)
+        saved_playlists.on_event(registry, event)
         await hub.broadcast(event)
 
     bridge = WorkerBridge(worker_cmd or DEFAULT_WORKER_CMD, on_event=on_event)
@@ -291,6 +297,7 @@ def create_app(
             yield
         finally:
             track_index.close()
+            await saved_playlists.settle()
             try:
                 await bridge.stop()
             finally:
@@ -300,6 +307,7 @@ def create_app(
     app = FastAPI(title="MixArc", lifespan=lifespan)
     app.state.bridge = bridge
     app.state.registry = registry
+    app.state.saved_playlists = saved_playlists
     install_restart_routes(
         app, worker_busy=lambda: bridge.busy, shutdown=restart_server, authenticated_lan=bool(lan_password),
         quit=quit_server,
@@ -316,6 +324,7 @@ def create_app(
         app, tidal_export, tidal_config_error, authenticated_lan_origin=lan_origin if lan_password else None,
     )
     install_radio_routes(app, DB_PATH, radio_folders, radio_archive)
+    install_saved_playlist_routes(app, registry, saved_playlists, lambda: bridge.busy)
 
     # Worker stall/death must degrade to a clean 5xx with a message, never a bare
     # 500 traceback. Covers every bridge.command/submit caller in one place
@@ -449,28 +458,9 @@ def create_app(
             "base_config_path": config_path,
             "overrides": overrides,
             "args": req.to_worker_args(),
+            "replacement_context_path": replacement_context_path,
             **radio_args,
         }, body.model_dump(), "A generation is already running.")
-
-    @app.get("/api/jobs")
-    async def jobs(summary: bool = False) -> list[JobOut]:
-        return registry.recent(summary=summary)
-
-    @app.delete("/api/jobs")
-    async def clear_jobs() -> dict:
-        # Preserve a genuinely in-flight job (bridge busy) so its still-arriving
-        # worker events aren't orphaned. When the bridge is idle, any job still
-        # marked "running" is a zombie whose worker died before emitting `done` —
-        # clear it too. Keying on bridge.busy (not the status string) is what
-        # lets Clear sweep dead "running" jobs.
-        return {"cleared": registry.clear(keep_running=bridge.busy)}
-
-    @app.get("/api/jobs/{job_id}")
-    async def job_detail(job_id: str) -> JobOut:
-        job = registry.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        return job
 
     @app.get("/api/jobs/{job_id}/logs")
     async def job_logs(job_id: str) -> dict:
@@ -886,6 +876,7 @@ def create_app(
                 "position": body.position,
                 "top_k": body.top_k,
                 "playlist_track_ids": body.playlist_track_ids,
+                "replacement_context_path": replacement_context_path,
             })
         except BridgeBusy:
             raise HTTPException(status_code=409, detail="A generation is in progress — try again when it finishes.")

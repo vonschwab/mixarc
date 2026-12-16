@@ -58,6 +58,7 @@ from src.config_loader import DEFAULT_MIN_TRACK_DURATION_SECONDS, resolve_databa
 from src.playlist.config import resolve_cohesion_mode
 from src.playlist.request_models import GeneratePlaylistRequest, LibraryPipelineRequest
 from .utils.redaction import redact_text
+from . import replacement_context
 
 try:
     from ..cancellation import CancellationToken, CancelledException
@@ -208,6 +209,9 @@ class _LastGenerationCache:
     playlist_track_ids: Optional[List[str]] = None
     # artist_cap / min_gap / artist_identity_cfg this generation ran with.
     artist_rules: Optional[dict[str, Any]] = None
+    # What replacement_context persists so a restart can rebuild this cache.
+    artifact_path: Optional[str] = None
+    transition_scalars: Optional[dict[str, Any]] = None
 
 
 _LAST_GENERATION_CACHE = _LastGenerationCache()
@@ -977,7 +981,6 @@ def _populate_last_generation_cache(
         return
 
     from src.features.artifacts import load_artifact_bundle
-    from src.playlist.bpm_loader import load_bpm_arrays
     from src.playlist.transition_metrics import build_transition_metric_context, transition_scoring_kwargs
 
     bundle = load_artifact_bundle(artifact_path)
@@ -990,14 +993,8 @@ def _populate_last_generation_cache(
         emit_log("DEBUG", "Replacement cache skipped: playlist too short")
         return
 
-    try:
-        bpm_arrays = load_bpm_arrays(bundle.track_ids, db_path=db_path)
-        perceptual_bpm = bpm_arrays.get("perceptual_bpm")
-        tempo_stability = bpm_arrays.get("tempo_stability")
-    except Exception as exc:
-        emit_log("WARNING", f"Replacement cache BPM load failed: {exc}")
-        perceptual_bpm = None
-        tempo_stability = None
+    bpm = replacement_context.load_bpm(bundle, db_path, lambda msg: emit_log("WARNING", msg))
+    perceptual_bpm = bpm[0]
 
     playlist_indices = {
         int(bundle.track_id_to_index[tid])
@@ -1032,38 +1029,21 @@ def _populate_last_generation_cache(
     centered = playlist_stats.get("transition_centered")
     if centered is None:
         centered = ds_report.get("transition_centered", False)
-    transition_options = dict(
-        X_sonic=bundle.X_sonic,
-        X_start=bundle.X_sonic_start,
-        X_mid=bundle.X_sonic_mid,
-        X_end=bundle.X_sonic_end,
-        sonic_centering=getattr(bundle, "sonic_centering", None),
-        center_transitions=bool(centered),
-        transition_gamma=playlist_stats.get("transition_gamma") or ds_report.get("transition_gamma"),
+    # Plain scalars only: replacement_context persists them to rebuild this cache after a restart.
+    transition_scalars = {
+        "center_transitions": bool(centered),
+        "transition_gamma": playlist_stats.get("transition_gamma") or ds_report.get("transition_gamma"),
         **scoring,
-    )
+    }
 
     cache = _LAST_GENERATION_CACHE
-    cache.playlist_id = str(playlist_result.get("name") or "")
-    cache.db_path = str(db_path)
-    cache.track_ids = bundle.track_ids
-    cache.artist_keys = bundle.artist_keys
-    cache.X_sonic = bundle.X_sonic
-    cache.X_full = bundle.X_sonic
-    cache.X_start = bundle.X_sonic_start
-    cache.X_mid = bundle.X_sonic_mid
-    cache.X_end = bundle.X_sonic_end
-    cache.X_genre_smoothed = bundle.X_genre_smoothed
-    cache.genre_vocab = bundle.genre_vocab
-    cache.perceptual_bpm = perceptual_bpm
-    cache.tempo_stability = tempo_stability
-    cache.candidate_pool_indices = candidate_pool_indices
-    cache.track_id_to_index = bundle.track_id_to_index
-    cache.artifact_bundle = bundle
-    cache.transition_options = transition_options
-    cache.transition_floor = float(transition_floor)
-    cache.playlist_track_ids = playlist_track_ids
-    cache.artist_rules = _artist_rules_from_config(getattr(generator, "config", None))
+    replacement_context.fill_cache(
+        cache, bundle=bundle, db_path=str(db_path), artifact_path=str(artifact_path),
+        playlist_name=str(playlist_result.get("name") or ""), playlist_track_ids=playlist_track_ids,
+        candidate_pool_indices=candidate_pool_indices, transition_scalars=transition_scalars,
+        transition_floor=float(transition_floor),
+        artist_rules=_artist_rules_from_config(getattr(generator, "config", None)), bpm=bpm,
+    )
     if job_id:
         from src.playlist.identity_keys import identity_keys_for_index
 
@@ -1074,15 +1054,53 @@ def _populate_last_generation_cache(
                 # Per-track BPM lets the browser refresh Pace after a replacement.
                 bpm = float(perceptual_bpm[index]) if perceptual_bpm is not None else float("nan")
                 track["bpm"] = bpm if np.isfinite(bpm) else None
-        # Keep only one artifact's raw arrays and one prepared scoring context
-        # referenced by the web history. Older jobs share the artifact arrays.
-        if _REPLACEMENT_JOBS and next(reversed(_REPLACEMENT_JOBS.values())).X_sonic is not cache.X_sonic:
-            _clear_replacement_jobs()
-        _REPLACEMENT_JOBS[job_id] = cache
-        while len(_REPLACEMENT_JOBS) > 50:
-            _REPLACEMENT_JOBS.popitem(last=False)
+        _remember_replacement_cache(job_id, cache)
     else:
-        cache.transition_metric_context = build_transition_metric_context(**transition_options)
+        cache.transition_metric_context = build_transition_metric_context(**cache.transition_options)
+
+
+def _remember_replacement_cache(job_id: str, cache: _LastGenerationCache) -> None:
+    """Keep ``cache`` for ``job_id`` (newest 50). Only one artifact's raw arrays and one
+    prepared scoring context stay referenced by the web history; older jobs share the arrays."""
+    if _REPLACEMENT_JOBS and next(reversed(_REPLACEMENT_JOBS.values())).X_sonic is not cache.X_sonic:
+        _clear_replacement_jobs()
+    _REPLACEMENT_JOBS[job_id] = cache
+    while len(_REPLACEMENT_JOBS) > 50:
+        _REPLACEMENT_JOBS.popitem(last=False)
+
+
+def _persist_replacement_context(cmd_data: Dict[str, Any]) -> None:
+    """Store the just-built replacement cache so Replace survives a restart.
+
+    Only when the web server named a store (``replacement_context_path``); a command
+    without one writes nothing. A failure is logged and never fails the generation.
+    """
+    job_id, path = cmd_data.get("job_id"), cmd_data.get("replacement_context_path")
+    cache = _REPLACEMENT_JOBS.get(job_id) if job_id else None
+    if not (job_id and path and cache is not None):
+        return
+    try:
+        replacement_context.save_context(Path(path), str(job_id), cache)
+    except Exception as exc:
+        emit_log("WARNING", f"Replacement data not saved; Replace will not survive a restart: {exc}")
+
+
+def _restore_replacement_cache(job_id: str, path: Optional[str]) -> Optional[_LastGenerationCache]:
+    """Rebuild a job's cache from the stored context (after a restart), or None if none is stored.
+
+    Raises :class:`replacement_context.ReplacementContextError` (listener-facing) when it
+    exists but cannot be used.
+    """
+    if not path:
+        return None
+    context = replacement_context.load_context(Path(path), job_id)
+    if context is None:
+        return None
+    cache = _LastGenerationCache()
+    replacement_context.rebuild_cache(cache, context, lambda msg: emit_log("WARNING", msg))
+    _remember_replacement_cache(job_id, cache)
+    emit_log("INFO", f"Replacement data for job {job_id[:8]} rebuilt from the saved context")
+    return cache
 
 
 def _clear_replacement_jobs() -> None:
@@ -1192,6 +1210,13 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
 
         source_job_id = cmd_data.get("source_job_id")
         cache = _REPLACEMENT_JOBS.get(source_job_id) if source_job_id else _LAST_GENERATION_CACHE
+        if cache is None and source_job_id:
+            try:
+                cache = _restore_replacement_cache(source_job_id, cmd_data.get("replacement_context_path"))
+            except replacement_context.ReplacementContextError as exc:
+                emit_error(str(exc))
+                emit_done("find_replacement_suggestions", False, str(exc))
+                return
         if cache is None:
             detail = "Replacement is unavailable for this playlist. Re-run it to find new candidates."
             emit_error(detail)
@@ -1935,6 +1960,7 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                     )
                 except Exception as exc:
                     emit_log("WARNING", f"Replacement cache unavailable for this playlist: {exc}")
+                _persist_replacement_context(cmd_data)
 
                 emit_result("playlist", {"playlist": playlist_result})
                 emit_progress("complete", 100, 100, "Done")

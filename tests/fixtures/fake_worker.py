@@ -6,6 +6,7 @@ commands the real worker routes, and the playlist payload must carry every field
 so the stub cannot drift from the worker unnoticed.
 """
 import json
+import os
 import sys
 
 FAKE_WORKER_CMD = [sys.executable, __file__]
@@ -75,6 +76,12 @@ def _metrics(tracks):
 
 def _playlist():
     tracks = [dict(t) for t in _TRACKS]
+    # FAKE_WORKER_PLAYLIST_TRACKS=N makes a longer list so a test has interior slots to
+    # replace. Unset, the playlist is the two-track one the front-end specs expect.
+    for i in range(len(tracks), int(os.environ.get("FAKE_WORKER_PLAYLIST_TRACKS", "0"))):
+        tracks.append({**_TRACKS[1], "position": i, "rating_key": f"k{i}", "artist": f"Artist {i}",
+                       "artist_key": f"artist {i}", "title": f"Song {i}", "file_path": f"/{i}.flac",
+                       "transition_score": round(0.5 + i / 100, 2)})
     metrics = _metrics(tracks)
     return {
         "name": "Fake Playlist", "track_count": len(tracks), "tracks": tracks,

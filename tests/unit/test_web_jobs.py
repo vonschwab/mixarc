@@ -85,3 +85,32 @@ def test_rejected_submission_does_not_evict_job_and_fast_result_survives_confirm
     assert summary.playlist is None
     assert summary.playlist_summary.track_count == 1
     assert reg.get(accepted).playlist.tracks[0].title == "T"
+
+
+def test_clear_ids_spares_kept_jobs_and_reports_what_it_removed():
+    reg = JobRegistry()
+    plain, kept = reg.create(), reg.create()
+    for jid in (plain, kept):
+        for e in _gen_events(jid):
+            reg.apply_event(e)
+    assert reg.clear_ids(keep=[kept]) == [plain]
+    assert [j.job_id for j in reg.recent()] == [kept]
+
+
+def test_remove_drops_one_job_but_never_one_still_being_submitted():
+    reg = JobRegistry()
+    done, pending = reg.create(), reg.create(submitting=True)
+    assert reg.remove(done) is True and reg.remove(done) is False
+    assert reg.remove(pending) is False
+
+
+def test_finished_playlist_only_for_a_successful_job_with_a_playlist():
+    reg = JobRegistry()
+    ok, running, failed = reg.create({"mode": "artist"}), reg.create(), reg.create()
+    for e in _gen_events(ok):
+        reg.apply_event(e)
+    reg.apply_event({"type": "done", "ok": False, "job_id": failed})
+    params, playlist, created_at = reg.finished_playlist(ok)
+    assert params == {"mode": "artist"} and playlist.track_count == 1 and created_at > 0
+    assert reg.finished_playlist(running) is None and reg.finished_playlist(failed) is None
+    assert reg.finished_playlist(None) is None and reg.finished_playlist("nope") is None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Collection
 from typing import Optional
 
 from .schemas import JobOut, PlaylistOut, PlaylistSummary
@@ -128,18 +129,37 @@ class JobRegistry:
             if j.job_id not in self._submitting
         ]
 
-    def clear(self, keep_running: bool = True) -> int:
-        """Remove finished jobs from the registry, returning how many were cleared.
+    def clear_ids(self, keep_running: bool = True, keep: Collection[str] = ()) -> list[str]:
+        """Remove finished jobs from the registry, returning their ids.
 
-        By default an in-flight job (``running``/``pending``) is preserved —
+        By default an in-flight job (``running``/``pending``) is preserved --
         clearing it would orphan the worker events still arriving for it and lose
         its eventual result. Pass ``keep_running=False`` to drop everything.
+        ``keep`` names jobs to leave alone (edited playlists survive a clear).
         """
-        keep = {"running", "pending"} if keep_running else set()
+        skip = {"running", "pending"} if keep_running else set()
         to_remove = [
             jid for jid, job in self._jobs.items()
-            if jid not in self._submitting and job.status not in keep
+            if jid not in self._submitting and jid not in keep and job.status not in skip
         ]
         for jid in to_remove:
             del self._jobs[jid]
-        return len(to_remove)
+        return to_remove
+
+    def clear(self, keep_running: bool = True) -> int:
+        """Like :meth:`clear_ids`, returning how many were cleared."""
+        return len(self.clear_ids(keep_running))
+
+    def remove(self, job_id: str) -> bool:
+        """Drop one job (never one still being submitted). True if it was there."""
+        if job_id in self._submitting or job_id not in self._jobs:
+            return False
+        del self._jobs[job_id]
+        return True
+
+    def finished_playlist(self, job_id: Optional[str]) -> Optional[tuple[dict, PlaylistOut, float]]:
+        """(request params, playlist, created_at) of a successful job that produced a playlist."""
+        job = self._jobs.get(job_id) if job_id else None
+        if job is None or job.status != "success" or job.playlist is None:
+            return None
+        return job.request_params, job.playlist, job.created_at

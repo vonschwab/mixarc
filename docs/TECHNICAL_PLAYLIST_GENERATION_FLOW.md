@@ -105,6 +105,23 @@ by deep-merging policy overrides last and then re-asserting each owned key.
 > slider-calibration false-negative documented in the `playlist-testing` skill. Always route
 > through policy (or the CLI's direct-set path) when exercising modes.
 
+**Saved playlists and replacement memory (web server + worker).** Two small SQLite stores sit
+next to `data/radio_history.db`, both under the app's data folder (`home.anchor_dir / "data"`, so
+satellites and tests get their own; `data/*.db` is gitignored). The web server owns
+`data/saved_playlists.db` (`src/playlist_web/saved_playlists.py`): every finished generation is stored
+automatically (newest 200 unedited kept, edited ones never pruned), the browser `PUT`s the edited
+playlist to `/api/jobs/{id}/playlist`, and the `replacements` table keeps the NET change per
+position (original track vs current) for the listener's taste memory; it outlives the playlist. The job
+list endpoints read the store, so jobs and edits survive a restart; `DELETE /api/jobs` keeps edited
+playlists. The write runs in a thread, off the event loop and off the worker bridge's read loop. The
+worker owns `data/replacement_context.db` (`src/playlist_gui/replacement_context.py`, newest 300): ids and
+scalars only (artifact path, original track ids, candidate-pool track ids with Radio exclusions already
+applied, transition scoring scalars, floor, artist rules). On a cache miss `find_replacement_suggestions`
+rebuilds its cache from it, reloading BPM and the artifact, so Replace works after a restart and an artifact
+rebuilt since still resolves. The web server tells the worker both paths in the command, so a command
+that names none (CLI, tests) writes nothing. Spec:
+`docs/superpowers/specs/2026-12-16-saved-playlists-replacement-memory-design.md`.
+
 ### 1.3 Tag-steering wiring (artist mode)
 
 Tag-steering chips are the seed artist's own published genres, fetched via

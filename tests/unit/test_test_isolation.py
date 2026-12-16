@@ -47,6 +47,14 @@ def test_create_app_without_a_config_never_opens_the_live_radio_paths(monkeypatc
     assert not _inside(web_app.DB_PATH, _REPO_ROOT)
 
 
+def test_saved_playlists_and_replacement_context_stay_in_the_scratch_home():
+    """The web server's saved-playlist store and the folder it tells the worker to use."""
+    app = web_app.create_app(worker_cmd=FAKE_WORKER_CMD)
+    store = app.state.saved_playlists.store.path
+    assert not _inside(store, _REPO_ROOT), f"saved playlists would open {store}"
+    assert store.parent == resolve_home().anchor_dir / "data"
+
+
 @pytest.mark.live_mixarc_home
 def test_opt_in_marker_skips_the_scratch_home():
     # The marker is the only way back to the real checkout's paths.

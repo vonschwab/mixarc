@@ -79,7 +79,8 @@ def playlist():
 
 
 def test_playlist_payload_carries_every_field_the_api_defines(playlist):
-    assert set(PlaylistOut.model_fields) <= set(playlist)
+    # `edited` is set by the saved-playlist store, never sent by the worker.
+    assert set(PlaylistOut.model_fields) - {"edited"} <= set(playlist)
     for track in playlist["tracks"]:
         assert set(TrackOut.model_fields) <= set(track)
     parsed = PlaylistOut.from_worker(playlist)

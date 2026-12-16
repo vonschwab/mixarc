@@ -91,9 +91,9 @@ def radio(tmp_path, monkeypatch, capsys):
         ArchiveTrack("Early Day Miners", "Comfort/Guilt", "edm-1"), ArchiveTrack("Fog Lake", "monster", "fog-1"),
     ])
 
-    def run(args: dict[str, Any], *, with_channel: bool = True) -> dict[str, Any]:
+    def run(args: dict[str, Any], *, with_channel: bool = True, **extra: Any) -> dict[str, Any]:
         capsys.readouterr()
-        command: dict[str, Any] = {"base_config_path": str(config), "overrides": {}, "args": args}
+        command: dict[str, Any] = {"base_config_path": str(config), "overrides": {}, "args": args, **extra}
         if with_channel:
             command |= {"radio_channel": channel, "radio_history_path": str(archive.path)}
         worker_module.handle_generate_playlist(command)
@@ -200,3 +200,15 @@ def test_disabling_rotation_leaves_freshness_and_cooldown_alone(radio):
     assert _FakeGenerator.seen[0]["excluded"] == {"edm-1", "fog-1"}
     assert "artist rotation: DISABLED" in out["logs"] and "freshness: DISABLED" in out["logs"]
     assert out["playlist"]["radio_programming"]["review"]["violations"] == []
+
+
+def test_a_finished_generation_hands_its_job_to_the_replacement_store(radio, monkeypatch):
+    """Replace-after-restart starts here: the worker persists the cache it just built."""
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(worker_module, "_persist_replacement_context", persisted.append)
+    _FakeGenerator.playlist = ["cc-1", "duster-1"]
+    command = {"job_id": "job-1", "replacement_context_path": "somewhere/replacement_context.db"}
+    out = radio(SEEDS, with_channel=False, **command)
+    assert out["done"]["ok"]
+    assert persisted and persisted[0]["job_id"] == "job-1"
+    assert persisted[0]["replacement_context_path"] == command["replacement_context_path"]
