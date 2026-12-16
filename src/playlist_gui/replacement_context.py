@@ -177,13 +177,21 @@ def load_context(path: Path, job_id: str) -> Optional[dict[str, Any]]:
 
 def rebuild_cache(cache: Any, context: dict[str, Any], warn: Callable[[str], None]) -> None:
     """Fill ``cache`` from a stored context, resolving ids against the CURRENT artifact."""
-    from src.features.artifacts import load_artifact_bundle
+    from src.features.artifacts import (
+        get_sonic_variant_override,
+        load_artifact_bundle,
+        set_sonic_variant_override,
+    )
     from src.playlist.artist_identity_resolver import ArtistIdentityConfig
 
     artifact_path = context["artifact_path"]
+    variant = context.get("sonic_variant_override")
+    if variant and get_sonic_variant_override() is None:
+        # A fresh worker: publish what a generation would. Left unset, the next generation's
+        # config load would change it, drop the cached artifact and hold a second copy.
+        set_sonic_variant_override(variant)
     try:
-        bundle = load_artifact_bundle(
-            artifact_path, sonic_variant_override=context.get("sonic_variant_override"))
+        bundle = load_artifact_bundle(artifact_path, sonic_variant_override=variant)
     except (OSError, ValueError, KeyError) as exc:
         raise ReplacementContextError(
             f"The library data this playlist was built from can't be loaded ({exc}). {_GONE}") from exc
