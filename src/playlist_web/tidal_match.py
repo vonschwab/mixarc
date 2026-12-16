@@ -17,28 +17,43 @@ from src.title_dedupe import VERSION_KEYWORDS
 
 logger = logging.getLogger(__name__)
 
-_VERSION_WORDS = VERSION_KEYWORDS | {
-    "arranged", "arrangement", "cover", "karaoke", "recorded", "recording", "rerecorded",
+# Words that mark a different performance, mix or edit of a song.
+_PERFORMANCE_WORDS = frozenset({
+    "acapella", "acoustic", "alternate", "arranged", "arrangement", "clean", "cover", "demo", "dub", "early",
+    "edit", "extended", "instrumental", "karaoke", "live", "mix", "mono", "orchestral", "outtake", "radio",
+    "recorded", "recording", "remix", "reprise", "rerecord", "rerecorded", "rough", "session", "single",
+    "stripped", "symphonic", "take", "unplugged",
+})
+_WORD_FORMS = {"alt": "alternate", "alternative": "alternate", "rmx": "remix"}
+# Words that only describe how the same performance was mastered or packaged.
+_RELEASE_WORDS = frozenset({
+    "album", "anniversary", "bit", "bonus", "deluxe", "digital", "digitally", "edition", "expanded", "explicit",
+    "from", "gelder", "hd", "khz", "legacy", "master", "mastering", "original", "previously", "reissue",
+    "remaster", "remastered", "remastering", "rudy", "rvg", "special", "stereo", "super", "the", "track",
+    "unissued", "unreleased", "van", "version",
+})
+_RELEASE_NUMBER = re.compile(r"\d+(?:st|nd|rd|th|bit|khz)?")
+_VERSION_WORDS = VERSION_KEYWORDS | _PERFORMANCE_WORDS | {
+    "mastering", "remastering", "rvg", "unissued", "unreleased",
 }
 _TITLE_SUFFIX = re.compile(r"\s*(?:\(([^()]+)\)|\[([^\[\]]+)\])$")
+_BRACKETED_GUESTS = re.compile(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s[^()\[\]]*[)\]]")
+_OPEN_GUESTS = re.compile(r"(?<=\S)\s+(?:feat\.|featuring)\s.+$")
+_DROPPED_G = re.compile(r"\b(\w{2,}in)'(?!\w)")
 _YEAR = re.compile(r"(?:19|20)\d\d")
-_ALBUM_VERSION = re.compile(
-    r"^(?:live|mono|stereo)$|\b(?:live (?:at|from|in)|in concert|remaster(?:ed)?|unplugged|"
-    r"karaoke|acoustic|instrumental|re[- ]?record(?:ed|ing))\b"
+_OTHER_PERFORMANCE_ALBUM = re.compile(
+    r"^live$|[(\[]live\b|\b(?:live (?:at|from|in)|in concert|unplugged|karaoke|acoustic|instrumentals?|"
+    r"remix(?:es|ed)?|demos|re[- ]?record(?:ed|ing))\b"
 )
-_PACKAGING_LABEL = r"(?:deluxe(?: edition)?|ep)"
-_PACKAGING_SUFFIX = re.compile(rf"\s+(?:\({_PACKAGING_LABEL}\)|\[{_PACKAGING_LABEL}\]|- {_PACKAGING_LABEL})$")
+# Albums whose tracks TIDAL may label live while local tags leave it out.
+_VENUE_ALBUM = re.compile(r"\b(?:live|concert|at)\b")
+_ALBUM_SUFFIX = re.compile(r"(?:\s+-\s+[^-]*\b(?:anniversary|edition|deluxe|remaster(?:ed)?)\b.*|\s+(?:-\s+)?(?:ep|(?:cd|dis[ck])\s?\d+))$")
 _PLACEHOLDER_ARTISTS = {"unknown", "unknown artist", "various artists"}
-_CREDIT_SEPARATORS = (", ", " & ", " and ", " feat. ", " featuring ", " with ", "; ")
-_CREDIT_JOIN = "(?:" + "|".join(map(re.escape, (", and ", ", & ", *_CREDIT_SEPARATORS))) + ")"
-_DISPLAY_LIST_SEPARATOR = re.compile(r", (?:and |& )?| and | & ")
-# TIDAL credits the 2017 release to Spencer Radcliffe. Keep the equivalence
-# scoped to that release because his solo recordings are a separate catalogue.
-_RELEASE_CREDIT_ALIASES = {
-    "enjoy the great outdoors": frozenset({"spencer radcliffe", "spencer radcliffe & everyone else"}),
-}
-# Accommodates catalogue duration rounding and minor encoder silence.
-_DURATION_TOLERANCE_MS = 3000
+_CREDIT_SEPARATOR = re.compile(r"\s*[,;]\s*(?:(?:and|&)\s+)?|\s+(?:&|and|feat\.?|ft\.?|featuring|with)\s+")
+# Runtimes drift with mastering speed, encoder silence and TIDAL's whole seconds.
+# A shared release corroborates the recording, so it may drift further.
+_DURATION_TOLERANCE_MS = 3500
+_SAME_RELEASE_TOLERANCE_MS = 8000
 _DISPLAY_CANDIDATES = 8
 
 
@@ -62,6 +77,7 @@ class Candidate:
     duration_ms: int | None = None
     isrc: str | None = None
     albums: tuple[str, ...] = ()
+    explicit: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,10 +121,16 @@ class _LocalTrack:
 
 
 def _key(value: str) -> str:
-    # Keep accents, punctuation, version qualifiers, ensemble names and artist credits.
     return normalize_artist_name(
         value, strip_ensemble=False, strip_collaborations=False, normalize_unicode=False,
     )
+
+
+def _fold(value: str) -> str:
+    """Ignore case, accents and punctuation. Different words never compare equal."""
+    text = normalize_artist_name(value, strip_ensemble=False, strip_collaborations=False)
+    words = _DROPPED_G.sub(r"\1g", text).replace("'", "").replace("&", " and ")
+    return " ".join(re.findall(r"\w+", words)) or text
 
 
 def _version_like(value: str) -> bool:
@@ -116,94 +138,166 @@ def _version_like(value: str) -> bool:
     return bool(_VERSION_WORDS.intersection(words) or any(_YEAR.fullmatch(word) for word in words))
 
 
+def _pop_versions(text: str) -> tuple[str, set[str]]:
+    """Take trailing version labels such as "(Live)" or "- 2019 Remaster" off a title."""
+    versions = set()
+    while True:
+        bracket = _TITLE_SUFFIX.search(text)
+        if bracket is not None:
+            prefix, suffix = text[:bracket.start()], bracket.group(1) or bracket.group(2)
+        else:
+            prefix, _, suffix = text.rpartition(" - ")
+        prefix, suffix = prefix.strip(), suffix.strip()
+        if not prefix or not _version_like(suffix):
+            return text, versions
+        text = prefix
+        versions.add(suffix)
+
+
 def _split_title(title: str, catalogue_version: str = "") -> tuple[str, frozenset[str]]:
     """Compare tagged versions whether they appear in the title or their own field."""
-    base = _key(title)
+    key = _key(title)
+    base = _BRACKETED_GUESTS.sub("", key).strip() or key
     catalogue_version = _key(catalogue_version)
     versions = {catalogue_version} if catalogue_version else set()
-    while base:
-        bracket = _TITLE_SUFFIX.search(base)
-        if bracket is not None:
-            suffix = (bracket.group(1) or bracket.group(2)).strip()
-            prefix = base[:bracket.start()].strip()
-        else:
-            prefix, separator, suffix = base.rpartition(" - ")
-            if not separator:
-                break
-        if not prefix or not _version_like(suffix):
-            break
-        base = prefix
-        versions.add(suffix)
-    return base, frozenset(versions)
+    guests = _OPEN_GUESTS.search(base)
+    if guests is not None:
+        # A label can follow the guest's name: "Song feat. Guest (Live)".
+        versions |= _pop_versions(guests.group().strip())[1]
+        base = base[:guests.start()].strip()
+    base, labels = _pop_versions(base)
+    return _fold(base), frozenset(versions | labels)
 
 
 def recording_title_key(title: str) -> str:
     return _split_title(title)[0]
 
 
-def _same_credits(local_artist: str, candidate_artists: tuple[str, ...]) -> bool:
-    local = _key(local_artist)
-    remote = tuple(_key(artist) for artist in candidate_artists)
-    if not local or local in _PLACEHOLDER_ARTISTS or not remote or not all(remote):
-        return False
-    if len(remote) == 1:
-        credit = remote[0]
-        if local == credit:
-            return True
-        # The catalogue sometimes stores an entire credit list as one artist.
-        # Treat both strings as lists only if they have comma-separated entries
-        # and name at least three artists in the same order.
-        if ", " in local and ", " in credit:
-            names = _DISPLAY_LIST_SEPARATOR.split(local)
-            return len(names) >= 3 and all(names) and names == _DISPLAY_LIST_SEPARATOR.split(credit)
-        return False
-    return re.fullmatch(_CREDIT_JOIN.join(map(re.escape, remote)), local) is not None
+def _performance(versions: frozenset[str]) -> frozenset[str]:
+    """The words that set a performance apart, without its mastering and packaging."""
+    words = {_WORD_FORMS.get(word, word) for version in versions for word in _fold(version).split()}
+    words -= _RELEASE_WORDS
+    if all(_RELEASE_NUMBER.fullmatch(word) for word in words):
+        return frozenset()
+    return frozenset(words)
 
 
-def _corroborates(local: _LocalTrack, candidate: Candidate) -> bool:
-    local_album = _key(local.album)
-    remote_albums = {_key(album) for album in candidate.albums or (candidate.album,)} - {""}
-    have_both_albums = bool(local_album and remote_albums)
-    if local.duration_ms and candidate.duration_ms:
-        if abs(local.duration_ms - candidate.duration_ms) > _DURATION_TOLERANCE_MS:
-            return False
-        if not have_both_albums:
-            known_albums = (local_album,) if local_album else remote_albums
-            return not any(_ALBUM_VERSION.search(album) or _split_title(album)[1] for album in known_albums)
-    return have_both_albums and local_album in remote_albums
+def _same_performance(local: frozenset[str], remote: frozenset[str]) -> bool:
+    if local == remote:
+        return True
+    marks = local & _PERFORMANCE_WORDS
+    return bool(marks) and marks == remote & _PERFORMANCE_WORDS and (local <= remote or remote <= local)
 
 
-def _same_release_packaging(local: _LocalTrack, candidate: Candidate) -> bool:
-    if not local.duration_ms or not candidate.duration_ms:
-        return False
-    if abs(local.duration_ms - candidate.duration_ms) > _DURATION_TOLERANCE_MS:
-        return False
-    album = _PACKAGING_SUFFIX.sub("", _key(local.album))
-    return bool(album) and any(
-        album == _PACKAGING_SUFFIX.sub("", _key(release)) for release in candidate.albums or (candidate.album,)
+def _credit_names(credit: str) -> frozenset[str]:
+    names = (
+        _fold(normalize_artist_name(name, strip_collaborations=False, strip_the=True))
+        for name in _CREDIT_SEPARATOR.split(_key(credit)) if name
     )
+    return frozenset(name for name in names if name)
 
 
-def _alternate_credit(local: _LocalTrack, candidate: Candidate) -> Literal["alias", "shortened"] | None:
-    if len(candidate.artists) != 1 or not local.duration_ms or not candidate.duration_ms:
+def _credit_agreement(
+    local_artist: str, candidate_artists: tuple[str, ...],
+) -> Literal["same", "shortened", "related"] | None:
+    """Compare credited names without ensemble suffixes, billing order or a leading "The"."""
+    local = _credit_names(local_artist)
+    remote = frozenset().union(*map(_credit_names, candidate_artists))
+    if _key(local_artist) in _PLACEHOLDER_ARTISTS or not local or not remote or remote & _PLACEHOLDER_ARTISTS:
         return None
-    album = _key(local.album)
-    if not album or abs(local.duration_ms - candidate.duration_ms) > _DURATION_TOLERANCE_MS:
-        return None
-    if album not in {_key(name) for name in candidate.albums or (candidate.album,)}:
-        return None
-
-    full = _key(local.artist)
-    remote = _key(candidate.artists[0])
-    if not remote or remote in _PLACEHOLDER_ARTISTS:
-        return None
-    if full.removeprefix("the ") == remote.removeprefix("the "):
-        return "alias"
-    if {full, remote} == _RELEASE_CREDIT_ALIASES.get(album):
-        return "alias"
-    if any(full.startswith(remote + separator) or remote.startswith(full + separator) for separator in _CREDIT_SEPARATORS):
+    if local == remote:
+        return "same"
+    if local < remote or remote < local:
         return "shortened"
-    return None
+    words = ({word for name in names for word in name.split() if len(word) > 3} for names in (local, remote))
+    return "related" if next(words) & next(words) else None
+
+
+def _plain_query(track: _LocalTrack) -> tuple[str, str]:
+    """The song title without version labels, and the first credited artist."""
+    lead = next((name for name in _CREDIT_SEPARATOR.split(_key(track.artist)) if name), track.artist)
+    return recording_title_key(track.title), _fold(lead)
+
+
+def _album_key(album: str) -> str:
+    """Drop edition labels. Labels such as (Live) stay, wherever they are listed."""
+    key, performance = _key(album), ""
+    while (bracket := _TITLE_SUFFIX.search(key)) is not None and bracket.start():
+        if _OTHER_PERFORMANCE_ALBUM.search(bracket.group().strip()):
+            performance = f"{bracket.group()} {performance}"
+        key = key[:bracket.start()].strip()
+    return _fold(f"{_ALBUM_SUFFIX.sub('', key) or key} {performance}")
+
+
+def _same_album(local: str, remote: str) -> bool:
+    """Match a release across edition labels, or a name the other one contains."""
+    if not local or not remote:
+        return False
+    short, long = sorted((_album_key(local), _album_key(remote)), key=len)
+    return short == long or len(short.split()) > 1 and f" {short} " in f" {long} "
+
+
+def _other_performance_album(album: str) -> bool:
+    return _OTHER_PERFORMANCE_ALBUM.search(_key(album)) is not None
+
+
+def _runtime_gap(local: _LocalTrack, candidate: Candidate) -> int | None:
+    if not local.duration_ms or not candidate.duration_ms:
+        return None
+    return abs(local.duration_ms - candidate.duration_ms)
+
+
+def _match_rank(
+    local: _LocalTrack, local_versions: frozenset[str], candidate: Candidate, remote_versions: frozenset[str],
+    credit: str | None,
+) -> tuple[int, ...] | None:
+    """Order listings of the local recording, or None if the evidence is incomplete.
+
+    The title already agrees. A matching release or a close runtime must back
+    the credited artist. A shortened credit needs both.
+    """
+    if credit not in {"same", "shortened"}:
+        return None
+    gap = _runtime_gap(local, candidate)
+    remote_albums = candidate.albums or (candidate.album,)
+    local_kind = _other_performance_album(local.album)
+    comparable = [album for album in remote_albums if _other_performance_album(album) == local_kind]
+    same_album = any(_same_album(local.album, album) for album in comparable)
+
+    here, there = _performance(local_versions), _performance(remote_versions)
+    if not _same_performance(here, there):
+        # Local tags often leave "live" to the album name.
+        on_venue_album = _VENUE_ALBUM.search(_key(local.album)) and any(
+            _same_album(local.album, album) for album in remote_albums
+        )
+        if here or there & _PERFORMANCE_WORDS != {"live"} or not on_venue_album:
+            return None
+        if gap is None or gap > _DURATION_TOLERANCE_MS:
+            return None
+        same_album = True
+    elif not here and not comparable:
+        return None
+    elif local_kind and not same_album:
+        # Another live or remix album is another performance, unless both titles
+        # name the same venue, date or remixer, or a compilation repeats the label.
+        named = (here & there) - _PERFORMANCE_WORDS
+        if not here or not named and len(comparable) == len(remote_albums):
+            return None
+
+    if gap is None:
+        if not same_album or credit != "same":
+            return None
+    elif gap > (_SAME_RELEASE_TOLERANCE_MS if same_album else _DURATION_TOLERANCE_MS):
+        return None
+    if credit == "shortened" and not same_album:
+        return None
+    return (
+        0 if _fold(local.album) in map(_fold, remote_albums) else 1 if same_album else 2,
+        _SAME_RELEASE_TOLERANCE_MS if gap is None else gap,
+        credit != "same",
+        local_versions != remote_versions,
+        not candidate.explicit,
+    )
 
 
 def _match(
@@ -213,68 +307,59 @@ def _match(
     candidates_by_identity = tuple(dict.fromkeys(reply))
     id_counts = Counter(candidate.id for candidate in candidates_by_identity)
     related = []
-    safe = []
-    credit_variants = {}
+    loosely_related = []
+    ranked = []
+    credits = {}
     for candidate in candidates_by_identity:
         remote_title, remote_versions = _split_title(candidate.title, candidate.version)
         if local_title != remote_title:
             continue
-        exact = _same_credits(local.artist, candidate.artists)
-        credit_variant = None if exact else _alternate_credit(local, candidate)
-        if not exact and credit_variant is None:
+        credit = credits[candidate] = _credit_agreement(local.artist, candidate.artists)
+        if credit not in {"same", "shortened"}:
+            gap = _runtime_gap(local, candidate)
+            if credit and gap is not None and gap <= _SAME_RELEASE_TOLERANCE_MS:
+                loosely_related.append(candidate)
             continue
-        credit_variants[candidate] = credit_variant
         related.append(candidate)
-        if (
-            id_counts[candidate.id] == 1
-            and local_versions == remote_versions
-            and (credit_variant == "alias" or exact and _corroborates(local, candidate))
-        ):
-            safe.append(candidate)
+        rank = _match_rank(local, local_versions, candidate, remote_versions, credit)
+        if rank is not None and id_counts[candidate.id] == 1:
+            ranked.append((rank, candidate))
 
     identity = (position, track_id, local.title, local.artist)
-    if len(safe) == 1:
-        reason = (
-            "Alternate artist credit corroborated by title, version, release and duration."
-            if credit_variants[safe[0]] else "Credited artist, title and version agree with local metadata."
-        )
-        return MatchRow(
-            *identity, "matched", reason,
-            match=Recording.from_candidate(safe[0]),
-        )
-    if not related:
+    if ranked:
+        # Equal ranks keep TIDAL's own order.
+        rank, best = min(ranked, key=lambda item: item[0])
+        if credits[best] == "shortened":
+            reason = "Alternate artist credit corroborated by title, version, release and duration."
+        elif rank[0] == 2 and local.album and best.albums + (best.album,) != ("",):
+            reason = "Artist, title, version and runtime agree. TIDAL lists it on a different release."
+        else:
+            reason = "Credited artist, title and version agree with local metadata."
+        return MatchRow(*identity, "matched", reason, match=Recording.from_candidate(best))
+
+    offered = related or loosely_related
+    if not offered:
         return MatchRow(*identity, "missing", "The TIDAL search returned no recording with matching title and credits.")
 
-    if len(related) == 1:
-        candidate = related[0]
-        if (
-            id_counts[candidate.id] == 1
-            and credit_variants[candidate] is None
-            and local_versions == _split_title(candidate.title, candidate.version)[1]
-            and _same_release_packaging(local, candidate)
-        ):
-            return MatchRow(
-                *identity, "matched", "Artist, title, version and runtime agree. The album label differs by edition.",
-                match=Recording.from_candidate(candidate),
-            )
+    # A conflicting document for the same ID cannot be a selectable edition
+    # because both documents point to one recording.
+    def runtime_order(candidate: Candidate) -> float:
+        gap = _runtime_gap(local, candidate)
+        return float("inf") if gap is None else gap
 
-    # Put corroborated versions first. A conflicting document for the same ID
-    # cannot be a selectable edition because both documents point to one recording.
     candidates = tuple(
         Recording.from_candidate(candidate)
-        for candidate in dict.fromkeys([*safe, *related])
+        for candidate in sorted(offered, key=runtime_order)
         if id_counts[candidate.id] == 1
     )[:_DISPLAY_CANDIDATES]
-    if safe:
-        reason = "More than one TIDAL recording agrees with the local version and release details."
-    elif candidates and "shortened" in credit_variants.values():
+    if not candidates:
+        reason = "TIDAL reported conflicting details for the same recording."
+    elif any(credits[candidate] != "same" for candidate in offered):
         reason = "TIDAL uses a different artist credit for a related recording. Review it before including it."
     elif len(candidates) == 1:
         reason = "TIDAL returned one candidate with conflicting or incomplete details."
-    elif candidates:
-        reason = "Related recordings were found with conflicting or incomplete details."
     else:
-        reason = "TIDAL reported conflicting details for the same recording."
+        reason = "Related recordings were found with conflicting or incomplete details."
     return MatchRow(
         *identity, "ambiguous", reason, candidates=candidates,
         local_album=local.album, local_duration_ms=local.duration_ms,
@@ -324,6 +409,15 @@ def preview_matches(
 
     result = []
     replies: dict[tuple[str, str], tuple[Candidate, ...] | str] = {}
+
+    def search(query: tuple[str, str]) -> tuple[Candidate, ...] | str:
+        if query not in replies:
+            try:
+                replies[query] = tuple(lookup(*query))
+            except CatalogueUnavailable as exc:
+                replies[query] = exc.public_reason
+        return replies[query]
+
     for position, track_id in enumerate(track_ids, 1):
         track = local.get(track_id or "")
         if track is None:
@@ -336,19 +430,21 @@ def preview_matches(
             ))
             continue
 
-        query = track.title, track.artist
-        if query not in replies:
-            try:
-                replies[query] = tuple(lookup(*query))
-            except CatalogueUnavailable as exc:
-                replies[query] = exc.public_reason
-        reply = replies[query]
+        reply = search((track.title, track.artist))
         if isinstance(reply, str):
             result.append(MatchRow(
                 position, track_id, track.title, track.artist, "unavailable", reply,
             ))
-        else:
-            result.append(_match(position, track_id, track, reply))
+            continue
+        row = _match(position, track_id, track, reply)
+        plain = _plain_query(track)
+        if row.status != "matched" and plain != (_fold(track.title), _fold(track.artist)):
+            # Version labels and full-band credits can push the recording off
+            # TIDAL's first page. The full tags still decide the match.
+            more = search(plain)
+            if not isinstance(more, str):
+                row = _match(position, track_id, track, (*reply, *more))
+        result.append(row)
 
     logger.info("TIDAL preview results: %s", dict(Counter(row.status for row in result)))
     return result

@@ -320,7 +320,7 @@ def test_catalogue_keeps_all_album_titles_and_labelled_release_editions():
 
 
 @pytest.mark.parametrize("incomplete_title", ["Alone Too Long", "Winterer Two (Live)"])
-def test_catalogue_ignores_missing_credits_only_for_unrelated_search_hits(incomplete_title):
+def test_one_incomplete_search_hit_does_not_discard_the_complete_ones(incomplete_title):
     def handle(request: httpx.Request) -> httpx.Response:
         if str(request.url) == TOKEN_URL:
             return _token()
@@ -331,14 +331,18 @@ def test_catalogue_ignores_missing_credits_only_for_unrelated_search_hits(incomp
         incomplete["relationships"]["artists"]["data"].append(_identifier("artists", "omitted"))
         return httpx.Response(200, json={
             "data": [{**_identifier("searchResults", "search"), "relationships": {"tracks": {
-                "data": [_identifier("tracks", "99674502"), _identifier("tracks", "97872687")],
+                "data": [_identifier("tracks", identifier) for identifier in listed],
             }}}],
             "included": [*_CREDITS, target, incomplete],
         })
 
     client = _client(handle)
+    listed = ["99674502", "97872687"]
+    assert [candidate.id for candidate in client.search_tracks("Winterer Two", "Julian Lynch")] == ["97872687"]
+    # With only the incomplete hit left, a possible match is unknown rather than missing.
+    listed = ["99674502"]
     if incomplete_title == "Alone Too Long":
-        assert [candidate.id for candidate in client.search_tracks("Winterer Two", "Julian Lynch")] == ["97872687"]
+        assert client.search_tracks("Winterer Two", "Julian Lynch") == ()
     else:
         with pytest.raises(CatalogueUnavailable):
             client.search_tracks("Winterer Two", "Julian Lynch")

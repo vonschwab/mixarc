@@ -66,15 +66,36 @@ Receipts are available for seven days after their last write to the journal.
 MixArc reads local track metadata from the library database in read-only mode and
 sends catalogue searches using title and artist. Audio files and local paths are
 outside the TIDAL request. Generation, M3U8, and Plex work independently of TIDAL.
-The preview compares each track against TIDAL's first ranked set of results and
-paces searches across the playlist. An optional leading “The” or a known
-release-specific credit can match when the title, version, release and runtime
-agree. Other credit variations with a matching release and runtime need review.
-One candidate can match when its album differs only by a Deluxe or EP label
-and the full credits, title, version and runtime agree. A single candidate with
-conflicting or incomplete details is marked **Review match**.
-An incomplete result for a different song title does not block a lookup. If
-TIDAL requests a longer pause, refresh the preview after the rate limit clears.
+
+## How tracks are matched
+
+The preview compares each track with TIDAL's first page of results. If none
+matches, it searches once more with the plain song title and the first credited
+artist. Searches are paced across the playlist. The rules are in
+`src/playlist_web/tidal_match.py`:
+
+- **Title** must be the same words. Case, accents, punctuation, `feat.` credits and
+  a dropped g (Gettin' / Getting) are ignored. There is no fuzzy title matching.
+- **Version** labels such as live, alternate take, mix, edit or instrumental must
+  agree. Remaster, reissue, bonus track and edition labels are ignored.
+- **Artist** must be the same names. Order, a leading "The" and suffixes such as Trio
+  or Quintet are ignored. If one side lists only some of the names, the release and
+  the runtime must both agree.
+- **Release or runtime** must support the match. On the same release the runtime can
+  differ by 8 seconds. On another release, such as a box set or compilation, it can
+  differ by 3.5 seconds. A live or remix album never stands in for a studio one, or
+  for a different live or remix album unless both titles name the same venue, date or
+  remixer.
+
+When TIDAL lists the recording several times, MixArc takes the closest release, then
+the closest runtime, and prefers an explicit listing over a clean one. Anything else
+with the same title and artist is offered as **Review match** or **Choose TIDAL
+version**, closest runtime first. A differently spelled artist credit is offered the
+same way if the runtime is close.
+
+A search result that arrives without its full credits is skipped. The lookup is marked
+unavailable only if no complete result shares the title. If TIDAL requests a longer
+pause, refresh the preview after the rate limit clears.
 
 ## Controlled verification
 
