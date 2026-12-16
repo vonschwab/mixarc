@@ -434,6 +434,12 @@ Right-click any non-pier track in the playlist table → **Replace this track…
 Search, Best Match, Different Pace, Different Genre, and Different Sound — the auto modes require
 the replacement to clear the transition floor against both neighbours.
 
+Replacements are saved as you make them. Finished playlists stay in the Jobs list across restarts,
+edited ones are marked, and **restore** brings back the edited version. **Clear** keeps edited
+playlists. When a later run starts from similar-sounding seeds, it leans away from tracks you
+replaced. That is a preference, not a ban: a track that nothing else can stand in for may return
+(`docs/PLAYLIST_ORDERING_TUNING.md`, Knob 14).
+
 ### Genre Review & Taxonomy (GUI)
 The **Genre Review** and **Taxonomy** sub-tabs (under the Advanced panel) let you adjudicate
 enrichment suggestions per release and grow/edit the taxonomy graph itself, respectively —
