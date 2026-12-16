@@ -235,3 +235,53 @@ def test_export_check_names_rotation_conflicts_and_records_explicit_overrides(ra
         "track_cooldown_days": 90, "allow_seed_overrides": False})
     locked = radio_app.post(f"{PREFIX}/preview", json={**replay, "override_track_ids": ["0"]}).json()
     assert locked["issues"] and not locked["can_override"] and locked["notices"] == []
+
+
+# --------------------------------------------------------------------------- saved drafts at upload
+
+
+@pytest.fixture
+def uploads(monkeypatch):
+    """Connect a fake Mixcloud account; returns the titles that were sent to it."""
+    sent: list[str] = []
+
+    def upload(master, body, *_):
+        sent.append(body.title)
+        return "https://www.mixcloud.com/test/show/"
+
+    monkeypatch.setenv(radio_routes.TOKEN_ENV, "test-radio-token")
+    monkeypatch.setattr(radio_routes, "upload_show", upload)
+    return sent
+
+
+def _upload(app, job_id):
+    started = app.post(f"{PREFIX}/jobs/{job_id}/upload")
+    assert started.status_code == 202, started.text
+    return app.get(f"{PREFIX}/jobs/{job_id}").json()
+
+
+def test_uploading_a_saved_draft_rechecks_artist_rotation(radio_app, uploads):
+    channel = _channel(radio_app)
+    draft = _export(radio_app, channel, "Saved draft", ["2", "3"])
+    # Artist 0 was free when the draft was rendered; another episode features them since.
+    _finalize(radio_app, _export(radio_app, channel, "Episode 001", ["0", "1"]), days_ago=1)
+
+    blocked = _upload(radio_app, draft)
+    assert uploads == [] and blocked["status"] == "ready"
+    assert "Track 1" in blocked["error"] and "Artist 0" in blocked["error"] and "Episode 001" in blocked["error"]
+    assert blocked["error"].endswith("Choose New export to change or keep these tracks.")
+    assert {row["title"]: row["status"] for row in _episodes(radio_app, channel)} == {
+        "Saved draft": "draft", "Episode 001": "aired"}
+
+    # The channel's current rules decide, not the ones in force when it was rendered.
+    radio_app.put(f"{PREFIX}/channels/{channel}/rules", json={
+        "artist_rotation_enabled": False, "artist_cooldown_episodes": 1, "track_cooldown_enabled": True,
+        "track_cooldown_days": 90, "allow_seed_overrides": True})
+    assert _upload(radio_app, draft)["status"] == "uploaded" and uploads == ["Saved draft"]
+
+
+def test_uploading_a_saved_draft_honors_the_tracks_kept_at_export(radio_app, uploads):
+    channel = _channel(radio_app)
+    _finalize(radio_app, _export(radio_app, channel, "Episode 001", ["0", "1"]))
+    draft = _export(radio_app, channel, "Episode 002", ["2", "3"], override_track_ids=["2"])
+    assert _upload(radio_app, draft)["status"] == "uploaded" and uploads == ["Episode 002"]

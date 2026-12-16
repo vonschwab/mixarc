@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from hashlib import sha256
@@ -27,10 +28,12 @@ from src.radio_history import (
     ArchiveTrack,
     ChannelRules,
     RadioArchive,
+    RecentRadioTracks,
+    TrackCredit,
     artist_identity_keys,
     parse_tracklist,
 )
-from src.radio_programming import ARTIST_ROTATION, TRACK_COOLDOWN, build_programming
+from src.radio_programming import ARTIST_ROTATION, TRACK_COOLDOWN, RadioProgramming, build_programming
 from src.radio_episodes import (
     EPISODE_FILE,
     MAX_COVER_BYTES,
@@ -274,6 +277,39 @@ class _Check:
         return kept
 
 
+def _check_history(check: _Check, tracks: Sequence[TrackCredit], allowed: set[str], plan: RadioProgramming,
+                   recent: RecentRadioTracks) -> None:
+    """Add the channel's history conflicts for ``tracks`` to ``check``. ``allowed`` holds
+    the track IDs the listener chose to keep."""
+    # In-episode repeats, unconfirmed uploads, and tracks inside the track cooldown.
+    check.issues.extend(recent.issues(tracks, allow=allowed))
+    span = plan.rules.artist_cooldown_episodes
+    for position, track in enumerate(tracks, 1):
+        label = f"Track {position} ({track.artist} – {track.title})"
+        overridden = track.track_id in allowed
+        hit = recent.match(track)
+        aired = hit if hit is not None and not hit.pending else None
+        if aired is not None:
+            message = f"{label} aired in “{aired.episode}” on {aired.aired_on}."
+            check.conflicts.append({"kind": TRACK_COOLDOWN, "track_id": track.track_id, "position": position,
+                                    "overridden": overridden, "message": message})
+            if overridden:
+                check.notices.append(f"{message} Kept as an explicit override of the track cooldown.")
+        keys = [key for key in artist_identity_keys(track.artist) if key in plan.rotation_artists]
+        if keys:
+            ref = plan.rotation_artists[keys[0]]
+            message = (f"{label}: this artist was featured in “{ref.title}” on {ref.aired_on} and is still in "
+                       f"the channel's artist rotation (previous {span} episode{'' if span == 1 else 's'}).")
+            check.conflicts.append({"kind": ARTIST_ROTATION, "track_id": track.track_id, "position": position,
+                                    "overridden": overridden, "message": message})
+            # The same episode already explains the track line above: say it once.
+            same_episode = aired is not None and aired.episode_id == ref.id
+            if overridden and not same_episode:
+                check.notices.append(f"{message} Kept as an explicit override.")
+            elif not overridden and not same_episode:
+                check.issues.append(message)
+
+
 def _owner_digest(value: str) -> str:
     return sha256(value.encode()).hexdigest()
 
@@ -397,33 +433,7 @@ def install_radio_routes(app: FastAPI, db_path: Path, folders: EpisodeFolders, a
         check.can_override = plan.rules.allow_seed_overrides
         check.episode_number = plan.episode_number
         allowed = set(body.override_track_ids) if check.can_override else set()
-        # In-episode repeats, unconfirmed uploads, and tracks inside the track cooldown.
-        check.issues.extend(recent.issues(tracks, allow=allowed))
-        span = plan.rules.artist_cooldown_episodes
-        for position, track in enumerate(tracks, 1):
-            label = f"Track {position} ({track.artist} – {track.title})"
-            overridden = track.track_id in allowed
-            hit = recent.match(track)
-            aired = hit if hit is not None and not hit.pending else None
-            if aired is not None:
-                message = f"{label} aired in “{aired.episode}” on {aired.aired_on}."
-                check.conflicts.append({"kind": TRACK_COOLDOWN, "track_id": track.track_id, "position": position,
-                                        "overridden": overridden, "message": message})
-                if overridden:
-                    check.notices.append(f"{message} Kept as an explicit override of the track cooldown.")
-            keys = [key for key in artist_identity_keys(track.artist) if key in plan.rotation_artists]
-            if keys:
-                ref = plan.rotation_artists[keys[0]]
-                message = (f"{label}: this artist was featured in “{ref.title}” on {ref.aired_on} and is still in "
-                           f"the channel's artist rotation (previous {span} episode{'' if span == 1 else 's'}).")
-                check.conflicts.append({"kind": ARTIST_ROTATION, "track_id": track.track_id, "position": position,
-                                        "overridden": overridden, "message": message})
-                # The same episode already explains the track line above: say it once.
-                same_episode = aired is not None and aired.episode_id == ref.id
-                if overridden and not same_episode:
-                    check.notices.append(f"{message} Kept as an explicit override.")
-                elif not overridden and not same_episode:
-                    check.issues.append(message)
+        _check_history(check, tracks, allowed, plan, recent)
         return tracks, check
 
     def require_channel(channel_id: str) -> EpisodeChannel:
@@ -452,10 +462,18 @@ def install_radio_routes(app: FastAPI, db_path: Path, folders: EpisodeFolders, a
             return
         if channel:
             try:
-                issues = archive.record(channel, job.id, job.body.title, job.credits, pending=True,
-                                        allow=set(job.overrides))
-            except (sqlite3.Error, OSError):
-                issues = ["MixArc could not save the Radio history. Your audio is ready locally."]
+                # Other episodes may have aired since this one was checked for export.
+                kept, check = set(job.overrides), _Check([])
+                plan = build_programming(archive, channel, db_path, enforce=False)
+                _check_history(check, job.credits, kept, plan, archive.recent(channel))
+                issues = check.issues
+                if issues:
+                    remedy = "change or keep" if plan.rules.allow_seed_overrides else "change"
+                    issues.append(f"Choose New export to {remedy} these tracks.")
+                else:
+                    issues = archive.record(channel, job.id, job.body.title, job.credits, pending=True, allow=kept)
+            except (sqlite3.Error, OSError, ValueError):
+                issues = ["MixArc could not check and save the Radio history. Your audio is ready locally."]
             if issues:
                 with lock:
                     job.error, job.status = " ".join(issues), "ready"
