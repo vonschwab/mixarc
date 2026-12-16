@@ -386,6 +386,9 @@ still carry vocals. Measured over 11 seed sets of 30 tracks, the share of added 
 probability above 0.5 was 45% with the checkbox off and 28% at 1.5, with transitions about the same
 on average.
 
+Genre mode's short playlist (used when a genre has too few artists for a normal one) skips the pool
+and the beam, so it applies the same penalty when it picks each artist's track and ranks the artists.
+
 A track with no stored voice probability counts as the library mean, so it is neither favored nor
 punished. If the checkbox is on but cannot act (weight 0, or no voice data at all), the log carries
 a WARNING and the run's receipt says Instrumental was not applied. The probabilities are weakest on

@@ -9,11 +9,19 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from pathlib import Path
+from typing import Any, Iterable, Optional, Sequence
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# A final track above this stored probability is reported as vocal.
+VOCAL_TRACK_THRESHOLD = 0.5
+
+
+def instrumental_sidecar_path(artifact_path: str) -> str:
+    return str(Path(artifact_path).parent / "instrumental" / "instrumental_sidecar.npz")
 
 
 def load_voice_prob(track_ids: Sequence[str], *, sidecar_path: str) -> np.ndarray:
@@ -71,6 +79,21 @@ class InstrumentalLean:
     @property
     def active(self) -> bool:
         return self.voice_prob is not None
+
+    def receipt(self, indices: Iterable[int]) -> dict[str, Any]:
+        """Playlist stat for the listener's receipt: vocal tracks kept, or why the lean did nothing.
+
+        Counted on the stored probabilities, so tracks with no data are not counted.
+        """
+        if not self.active or self.raw is None:
+            return {"enabled": False, "inactive_reason": self.reason}
+        stored = self.raw[np.asarray(list(indices), dtype=int)]
+        # NaN compares False, so a track with no stored probability never counts.
+        return {
+            "enabled": True,
+            "admitted_count": int(np.count_nonzero(stored > VOCAL_TRACK_THRESHOLD)),
+            "threshold": VOCAL_TRACK_THRESHOLD,
+        }
 
 
 def resolve_instrumental_lean(

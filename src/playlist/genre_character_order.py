@@ -13,7 +13,9 @@ from src.playlist.artist_identity_resolver import parse_artist_identity_config
 from src.playlist.bpm_axis import bpm_log_distance
 from src.playlist.bpm_loader import load_bpm_arrays
 from src.playlist.config import Mode, default_ds_config
+from src.playlist.instrumental_loader import instrumental_sidecar_path, resolve_instrumental_lean
 from src.playlist.mode_presets import resolve_pace_mode
+from src.playlist.pier_bridge.pace_gate import compute_instrumental_penalty
 from src.playlist.pipeline.pier_bridge_overrides import apply_pier_bridge_overrides
 from src.playlist.spacing import make_spacing_key_getter
 from src.playlist.transition_metrics import (
@@ -77,6 +79,24 @@ def _pair_pace(ids, db_path, pace_mode, overrides, stability_min):
     return penalties, banned
 
 
+def _lean_choices(choices, voice_prob, weight, seed_epoch):
+    """Pick one track per artist and order the artists, leaning away from vocals.
+
+    Rank counts from 1 (best) down to 0, less the penalty the pool and the beam
+    subtract. With no penalty this is the shortlist order, unchanged.
+    """
+    def leaned(position, count, index):
+        return 1 - position / count - compute_instrumental_penalty(voice_prob, cand=index, weight=weight)
+
+    picks = []
+    for rank, (keys, tracks) in enumerate(choices.items()):
+        start = seed_epoch % len(tracks)
+        rotated = tracks[start:] + tracks[:start]
+        _, (track, index) = max(enumerate(rotated), key=lambda item: leaned(item[0], len(rotated), item[1][1]))
+        picks.append((leaned(rank, len(choices), index), keys, track, index))
+    return sorted(picks, key=lambda pick: -pick[0])  # stable: ties keep shortlist order
+
+
 def order_short_genre(
     *,
     bundle,
@@ -90,7 +110,7 @@ def order_short_genre(
     overrides: dict,
     seed_epoch: int = 0,
 ) -> tuple[list[dict], dict[str, Any]]:
-    """Choose different artists by rank, then order the chosen tracks."""
+    """Choose different artists by rank (and Instrumental, when on), then order the chosen tracks."""
     cfg = default_ds_config(cast(Mode, cohesion_mode), playlist_len=target, overrides=overrides)
     pb_cfg, _, _ = apply_pier_bridge_overrides(
         pier_bridge_config=None,
@@ -111,9 +131,16 @@ def order_short_genre(
     used: set[str] = set()
     rows = []
     selected = []
-    for keys, tracks in choices.items():
+    lean = None
+    if pb_cfg.instrumental_enabled:
+        lean = resolve_instrumental_lean(
+            bundle.track_ids,
+            sidecar_path=instrumental_sidecar_path(artifact_path),
+            weight=pb_cfg.instrumental_penalty_weight,
+        )
+    voice_prob = lean.voice_prob if lean is not None else None
+    for _, keys, track, index in _lean_choices(choices, voice_prob, pb_cfg.instrumental_penalty_weight, seed_epoch):
         if used.isdisjoint(keys):
-            track, index = tracks[seed_epoch % len(tracks)]
             selected.append(track)
             rows.append(index)
             used.update(keys)
@@ -172,6 +199,8 @@ def order_short_genre(
         "corridor_universe_size": len(candidates),
         "receipt_pool": {"admitted": len(candidates), "considered": len(candidates)},
     }
+    if lean is not None:
+        playlist_stats["instrumental"] = lean.receipt(rows[i] for i in order)
     report = {
         "metrics": metrics,
         "requested_len": requested,

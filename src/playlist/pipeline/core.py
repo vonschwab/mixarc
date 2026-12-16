@@ -907,11 +907,10 @@ def generate_playlist_ds(
     voice_prob: Optional[np.ndarray] = None
     instrumental_lean: Optional[Any] = None
     if bool(getattr(cfg.candidate, "instrumental_enabled", False)):
-        from src.playlist.instrumental_loader import resolve_instrumental_lean
-        _instr_sidecar = str(Path(artifact_path).parent / "instrumental" / "instrumental_sidecar.npz")
+        from src.playlist.instrumental_loader import instrumental_sidecar_path, resolve_instrumental_lean
         instrumental_lean = resolve_instrumental_lean(
             bundle.track_ids,
-            sidecar_path=_instr_sidecar,
+            sidecar_path=instrumental_sidecar_path(artifact_path),
             weight=float(cfg.candidate.instrumental_penalty_weight),
         )
         voice_prob = instrumental_lean.voice_prob
@@ -1472,23 +1471,11 @@ def generate_playlist_ds(
             # a checkbox that could not act records its reason instead, so the
             # receipt never reports it as working.
             instrumental_stat: Optional[Dict[str, Any]] = None
-            if instrumental_lean is not None and instrumental_lean.active:
-                _instr_threshold = 0.5
+            if instrumental_lean is not None:
                 _instr_seed_ids = {str(t) for t in seed_track_ids_for_pier}
-                _instr_admitted = 0
-                for _instr_idx in pb_track_indices.tolist():
-                    if str(bundle.track_ids[_instr_idx]) in _instr_seed_ids:
-                        continue
-                    _vp = instrumental_lean.raw[_instr_idx]
-                    if np.isfinite(_vp) and _vp > _instr_threshold:
-                        _instr_admitted += 1
-                instrumental_stat = {
-                    "enabled": True,
-                    "admitted_count": _instr_admitted,
-                    "threshold": _instr_threshold,
-                }
-            elif instrumental_lean is not None:
-                instrumental_stat = {"enabled": False, "inactive_reason": instrumental_lean.reason}
+                instrumental_stat = instrumental_lean.receipt(
+                    i for i in pb_track_indices.tolist() if str(bundle.track_ids[i]) not in _instr_seed_ids
+                )
 
             # Create minimal PlaylistResult
             playlist = PlaylistResult(

@@ -84,6 +84,64 @@ def test_short_order_keeps_distinct_artist_identities():
     assert len(report["playlist_stats"]["playlist"]["edge_scores"]) == 1
 
 
+def _short_order(tmp_path, tracks, *, target, voice=None, instrumental=True, seed_epoch=0):
+    """Run the short fallback over ``(track_id, artist)`` rows, in shortlist order."""
+    ids = np.array([tid for tid, _ in tracks])
+    artists = np.array([artist for _, artist in tracks])
+    bundle = SimpleNamespace(
+        track_ids=ids,
+        track_id_to_index={tid: i for i, tid in enumerate(ids)},
+        track_artists=artists,
+        track_titles=ids,
+        artist_keys=np.char.lower(artists),
+        X_sonic=np.ones((len(ids), 3)),
+        X_sonic_start=None,
+        X_sonic_mid=None,
+        X_sonic_end=None,
+        sonic_variant="muq",
+        sonic_centering=None,
+    )
+    if voice is not None:
+        (tmp_path / "instrumental").mkdir(exist_ok=True)
+        np.savez(tmp_path / "instrumental" / "instrumental_sidecar.npz",
+                 track_ids=np.array(list(voice)), voice_prob=np.array(list(voice.values())))
+    chosen, report = order_short_genre(
+        bundle=bundle, candidates=[{"rating_key": tid} for tid in ids], target=target, requested=20,
+        artifact_path=str(tmp_path / "artifact.npz"), db_path="unused", cohesion_mode="dynamic", pace_mode="off",
+        overrides={"pier_bridge": {"instrumental_enabled": instrumental}}, seed_epoch=seed_epoch,
+    )
+    return {track["rating_key"] for track in chosen}, report["playlist_stats"]["playlist"]
+
+
+SHORT_POOL = [("bedhead-sung", "Bedhead"), ("bedhead-inst", "Bedhead"), ("low-sung", "Low"), ("labradford-inst", "Labradford")]
+SHORT_VOICE = {"bedhead-sung": 0.95, "bedhead-inst": 0.04, "low-sung": 0.97, "labradford-inst": 0.03}
+
+
+def test_short_order_instrumental_prefers_instrumental_tracks_and_artists(tmp_path):
+    chosen, stats = _short_order(tmp_path, SHORT_POOL, target=2, voice=SHORT_VOICE)
+    assert chosen == {"bedhead-inst", "labradford-inst"}
+    assert stats["instrumental"]["enabled"] and stats["instrumental"]["admitted_count"] == 0
+
+    # Still a preference: a vocal track fills the playlist when nothing else can, and is reported.
+    chosen, stats = _short_order(tmp_path, SHORT_POOL, target=3, voice=SHORT_VOICE)
+    assert chosen == {"bedhead-inst", "low-sung", "labradford-inst"}
+    assert stats["instrumental"]["admitted_count"] == 1
+
+
+def test_short_order_instrumental_survives_regenerating(tmp_path):
+    for epoch in range(4):
+        chosen, _ = _short_order(tmp_path, SHORT_POOL, target=3, voice=SHORT_VOICE, seed_epoch=epoch)
+        assert "bedhead-inst" in chosen
+
+
+def test_short_order_reports_an_instrumental_lean_that_cannot_act(tmp_path):
+    plain, plain_stats = _short_order(tmp_path, SHORT_POOL, target=2, instrumental=False)
+    assert plain == {"bedhead-sung", "low-sung"} and "instrumental" not in plain_stats
+    chosen, stats = _short_order(tmp_path, SHORT_POOL, target=2)
+    assert chosen == plain
+    assert not stats["instrumental"]["enabled"] and stats["instrumental"]["inactive_reason"]
+
+
 def test_short_order_checks_weakest_join_before_total():
     # 0, 1, 2 has a larger total, but 0, 2, 1 avoids its poor final join.
     scores = np.array([[-np.inf, 0.99, 0.55], [-np.inf, -np.inf, 0.20], [-np.inf, 0.55, -np.inf]])
