@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { TrackTable } from "./TrackTable";
 import { PlayerProvider } from "../contexts/PlayerContext";
 import type { TrackOut } from "../lib/types";
@@ -54,5 +54,32 @@ describe("TrackTable responsive columns", () => {
     // Hover-reveal is desktop-only affordance; touch needs it always visible
     // (docs/UI_UX_DISCIPLINE.md T3).
     expect(screen.getByTestId("kebab-btn").className).toContain("pointer-coarse:opacity-60");
+  });
+});
+
+describe("TrackTable track lengths", () => {
+  const lengths = () => screen.getAllByTestId("track-length").map((cell) => cell.textContent);
+
+  it("shows each track's length as minutes and seconds, and a dash when it is unknown", () => {
+    render(
+      <PlayerProvider>
+        <TrackTable tracks={[
+          track({ duration_ms: 245_000 }), track({ position: 1, duration_ms: 3_903_400 }), track({ position: 2, duration_ms: 0 }),
+        ]} />
+      </PlayerProvider>,
+    );
+    expect(lengths()).toEqual(["4:05", "65:03", "—"]);
+  });
+
+  it("sorts by length from the column header", () => {
+    render(
+      <PlayerProvider>
+        <TrackTable tracks={[
+          track({ duration_ms: 200_000 }), track({ position: 1, duration_ms: 90_000 }), track({ position: 2, duration_ms: 400_000 }),
+        ]} />
+      </PlayerProvider>,
+    );
+    fireEvent.click(screen.getByText("Length"));
+    expect(lengths()).toEqual(["6:40", "3:20", "1:30"]);
   });
 });

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 // Unmodified horizontal white RGB logo from the Logo & Fonts kit at https://tidal.com/press.
 import tidalLogo from "../assets/tidal-wide-white-rgb.png";
 import { api, type ApiError } from "../lib/api";
+import { formatDuration } from "../lib/duration";
 import { friendlyError } from "../lib/errors";
 import { btnGhost, btnPrimary } from "../lib/ui";
 import type {
@@ -80,11 +81,6 @@ const exportLabels = {
   pending: "Pending",
   uncertain: "Unverified",
 };
-
-function formatDuration(duration: number | null | undefined) {
-  const seconds = duration == null ? null : Math.round(duration / 1000);
-  return seconds == null ? null : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
 
 function recordingLabel({ title, artist, album, version, duration_ms }: TidalRecording) {
   return [title, version, artist, album, formatDuration(duration_ms)].filter(Boolean).join(" · ");

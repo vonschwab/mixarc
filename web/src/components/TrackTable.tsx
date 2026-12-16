@@ -9,6 +9,7 @@ import {
 import { useState } from "react";
 import type { TrackOut } from "../lib/types";
 import { usePlayer } from "../contexts/PlayerContext";
+import { formatDuration } from "../lib/duration";
 import { useMediaQuery } from "../lib/useMediaQuery";
 import { GenreChips } from "./GenreChips";
 import { chip } from "../lib/ui";
@@ -88,6 +89,15 @@ export function TrackTable({ tracks, blacklisted, onContextAction }: TrackTableP
           </div>
         );
       },
+    }),
+    col.accessor("duration_ms", {
+      header: "Length",
+      cell: (c) => (
+        // The library stores 0 when it has no length for a file.
+        <span data-testid="track-length" className="font-mono text-xs text-muted">
+          {formatDuration(c.getValue() || null) ?? "—"}
+        </span>
+      ),
     }),
     col.accessor((track) => track.transition_score === undefined ? track.sonic_similarity : track.transition_score, {
       id: "transition_score",
