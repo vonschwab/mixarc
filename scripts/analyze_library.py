@@ -2438,6 +2438,34 @@ def _voice_run(cfg, *, force, cancellation_check):
     )
 
 
+def _together_run(cfg, *, force, cancellation_check):
+    from src.analyze.energy_runner import run_together_scan
+    return run_together_scan(
+        cfg, repo_root=ROOT_DIR, force=force, logger=logger,
+        cancellation_check=cancellation_check,
+    )
+
+
+def _voice_rides_with_energy(ctx: Dict, force: bool) -> bool:
+    """True when this run also scans voice and has tracks for it: then one pass does both.
+
+    A track needing both is decoded and embedded once. A track needing one gets only that
+    head. If voice is not requested, or has nothing pending, energy scans alone as before.
+    """
+    if "voice" not in (ctx.get("stages_requested") or ()):
+        return False
+    return force or _voice_pending(Path(ctx["out_dir"]))[0] > 0
+
+
+def _fingerprint_skip_allowed(ctx: Dict, stage: str) -> bool:
+    """Whether a matching fingerprint may skip this stage.
+
+    `scan` and `muq` check their own caches. A stage whose work an earlier stage already did
+    in this run still goes through its function, so the run report says so.
+    """
+    return stage not in ("scan", "muq") and stage not in (ctx.get("scanned_together") or {})
+
+
 def _checkpoint_metadata_for_wsl(db_path) -> None:
     """Fold metadata.db's WAL into the main file before a WSL extractor reads it.
 
@@ -2527,18 +2555,36 @@ def _run_essentia_stage(ctx: Dict, *, name: str, unavailable: str, count_pending
 
 
 def stage_energy(ctx: Dict) -> Dict:
-    """Scan arousal/danceability into <artifact>/energy/energy_sidecar.npz (the pace axis)."""
+    """Scan arousal/danceability into <artifact>/energy/energy_sidecar.npz (the pace axis).
+
+    When the `voice` stage is also requested and has tracks to scan, the same pass scans
+    voice too (one decode and embedding per track); `stage_voice` then reports that scan.
+    """
+    def run(cfg, *, force, cancellation_check):
+        if not _voice_rides_with_energy(ctx, force):
+            return _energy_run(cfg, force=force, cancellation_check=cancellation_check)
+        both = _together_run(cfg, force=force, cancellation_check=cancellation_check)
+        ctx.setdefault("scanned_together", {})["voice"] = both["voice"]
+        return both["energy"]
+
     return _run_essentia_stage(
         ctx, name="energy", unavailable="energy/arousal features unavailable",
-        count_pending=_energy_pending, run=_energy_run,
+        count_pending=_energy_pending, run=run,
     )
 
 
 def stage_voice(ctx: Dict) -> Dict:
     """Scan voice probability into <artifact>/instrumental/instrumental_sidecar.npz.
 
-    The Instrumental checkbox reads it; a track with no result counts as average.
+    The Instrumental checkbox reads it; a track with no result counts as average. When the
+    energy stage scanned voice in this run's shared pass, report that scan instead of
+    starting another (also under --force: each track was already redone once).
     """
+    shared = (ctx.get("scanned_together") or {}).get("voice")
+    if shared is not None:
+        logger.info("stage_voice: scanned together with energy (%d track(s)); nothing more to scan",
+                    shared.get("processed", 0))
+        return {"skipped": False, "pending": shared.get("processed", 0), "scanned_with": "energy", **shared}
     return _run_essentia_stage(
         ctx, name="voice", unavailable="the Instrumental checkbox treats new tracks as average",
         count_pending=_voice_pending, run=_voice_run,
@@ -2889,6 +2935,7 @@ def run_pipeline(
         "artifacts_dirty": False,
         "config_hash": config_hash,
         "library_root": cfg.library_music_directory,
+        "stages_requested": stages_requested,
     }
 
     def _check_cancelled() -> None:
@@ -2937,7 +2984,7 @@ def run_pipeline(
             last_fp = get_last_fingerprint(conn, stage)
             # MuQ checks its independent caches even if the track IDs are the same.
             # Audio can change in place, or a track can have a middle clip but no endpoints.
-            allow_skip = stage not in ("scan", "muq")
+            allow_skip = _fingerprint_skip_allowed(ctx, stage)
             ctx["force_stage"] = bool(last_fp and fingerprint_before != last_fp)
             pending_count, pending_label = estimate_stage_units(ctx, stage)
             pending_msg = ""
@@ -2971,6 +3018,8 @@ def run_pipeline(
                 continue
 
             run_reason = "forced" if args.force else ("fingerprint_changed" if last_fp and fingerprint_before != last_fp else "required")
+            if stage in (ctx.get("scanned_together") or {}):
+                run_reason = "scanned_with_energy"
             logger.info(
                 "run_id=%s | stage=%s | decision=%s | reason=%s | pending=%s",
                 run_id,

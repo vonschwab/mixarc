@@ -12,13 +12,16 @@ runtime never imports this). Invoke with /opt/ess/bin/python.
 - Resumable: append-only JSONL checkpoint; re-running skips done track_ids.
 - Parallel: spawn pool (TF-safe -- essentia imported only inside workers,
   AFTER thread env is pinned to 1, never at module top).
-- Writes ONLY to <artifact>/energy/; backs up an existing sidecar timestamped
-  before overwrite. Touches nothing else in the artifact dir.
+- Writes ONLY to <artifact>/energy/ (or <out-dir>/energy/ with --out-dir); backs up an
+  existing sidecar timestamped before overwrite. Touches nothing else in the artifact dir.
+- scripts/extract_essentia_sidecars.py runs this head and the voice head on one decode
+  and one embedding per track; the feature maths below (energy_fields) is shared with it.
 
 Usage (from WSL, repo on /mnt/c):
     /opt/ess/bin/python scripts/extract_energy_sidecar.py --workers 14
     /opt/ess/bin/python scripts/extract_energy_sidecar.py --merge-only
     /opt/ess/bin/python scripts/extract_energy_sidecar.py --limit 50   # smoke
+    /opt/ess/bin/python scripts/extract_energy_sidecar.py --out-dir /tmp/scratch --track-ids a,b
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ import json
 import os
 import sqlite3
 import time
+from typing import Any
 
 import numpy as np
 
@@ -44,7 +48,17 @@ EMB_PB = f"{MODELS}/msd-musicnn-1.pb"
 AV_PB = f"{MODELS}/emomusic-msd-musicnn-2.pb"
 DANCE_PB = f"{MODELS}/danceability-msd-musicnn-1.pb"
 
-_emb = _av = _dc = None
+_emb: Any = None  # loaded per worker by _init(); essentia is only imported there
+_av: Any = None
+_dc: Any = None
+
+
+def set_out_dir(artifact_dir: str) -> None:
+    """Write checkpoint and sidecar under <artifact_dir>/energy/ instead of the live artifact."""
+    global OUTDIR, CKPT, SIDECAR
+    OUTDIR = os.path.join(artifact_dir, "energy")
+    CKPT = os.path.join(OUTDIR, "checkpoint.jsonl")
+    SIDECAR = os.path.join(OUTDIR, "energy_sidecar.npz")
 
 
 def _win_to_wsl(p: str) -> str:
@@ -113,10 +127,31 @@ def _init() -> None:
     essentia.log.warningActive = False
     import essentia.standard as es
 
-    global _emb, _av, _dc
+    global _emb
     _emb = es.TensorflowPredictMusiCNN(graphFilename=EMB_PB, output="model/dense/BiasAdd")
+    load_head()
+
+
+def load_head() -> None:
+    """Load the arousal/valence and danceability models (they read the shared embedding)."""
+    import essentia.standard as es
+
+    global _av, _dc
     _av = es.TensorflowPredict2D(graphFilename=AV_PB, output="model/Identity")
     _dc = es.TensorflowPredict2D(graphFilename=DANCE_PB, output="model/Softmax")
+
+
+def energy_fields(emb, av, dc) -> dict:
+    """The checkpoint fields for one track, from its embedding and the two head outputs."""
+    aro = av[:, 1]
+    return {
+        "valence": round(float(np.mean(av[:, 0])), 4),
+        "arousal_p10": round(float(np.percentile(aro, 10)), 4),
+        "arousal_p50": round(float(np.percentile(aro, 50)), 4),
+        "arousal_p90": round(float(np.percentile(aro, 90)), 4),
+        "danceability": round(float(np.mean(dc[:, 0])), 4),
+        "frames": int(emb.shape[0]),
+    }
 
 
 def _process(item: tuple[str, str | None]) -> dict:
@@ -130,18 +165,7 @@ def _process(item: tuple[str, str | None]) -> dict:
         if len(audio) == 0:
             return {"track_id": tid, "error": "empty_audio"}
         emb = _emb(audio)
-        av = _av(emb)
-        dc = _dc(emb)
-        aro = av[:, 1]
-        return {
-            "track_id": tid,
-            "valence": round(float(np.mean(av[:, 0])), 4),
-            "arousal_p10": round(float(np.percentile(aro, 10)), 4),
-            "arousal_p50": round(float(np.percentile(aro, 50)), 4),
-            "arousal_p90": round(float(np.percentile(aro, 90)), 4),
-            "danceability": round(float(np.mean(dc[:, 0])), 4),
-            "frames": int(emb.shape[0]),
-        }
+        return {"track_id": tid, **energy_fields(emb, _av(emb), _dc(emb))}
     except Exception as ex:  # noqa: BLE001
         return {"track_id": tid, "error": repr(ex)[:200]}
 
@@ -203,11 +227,18 @@ def _parse_args(argv=None):
     ap.add_argument("--limit", type=int, default=0, help="process at most N (smoke test)")
     ap.add_argument("--merge-only", action="store_true")
     ap.add_argument("--force", action="store_true", help="re-process all tracks, ignoring checkpoint")
+    ap.add_argument("--track-ids", type=str, default="", help="comma-separated track_ids to restrict to")
+    ap.add_argument(
+        "--out-dir", type=str, default="",
+        help="write <out-dir>/energy/ instead of the live artifact's energy/ (scratch runs)",
+    )
     return ap.parse_args(argv)
 
 
 def main() -> None:
     args = _parse_args()
+    if args.out_dir:
+        set_out_dir(args.out_dir)
 
     os.makedirs(OUTDIR, exist_ok=True)
     if args.merge_only:
@@ -215,6 +246,11 @@ def main() -> None:
         return
 
     tids = _artifact_track_ids()
+    wanted = {t.strip() for t in args.track_ids.split(",") if t.strip()}
+    if wanted:
+        if wanted - set(tids):
+            raise ValueError(f"track_ids not in artifact: {sorted(wanted - set(tids))}")
+        tids = [t for t in tids if t in wanted]
     paths = _paths_for(tids)
     done = _done_ids()
     todo = [(t, paths.get(t)) for t in tids if (args.force or t not in done)]

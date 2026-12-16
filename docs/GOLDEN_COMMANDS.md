@@ -73,8 +73,8 @@ python scripts/analyze_library.py
 | 9 | `publish` | Writes `release_effective_genres` — the genre authority. First-ever publish backs up `metadata.db`. |
 | 10 | `genre-sim` | Builds the graph-based genre similarity matrix. |
 | 11 | `artifacts` | Builds `data_matrices_step1.npz`, then auto-folds the MuQ (and any other sonic) sidecar back in. |
-| 12 | `energy` | Essentia arousal/valence/danceability sidecar (WSL-only; the pace/energy axis). |
-| 13 | `voice` | Essentia voice-probability sidecar for tracks without one (WSL-only; the Instrumental checkbox). |
+| 12 | `energy` | Essentia arousal/valence/danceability sidecar (WSL-only; the pace/energy axis). When `voice` is also requested and has pending tracks, it scans both in one pass (one decode and embedding per track). |
+| 13 | `voice` | Essentia voice-probability sidecar for tracks without one (WSL-only; the Instrumental checkbox). Reported as `scanned_with_energy` when the `energy` stage already scanned it in the same run. |
 | 14 | `popularity` | Last.fm top-tracks popularity sidecar (for popular-seeds / bangers). |
 | 15 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (legacy steering source). |
 | 16 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, `X_sonic_variant` must equal the configured variant or it errors loudly. |

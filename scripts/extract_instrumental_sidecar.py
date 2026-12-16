@@ -6,6 +6,9 @@ sidecar under <artifact>/instrumental/ — it never touches the energy/pace path
 
 voice_prob = mean over frames of the *voice* softmax column (column order read
 from the model .json, never guessed).
+
+When the energy stage is scanned in the same run, scripts/extract_essentia_sidecars.py
+reads each file once and feeds both heads; voice_fields below is shared with it.
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ import argparse
 import json
 import os
 import time
-from typing import Iterable
+from typing import Any, Iterable
 
 # Must be set BEFORE numpy is imported: this venv's numpy links OpenBLAS
 # (MAX_THREADS=64) which sizes its pthread pool at first use, and under
@@ -59,9 +62,17 @@ EMB_PB = f"{MODELS}/msd-musicnn-1.pb"
 VI_PB = f"{MODELS}/voice_instrumental-msd-musicnn-1.pb"
 VI_JSON = f"{MODELS}/voice_instrumental-msd-musicnn-1.json"
 
-_emb = None
-_vi = None
-_VOICE_COL = 1  # overwritten in _init() from the model .json
+_emb: Any = None  # loaded per worker by _init(); essentia is only imported there
+_vi: Any = None
+_VOICE_COL = 1  # overwritten in load_head() from the model .json
+
+
+def set_out_dir(artifact_dir: str) -> None:
+    """Write checkpoint and sidecar under <artifact_dir>/instrumental/ instead of the live artifact."""
+    global OUTDIR, CKPT, SIDECAR
+    OUTDIR = os.path.join(artifact_dir, "instrumental")
+    CKPT = os.path.join(OUTDIR, "checkpoint.jsonl")
+    SIDECAR = os.path.join(OUTDIR, "instrumental_sidecar.npz")
 
 
 def voice_column_index(model_json_path: str) -> int:
@@ -89,10 +100,23 @@ def _init() -> None:
     essentia.log.warningActive = False
     import essentia.standard as es
 
-    global _emb, _vi, _VOICE_COL
+    global _emb
     _emb = es.TensorflowPredictMusiCNN(graphFilename=EMB_PB, output="model/dense/BiasAdd")
+    load_head()
+
+
+def load_head() -> None:
+    """Load the voice/instrumental model (it reads the shared embedding)."""
+    import essentia.standard as es
+
+    global _vi, _VOICE_COL
     _vi = es.TensorflowPredict2D(graphFilename=VI_PB, output="model/Softmax")
     _VOICE_COL = voice_column_index(VI_JSON)
+
+
+def voice_fields(emb, vi, voice_col: int) -> dict:
+    """The checkpoint fields for one track, from its embedding and the voice head's softmax."""
+    return {"voice_prob": round(float(np.mean(vi[:, voice_col])), 4), "frames": int(emb.shape[0])}
 
 
 def _process(item: tuple[str, str | None]) -> dict:
@@ -106,9 +130,7 @@ def _process(item: tuple[str, str | None]) -> dict:
         if len(audio) == 0:
             return {"track_id": tid, "error": "empty_audio"}
         emb = _emb(audio)
-        vi = _vi(emb)  # (frames, 2)
-        voice_prob = float(np.mean(vi[:, _VOICE_COL]))
-        return {"track_id": tid, "voice_prob": round(voice_prob, 4), "frames": int(emb.shape[0])}
+        return {"track_id": tid, **voice_fields(emb, _vi(emb), _VOICE_COL)}  # _vi -> (frames, 2)
     except Exception as exc:  # never crash the pool on one track
         return {"track_id": tid, "error": repr(exc)[:200]}
 
@@ -215,11 +237,19 @@ def _parse_args(argv=None):
         default="",
         help="comma-separated track_ids to restrict to (validate-first curated smoke)",
     )
+    ap.add_argument(
+        "--out-dir",
+        type=str,
+        default="",
+        help="write <out-dir>/instrumental/ instead of the live artifact's instrumental/ (scratch runs)",
+    )
     return ap.parse_args(argv)
 
 
 def main() -> None:
     args = _parse_args()
+    if args.out_dir:
+        set_out_dir(args.out_dir)
     os.makedirs(OUTDIR, exist_ok=True)
     if args.merge_only:
         print(f"wrote {_merge()}")

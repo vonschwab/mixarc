@@ -6,6 +6,9 @@ The Windows runtime never imports essentia; this module shells out to
 energy (the pace axis) under <artifact>/energy/, voice probability (the
 Instrumental checkbox) under <artifact>/instrumental/. Both use the same
 environment, configured under `analyze.energy`.
+
+When a run needs both, `run_together_scan` launches `extract_essentia_sidecars.py`, which
+decodes and embeds each track once and still writes the two checkpoints and sidecars.
 """
 from __future__ import annotations
 
@@ -127,6 +130,8 @@ _RESULT_RE = re.compile(
 )
 _SIDECAR_RE = re.compile(r"^wrote\s+(\S+):")
 _PROCESSED_RE = re.compile(r"^scan pass done:\s+(\d+)\s+tracks\b")
+# Combined pass only: how many tracks each head actually scanned.
+_TOGETHER_RE = re.compile(r"^scanned together:\s+energy=(\d+)\s+voice=(\d+)")
 
 
 def _run_wsl_extractor(
@@ -139,11 +144,16 @@ def _run_wsl_extractor(
     logger,
     cancellation_check: Optional[Callable[[], None]] = None,
     popen: Callable = subprocess.Popen,
+    sidecars: tuple[str, ...] = (),
 ) -> dict:
     """Run a WSL extractor, stream progress to logger, return parsed counts.
 
     Cancellation is checked once per output line, so an extractor has to print
     progress regularly to be cancellable.
+
+    A single-sidecar extractor returns one flat dict. With `sidecars` (file-name stems, one
+    per sidecar the extractor writes) the `wrote <path>: ok=...` lines are kept apart by
+    sidecar and the result is {stem: counts}, each with its own `processed` and `sidecar`.
     """
     wsl_repo = win_path_to_wsl(str(repo_root))
     inner = (
@@ -162,6 +172,7 @@ def _run_wsl_extractor(
         bufsize=1,
     )
     result = {"ok": 0, "missing": 0, "error": 0, "total": 0, "sidecar": None}
+    per_sidecar = {stem: dict(result) for stem in sidecars}
     try:
         for raw in proc.stdout:  # type: ignore[union-attr]
             if cancellation_check is not None:
@@ -173,14 +184,22 @@ def _run_wsl_extractor(
             scanned = _PROCESSED_RE.match(line)
             if scanned:
                 result["processed"] = int(scanned.group(1))
+            together = _TOGETHER_RE.match(line)
+            if together:
+                for stem, count in zip(sidecars, together.groups()):
+                    per_sidecar[stem]["processed"] = int(count)
             m = _RESULT_RE.search(line)
-            if m:
-                result["ok"], result["missing"], result["error"], result["total"] = (
-                    int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)),
-                )
             sm = _SIDECAR_RE.match(line)
-            if sm:
-                result["sidecar"] = sm.group(1)
+            target = result
+            if sidecars:
+                target = next((per_sidecar[stem] for stem in sidecars if sm and stem in sm.group(1)), None)
+            if target is not None:
+                if m:
+                    target["ok"], target["missing"], target["error"], target["total"] = (
+                        int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)),
+                    )
+                if sm:
+                    target["sidecar"] = sm.group(1)
         rc = proc.wait()
     except BaseException:
         try:
@@ -194,7 +213,9 @@ def _run_wsl_extractor(
         raise
     if rc != 0:
         raise RuntimeError(f"{label} extractor exited with code {rc}")
-    return result
+    for counts in per_sidecar.values():
+        counts.setdefault("processed", result.get("processed", 0))
+    return per_sidecar if sidecars else result
 
 
 def run_energy_scan(cfg: EnergyConfig, **kwargs) -> dict:
@@ -210,3 +231,16 @@ def run_voice_scan(cfg: EnergyConfig, **kwargs) -> dict:
     """
     return _run_wsl_extractor(
         cfg, script="-m scripts.extract_instrumental_sidecar", label="voice", **kwargs)
+
+
+def run_together_scan(cfg: EnergyConfig, **kwargs) -> dict:
+    """Scan energy and voice in one pass: {"energy": counts, "voice": counts}.
+
+    Keywords as for `_run_wsl_extractor`. Each head's counts read like its own single scan's
+    (energy over the whole sidecar, voice over this run) and carry `processed`, the number of
+    tracks that head scanned. Launched as a module for the same reason as `run_voice_scan`.
+    """
+    res = _run_wsl_extractor(
+        cfg, script="-m scripts.extract_essentia_sidecars", label="energy+voice",
+        sidecars=("energy_sidecar", "instrumental_sidecar"), **kwargs)
+    return {"energy": res["energy_sidecar"], "voice": res["instrumental_sidecar"]}

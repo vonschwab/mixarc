@@ -179,3 +179,65 @@ def test_run_energy_scan_cancel_terminates():
                            logger=logging.getLogger("test"),
                            cancellation_check=cancel, popen=fake_popen)
     assert proc_holder["p"].terminated is True
+
+
+_TOGETHER_LINES = [
+    "artifact=110 done=0 todo=60 workers=2\n",
+    "  25/60  2.00 trk/s  ETA 0.0h\n",
+    "scan pass done: 60 tracks in 0.01h\n",
+    "scanned together: energy=60 voice=48\n",
+    "wrote /x/energy/energy_sidecar.npz: ok=100 missing=1 error=2 total=110\n",
+    "wrote /x/instrumental/instrumental_sidecar.npz: ok=45 missing=1 error=2 total=48\n",
+]
+
+
+def test_run_together_scan_reads_each_sidecars_own_counts(caplog):
+    captured = {}
+
+    def fake_popen(cmd, **kw):
+        captured["cmd"] = " ".join(cmd)
+        return _FakeProc(_TOGETHER_LINES, returncode=0)
+
+    with caplog.at_level(logging.INFO):
+        res = er.run_together_scan(er.EnergyConfig(workers=2), repo_root=Path(r"C:\repo"), force=False,
+                                   logger=logging.getLogger("test"), popen=fake_popen)
+    assert res == {
+        "energy": {"ok": 100, "missing": 1, "error": 2, "total": 110, "processed": 60,
+                   "sidecar": "/x/energy/energy_sidecar.npz"},
+        "voice": {"ok": 45, "missing": 1, "error": 2, "total": 48, "processed": 48,
+                  "sidecar": "/x/instrumental/instrumental_sidecar.npz"},
+    }
+    # Launched as a module (it imports the `scripts` package) with the same worker count.
+    assert "-m scripts.extract_essentia_sidecars --workers 2" in captured["cmd"]
+    assert "--force" not in captured["cmd"]
+    assert "energy+voice: scan pass done" in caplog.text
+
+
+def test_run_together_scan_force_flag():
+    def fake_popen(cmd, **kw):
+        assert "--force" in " ".join(cmd)
+        return _FakeProc(_TOGETHER_LINES, 0)
+
+    er.run_together_scan(er.EnergyConfig(), repo_root=Path("C:/r"), force=True,
+                         logger=logging.getLogger("test"), popen=fake_popen)
+
+
+def test_run_together_scan_nonzero_raises_and_cancel_terminates():
+    with pytest.raises(RuntimeError, match="exit"):
+        er.run_together_scan(er.EnergyConfig(), repo_root=Path("C:/r"), force=False,
+                             logger=logging.getLogger("test"),
+                             popen=lambda cmd, **kw: _FakeProc(["boom\n"], returncode=2))
+
+    holder = {}
+
+    def fake_popen(cmd, **kw):
+        holder["p"] = _FakeProc(["line1\n", "line2\n"], returncode=0)
+        return holder["p"]
+
+    def cancel():
+        raise KeyboardInterrupt("cancelled")
+
+    with pytest.raises(KeyboardInterrupt):
+        er.run_together_scan(er.EnergyConfig(), repo_root=Path("C:/r"), force=False,
+                             logger=logging.getLogger("test"), cancellation_check=cancel, popen=fake_popen)
+    assert holder["p"].terminated is True

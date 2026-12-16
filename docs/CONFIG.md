@@ -57,6 +57,12 @@ and `voice` (the vocal scan behind the Instrumental checkbox). It is WSL-only, b
 no native Windows wheel. The energy sidecar is the data source for the `pace_mode` axis's
 energy-rescue and (currently off) energy-arc levers.
 
+When one run asks for both stages, a track that needs both is decoded and embedded once (the two
+models read the same embedding) in a single WSL pass run by the `energy` stage. Each stage keeps its own
+checkpoint and sidecar, a track that needs only one gets only that head, and the run report lists `voice`
+with the reason `scanned_with_energy`. Either stage alone, or `voice` after `energy` is skipped, scans on its own;
+`--force` with both redoes each track once.
+
 | Key | Shipped default | What it does |
 |---|---|---|
 | `distro` | `Ubuntu-22.04` | WSL distro hosting the Essentia venv. |
