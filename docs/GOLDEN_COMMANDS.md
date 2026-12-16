@@ -30,7 +30,12 @@ python tools/doctor.py
 ```
 
 Checks, in order: Python version (3.11+), required dependencies importable, module imports,
-`config.yaml` present and valid, `data/metadata.db` schema + row counts, artifact `.npz` files.
+`config.yaml` present and valid, satellite data paths (in a satellite clone: that the config
+points at the canonical `data/`), `data/metadata.db` schema + row counts, artifact `.npz` files,
+and MuQ intro/outro scan coverage. The coverage check reads the artifact: it passes when at least
+99% of tracks have a scanned intro and outro, warns between 90% and 99% (or when the file is
+absent), and fails below 90% (or when the file is unreadable). The fix for a warn or fail is to
+run `python scripts/analyze_library.py`; its `muq` stage scans the missing intros and outros.
 Exit is a pass/warn/fail summary with actionable fixes, not a bare pass/fail.
 
 ```bash
@@ -61,7 +66,7 @@ python scripts/analyze_library.py
 | 2 | `genres` | MusicBrainz artist/release genres for tracks still missing them. |
 | 3 | `discogs` | Discogs release/master genres + styles per album (needs `DISCOGS_TOKEN`). |
 | 4 | `lastfm` | Last.fm top tags → enrichment sidecar (deterministic classification only, no LLM). |
-| 5 | `sonic` | Legacy beat3tower hand-built features (rhythm/timbre/harmony towers — the sonic *rollback* space, no longer the runtime default). |
+| 5 | `sonic` | beat3tower hand-built features stored in `metadata.db`. The pace axis reads BPM and onset rate from them; the sonic space itself is MuQ. |
 | 6 | `muq` | MuQ-MuLan contrastive sonic embedding → `muq_sidecar.npz`. **No-ops unless `muq` is the active sonic variant** (variant-gated, resumable/incremental otherwise). |
 | 7 | `adjudicate` | Album-grain Claude (Sonnet) genre adjudication — the production genre path. |
 | 8 | `apply` | Deterministic (no-LLM) materialize of adjudications; escalations → human review queue. |
@@ -73,23 +78,45 @@ python scripts/analyze_library.py
 | 14 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (legacy steering source). |
 | 15 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, `X_sonic_variant` must equal the configured variant or it errors loudly. |
 
-**There is no separate `mert` stage.** MERT and the tower sonic space were removed from the
-codebase (SP-B, 2026-07-01/02) — MuQ is the sole learned sonic embedding, and `sonic` now only
-produces the legacy rollback towers. Don't add `--stages ...,mert,...`; it isn't a registered
-stage and `analyze_library.py` will reject it as unknown.
+There is no `mert` stage: MuQ is the only learned sonic embedding. `--stages ...,mert,...` is
+rejected as unknown.
 
 **Two stages exist in code but are excluded from the default order** — pass them explicitly via
 `--stages` if you need them:
 - `mbid` — MusicBrainz ID backfill/repair (`--force-no-match` / `--force-error` /
   `--force-reject` / `--force-all` target its retry buckets).
-- `enrich` — the legacy tag-grain enrichment path (Haiku-default, chunked). Superseded by
-  `adjudicate`+`apply`; kept for one-off tag review, not part of the production run.
+- `enrich` — tag-grain enrichment (chunked). Superseded by `adjudicate`+`apply`; kept for one-off
+  tag review, not part of the production run. See [`AI_GENRE_ENRICHMENT.md`](AI_GENRE_ENRICHMENT.md).
+
+### Backup before the first write
+
+Before the first stage that can write `data/metadata.db` (`scan`, `mbid`, `genres`, `discogs`,
+`sonic`, `publish`), the run takes one integrity-checked backup next to the database, named
+`metadata.db.analyze_prerun.<YYYYmmdd_HHMMSS>.db`, and keeps the newest three. If the backup fails
+or is not clean, the run stops before writing anything and says so. A `--dry-run`, or a run whose
+stages do not write the database, takes none.
+
+### MusicBrainz failures
+
+The `genres` stage retries a failed MusicBrainz request (503, 429, timeout, connection error) up
+to three times, then stores the lookup as `failed`. Failed lookups are retried on the next run;
+only a real "nothing found" is stored as `no_match` and skipped. The stage prints how many
+artists or albums failed. Rows that an older run stored as `no_match` during an outage can be
+found and reset with:
+
+```bash
+python scripts/reset_mb_503_no_match.py            # dry run: reads logs/analyze/*.log, changes nothing
+python scripts/reset_mb_503_no_match.py --apply    # backs up metadata.db, then writes to it
+```
+
+`--apply` writes to `data/metadata.db`: run it only deliberately. Rows it cannot tie to a logged
+503 are listed as uncertain and left alone.
 
 ### Common invocations
 
 ```bash
-# Run a subset of stages (comma-separated, order is normalized to the canonical order
-# regardless of how you list them)
+# Run a subset of stages (comma-separated; sorted to the canonical order and
+# de-duplicated, however you list them)
 python scripts/analyze_library.py --stages scan,muq,artifacts,verify
 
 # Re-run a stage even if its fingerprint says nothing changed
@@ -117,7 +144,7 @@ python scripts/analyze_library.py --config config.yaml --db-path data/metadata.d
 |------|---------|-------|
 | `--config` | `config.yaml` | |
 | `--db-path` | from config | Override DB path. |
-| `--stages` | all 15, canonical order | Comma-separated; unknown stage names raise. |
+| `--stages` | all 15, canonical order | Comma-separated, sorted to canonical order; unknown stage names raise. |
 | `--workers` | `auto` | Workers for the `sonic` stage. |
 | `--energy-workers` | config `analyze.energy.workers` | Workers for the WSL `energy` stage. |
 | `--limit` | none | Caps tracks processed for `sonic`/`artifacts`. |
@@ -126,19 +153,20 @@ python scripts/analyze_library.py --config config.yaml --db-path data/metadata.d
 | `--force-no-match` / `--force-error` / `--force-reject` / `--force-all` | off | `mbid` stage: reprocess specific retry buckets. |
 | `--out-dir` | default artifact dir | Output directory for artifacts. |
 | `--dry-run` | off | Print the plan, make no writes. |
+| `--no-preflight` | off | Skip the connectivity check of configured services (Last.fm, Discogs, the enrichment provider). Same as `analyze.preflight: false`. |
 | `--progress` / `--no-progress` | on | Toggle progress logging. |
 | `--progress-interval` | `15.0` s | |
 | `--progress-every` | `500` items | |
 | `--verbose` | off | Per-item DEBUG logging. |
 | `--lastfm-api-key` | env `LASTFM_API_KEY` / config | For the `lastfm` stage. |
-| `--model` | provider default | Model override for the legacy `enrich` stage. |
+| `--model` | provider default | Model override for the `enrich` stage. |
 | `--adjudicate-model` | `sonnet` | Model for the `adjudicate` stage. |
 | `--enrich-chunk-size` | `50` | Tags per adjudication chunk, `enrich` stage only. |
-| `--beat-sync` | — | **Deprecated**: legacy sonic mode is disabled; flag is a no-op. |
 
-Genre enrichment (`adjudicate`, `apply`, and the legacy `enrich`) runs through the Claude Agent
-SDK against your Claude Max subscription — **no per-call API billing**, but it does require the
-`ai` extra installed and Claude Code authenticated on the machine running the pipeline.
+The `adjudicate` stage uses the provider in `ai_genre.provider` (default `zero_touch`: free
+APIs, no LLM). With `claude_code`, calls go through the Claude Agent SDK on your Claude
+subscription (no per-call billing; needs the `ai` extra and Claude Code signed in). See
+[`AI_GENRE_ENRICHMENT.md`](AI_GENRE_ENRICHMENT.md).
 
 ---
 
@@ -156,8 +184,9 @@ python main_app.py --artist "Radiohead" --tracks 30
 # Anchor on a specific seed track within that artist
 python main_app.py --artist "David Bowie" --track "Life On Mars" --tracks 30
 
-# Generate for a genre
+# Generate for a genre (--genre-strategy character, the default, or related)
 python main_app.py --genre "ambient" --tracks 30
+python main_app.py --genre "ambient" --genre-strategy related
 
 # Dry run — preview without writing M3U files
 python main_app.py --artist "Radiohead" --dry-run
@@ -200,6 +229,8 @@ Choices: `balanced` (default) | `tight` | `exploratory` | `sonic_only` | `genre_
 | Flag | Notes |
 |------|-------|
 | `--tracks N` | Playlist length (default 30). |
+| `--popular-seeds {off,on,fire}` | Pier selection from the artist's most-played Last.fm tracks (overrides `artist_style.popular_seeds_mode`). |
+| `--log-level LEVEL` / `--debug` / `--quiet` / `--log-file PATH` / `--show-run-id` | Logging controls; see [`LOGGING.md`](LOGGING.md). The log file defaults to `playlist_generator.log` in the working directory. |
 | `--anchor-seed-ids "id1,id2"` | Fix pier seeds by `rating_key` (artist mode only). |
 | `--artist-only` | Restrict the pool to the requested artist — no discovery. |
 | `--verbose` | DEBUG logging incl. transition metrics + constraint enforcement — **the first thing to reach for when a generation looks wrong; see the `playlist-testing` skill.** |
@@ -224,13 +255,34 @@ route a harness through the policy layer — see the `playlist-testing` skill.
 python tools/serve_web.py                 # build web/dist, serve, open browser — port 8770
 python tools/serve_web.py --no-build       # skip the frontend rebuild (iterating via `npm run dev`, or fast restart)
 python tools/serve_web.py --no-browser     # don't auto-open a browser tab
-python tools/serve_web.py --port 8080 --host 0.0.0.0
+python tools/serve_web.py --port 8080     # another port
 ```
+
+`mixarc` (the console script installed with the package) starts the same server and takes the same
+flags plus `--config PATH`.
+
+The server listens on `127.0.0.1` only. A non-loopback `--host` (such as `0.0.0.0`) is refused
+unless `MIXARC_LAN_PASSWORD` is set (the page then asks for HTTP Basic credentials: user `mixarc`
+and that password). For phone access, set `MIXARC_LAN_PASSWORD` and `MIXARC_LAN_ADDRESS` (a
+private IPv4 address of this machine) and keep `--host 127.0.0.1`: the server adds a second
+listener on that address.
 
 `serve_web.py` rebuilds `web/dist` on every launch unless `--no-build` is passed — the FastAPI
 app spawns one long-lived worker subprocess at startup (`src/playlist_gui/worker.py`); it does
 **not** hot-reload on a `worker.py` edit, restart the server for those to take effect. See the
 `web-gui` skill for the full trap catalog (stale dist, worker restart, silently-dropped results).
+
+---
+
+## 4. Database and satellite helpers
+
+```bash
+python tools/copy_db_safe.py <dest>                            # atomic, integrity-checked snapshot of metadata.db
+python tools/create_satellite.py --name PG3_SAT3 --port 8773   # new satellite clone
+```
+
+Back the database up only this way. A raw file copy of an open database can capture a torn WAL
+state and corrupt an index.
 
 ---
 

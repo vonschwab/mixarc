@@ -1,7 +1,7 @@
 {
   "worktree": {
     "baseRef": "head",
-    "symlinkDirectories": ["data", "web/node_modules"]
+    "symlinkDirectories": ["web/node_modules"]
   },
   "hooks": {
     "PreToolUse": [

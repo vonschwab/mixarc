@@ -1,9 +1,15 @@
 """PreToolUse hook: deny destructive ops against irreplaceable data.
 
-Guards the three targets CLAUDE.md marks as never-writable / irreplaceable:
+Guards the targets CLAUDE.md marks as never-writable / irreplaceable:
   - data/metadata.db          the SQLite track DB (days to re-analyze)
   - data/archive/mert_2026/   archived MERT shards/sidecar (~55h CPU)
+  - muq_sidecar.npz and *_muq_endpoints_10s.npz, plus the muq_endpoints_10s/
+    checkpoint folder: the live MuQ embeddings and the intro/outro scan (many CPU hours)
   - the audio library root     config.yaml `music_directory` (read-only forever)
+
+The MuQ files are guarded against by-hand deletes, moves, redirects and Edit/Write only.
+The analyze `muq` stage writes them through Python, which this hook never inspects, and
+the `.bak_<stamp>` and `.tmp.npz` neighbours it creates do not match (see MUQ_*_PAT).
 
 Denies deletes, moves/renames, output redirects, PowerShell content-writes,
 sqlite3 write statements, python open(...,'w'/'a'/...), and raw file COPIES of the
@@ -31,6 +37,11 @@ PROJECT_DIR = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 # `metadata.db-wal` / `-shm` still match, since they are live DB state.
 DB_PAT = r"metadata\.db(?![.\w])"
 ARCHIVE_PAT = r"data/archive/mert_2026"
+# The live MuQ files. `(?![.\w])` lets muq_sidecar.bak_<stamp>.npz and muq_sidecar.npz.tmp.npz
+# through, the same way DB_PAT lets metadata.db.bak through.
+MUQ_SIDECAR_PAT = r"muq_sidecar\.npz(?![.\w])"
+MUQ_ENDPOINTS_PAT = r"muq_endpoints_10s\.npz(?![.\w])"
+MUQ_CHECKPOINT_PAT = r"/muq_endpoints_10s(?![.\w])"
 
 
 def _audio_root():
@@ -69,6 +80,28 @@ def _protected():
             "name": "the MERT archive (data/archive/mert_2026/)",
             "pattern": ARCHIVE_PAT,
             "detail": "archived embeddings, ~55h CPU to regenerate — never delete or overwrite.",
+        },
+        {
+            "name": "the MuQ sidecar (muq_sidecar.npz)",
+            "pattern": MUQ_SIDECAR_PAT,
+            "detail": (
+                "the live MuQ embeddings, many CPU hours to regenerate — never delete or "
+                "overwrite by hand. The `muq` analyze stage writes it atomically and keeps "
+                "a .bak_<stamp> copy."
+            ),
+        },
+        {
+            "name": "the MuQ intro/outro companion (*_muq_endpoints_10s.npz)",
+            "pattern": MUQ_ENDPOINTS_PAT,
+            "detail": (
+                "the intro/outro vectors behind the 20% outro-to-intro transition score — "
+                "never delete or overwrite by hand. The `muq` analyze stage publishes it."
+            ),
+        },
+        {
+            "name": "the MuQ intro/outro scan checkpoints (data/artifacts/muq_endpoints_10s/)",
+            "pattern": MUQ_CHECKPOINT_PAT,
+            "detail": "resumable scan checkpoints, many CPU hours of work — never delete or overwrite by hand.",
         },
     ]
     audio = _audio_root()

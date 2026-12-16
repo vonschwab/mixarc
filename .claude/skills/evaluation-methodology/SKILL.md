@@ -9,7 +9,7 @@ description: Use when designing, running, or reporting any similarity/ranking/A-
 
 ## Pre-flight checklist (before trusting any number)
 
-1. **Full pool, not samples.** Rank/score against the complete scanned library (the full `beat3tower_32k` artifact, ~32k tracks), never a seeds-only or convenience subset. A sample "validation" is how the whitening evaluation went wrong. The full-pool run is minutes, not hours — pay it.
+1. **Full pool, not samples.** Rank/score against the complete scanned library (the full `beat3tower_32k` artifact, about 45,000 tracks), never a seeds-only or convenience subset. A sample "validation" is how the whitening evaluation went wrong. The full-pool run is minutes, not hours — pay it.
 2. **Verify data provenance of both arms.** Before comparing A vs B, confirm each side is what you think it is: file mtimes, array shapes, and a fingerprint (hash a few rows) against expectations. We once compared against a production NPZ an experiment had overwritten — the comparison was A-vs-A and the conclusion was garbage.
 3. **Experiments never write to production artifact paths.** Outputs go under `docs/run_audits/<experiment>/` (the audition convention) or an explicitly experimental path. Anything that must touch `data/artifacts/` requires the timestamped-backup discipline in CLAUDE.md. If you discover a production path *was* overwritten, treat it as a live incident, not just an invalid experiment — the runtime may be serving the experimental data right now. Check what's live and restore from backup before anything else.
 4. **Generation-based evals go through the fidelity harness.** Multi-pier seeds via `generate_like_gui` — see the **playlist-testing** skill. Single-seed topology produces pathological segment structures that invalidate calibration.
@@ -39,8 +39,8 @@ description: Use when designing, running, or reporting any similarity/ranking/A-
 
 ## Existing harnesses (adapt, don't rebuild)
 
-- **Sonic audition:** `scripts/research/sonic_audition_build.py` / `_serve.py` / `_analyze.py`; findings pattern in `docs/SONIC_PHASE2_HARMONY_FINDINGS.md`.
-- **Genre audition:** `scripts/research/genre_audition_build.py` / `_serve.py` / `_analyze.py` (graph vs co-occurrence vs decoy); spec `docs/superpowers/specs/2026-06-09-genre-similarity-audition-design.md`, plan `docs/superpowers/plans/2026-06-10-genre-similarity-audition-harness.md`.
+- **Sonic audition:** `scripts/research/sonic_audition_build.py` / `sonic_audition_serve.py` / `sonic_audition_analyze.py`; findings pattern in `docs/archive/findings/SONIC_PHASE2_HARMONY_FINDINGS.md`.
+- **Genre audition:** `scripts/research/genre_audition_build.py` / `genre_audition_serve.py` / `genre_audition_analyze.py` (graph vs co-occurrence vs decoy); spec `docs/archive/superpowers/specs/2026-06-09-genre-similarity-audition-design.md`, plan `docs/archive/superpowers/plans/2026-06-10-genre-similarity-audition-harness.md`.
 - **Output convention:** manifests + `index.json` under `docs/run_audits/<experiment>/`.
 
 ## Maintenance protocol

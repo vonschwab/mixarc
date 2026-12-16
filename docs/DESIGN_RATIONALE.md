@@ -71,6 +71,26 @@ The sonic similarity space has been replaced twice, each time because measuremen
   `transition_weights` / `tower_weights` knobs are gone — a single contrastive space has nothing
   to reweight.
 
+### The outro → intro term
+- **Decision:** `T` blends two logistics: **20%** outro → intro (the outgoing track's last 10 s
+  against the incoming track's first 10 s) on its **own** sigmoid (centered 0.20, scale 0.10), and
+  **80%** whole-track on the per-variant sigmoid above. Seed ordering and tag-anchor placement use
+  whole-track similarity only.
+- **Why:** the endpoint cosine sits in a much lower band than the whole-track cosine (realistic
+  candidates: median ~0.25 against ~0.56). Scored on the whole-track sigmoid at 70%, the term was
+  near zero for most candidates; the search chased rare outro/intro matches, gave up whole-track
+  fit, and dragged mean `T` from ~0.85 to ~0.58, which also left the relative tail-DP and repair
+  triggers on their 0.30 absolute floor. Piers are never adjacent, so a pier's own intro or outro
+  carries no listening signal for ordering them.
+- **Evidence:** in blind clip ratings the outro → intro cosine tracked seam quality (Spearman
+  +0.52) and the whole-track cosine did not; in blind whole-playlist comparisons the 70% order
+  ranked clearly worst, middle-only first, and the 35% own-sigmoid blend a close second. The owner
+  chose 20%. A 20-second window was no better than 10 on the clip set. Full numbers:
+  `docs/MUQ_TRANSITION_HANDOFF_2026-12-15.md`.
+- **Status:** live at 20%, tunable (`pier_bridge.transition_scoring`, Knob 3b). The 20% split has
+  not yet been listened to as a whole. Fade-out outros score lower on outro → intro whatever
+  follows them.
+
 ---
 
 ## Genre: a published graph, not free-text tags
@@ -304,8 +324,8 @@ which of a seed artist's own tracks become piers. Full detail: `TECHNICAL_PLAYLI
   tempo-closeness), worth reviving only for *intentional directional* arcs, not anti-whiplash.
   **Corridor Phase 2 finding:** every per-mode pace band field (`bpm_bridge_max_log_distance`,
   `energy_arc_band`, `pace_rescue_k_energy`, …) was silently unreachable from `config.yaml` —
-  `resolve_pace_mode` was called with no `overrides` argument at all. Fixed (`_resolve_pace_overrides`,
-  `src/playlist/pipeline/core.py:246`) without changing any shipped default; see
+  `resolve_pace_mode` was called with no `overrides` argument at all. Fixed (`_resolve_pace_overrides`
+  in `src/playlist/pipeline/core.py`) without changing any shipped default; see
   `PLAYLIST_ORDERING_TUNING.md` Knob 5 for the now-live override surface.
 
 ---
@@ -322,8 +342,11 @@ which of a seed artist's own tracks become piers. Full detail: `TECHNICAL_PLAYLI
   degenerate target (unmappable tag, missing dense sidecar) degrades to a loud warning + inert, not
   a crash. The chips read the **authority** (`resolved_genres_for_artist`, observed-leaf+legacy,
   inferred hubs excluded) — a new authority reader, not a raw-tag read.
-- **Status:** live (artist-mode GUI). A designed **stage-2 beam-level lever was deliberately not
-  built** — the stage-1 gate ("build it only if logs show under-delivery") never tripped.
+- **Status:** live in artist mode and in seeds mode (the chips come from the staged seeds'
+  genres; `PLAYLIST_ORDERING_TUNING.md` Knob 6d). The **beam-level lever** is built:
+  `tag_steering_sonic_beam_weight` (artist mode, 0 because a weight sweep showed the pool is the
+  binding lever there) and `tag_steering_seed_beam_weight` (seeds mode, 0.5, because corridor
+  pooling now hands the beam the on-tag tracks). See `BEAM_CONTRACT.md` invariant I1.
 
 ### Popular-seeds / "Oops All Bangers"
 - **Decision:** two independent, off-by-default popularity features — `popular_seeds_mode`

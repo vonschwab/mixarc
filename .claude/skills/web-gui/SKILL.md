@@ -50,7 +50,7 @@ Miss any link and it breaks silently. For a new command `foo`:
 ## Cancellation model (read before touching it)
 
 - The worker `main()` runs **tracked commands on a worker thread** so the reader stays free to dispatch `cancel` inline. Do **not** reintroduce a single blocking `for line in sys.stdin: process_command(line)` loop — that was the bug: cancel sat unread until the command finished. `emit_event` is guarded by `_stdout_lock` because two threads emit.
-- **Cancellation is honored only at safe, committed checkpoints** (data-safety rule): stage boundaries in `analyze_library.run_pipeline` (`_check_cancelled()`), and *between* MERT tracks (`run_extraction(cancellation_check=…)` flushes completed shards in a `finally` first). **Never add a cancel check mid-DB-write.** A long stage (enrich, mert) won't stop instantly — by design.
+- **Cancellation is honored only at safe, committed checkpoints** (data-safety rule): stage boundaries in `analyze_library.run_pipeline` (`_check_cancelled()`), and inside the checkpointed scans that take a `cancellation_check` (the MuQ intro/outro scan, `muq_endpoint_scan.scan_catalog`, and the energy scan, `energy_runner`), which keep their completed work before stopping. **Never add a cancel check mid-DB-write.** A long stage (`muq`, `energy`, `adjudicate`) won't stop instantly — by design.
 - Single-flight: the bridge runs one tracked command at a time (`BridgeBusy`→409). Cancel is the exception (untracked, inline).
 
 ## Trap Catalog (each cost a debugging cycle)
@@ -62,7 +62,7 @@ Miss any link and it breaks silently. For a new command `foo`:
 | Stale stage/enum list in `request_models.py` | a stage checkbox does nothing; `LibraryPipelineRequest` runs ALL stages | `ANALYZE_LIBRARY_STAGE_ORDER` + `AnalyzeLibraryStage` must mirror `analyze_library.STAGE_ORDER_DEFAULT`; `_clean_stages` drops unknown stages then falls back to all. |
 | Non-playlist result dropped | `job.tool_result` is null; analyze/enrich summary never shows | `apply_event` had only the `result_type=="playlist"` branch; use the generic `elif etype=="result"` → `tool_result`. |
 | Policy disables a feature silently | dj_bridging off on every web run | web app must resolve seed artist keys so `derive_runtime_config` can enable it; missing keys → conservative off. |
-| Long command "hangs" | quiet terminal for minutes during enrich/mert | not hung — enrich = chunked Claude calls; mert ≈ 50 h CPU. GUI has no `--limit`, so a GUI mert run does the full sweep. Use the CLI with `--limit N` for smoke tests. |
+| Long command "hangs" | quiet terminal for minutes during adjudicate/muq | not hung — adjudicate = chunked Claude calls; a first `muq` extraction and intro/outro scan are many CPU hours. GUI has no `--limit`, so a GUI muq run does the full sweep. Use the CLI with `--limit N` for smoke tests. |
 | Missing `done` event | bridge stays busy; next request → 409 forever | every handler must `emit_done(...)` on all paths (success, error, cancel, pause). |
 | Inline (untracked) handler does a WRITE | review panel 500s during a scan; cancel starves too | untracked handlers run on the READER thread; a write/DDL there blocks behind a tracked job's write txn for `busy_timeout`, wedging the reader. Read-only + WAL only. Sidecar is WAL (`SidecarStore.connect`); `get_review_queue_page(readonly=True)` uses `connect_readonly` + no `initialize()`. (2026-06-12) |
 | Uncaught `asyncio.TimeoutError`/worker-down in an endpoint | bare HTTP 500 + scary traceback, no signal | `bridge.command` raises `WorkerTimeout`/`WorkerUnavailable`; global handlers in `create_app` map them to 504/503. New `bridge.command`/`submit` caller? It's covered automatically — don't let a raw timeout escape. |
@@ -70,7 +70,15 @@ Miss any link and it breaks silently. For a new command `foo`:
 | **Worker result line > 64KB kills the bridge** | command 60s-timeout; jobs stuck "running"; 409 spam — same symptom set as above | The worker emits each result as ONE NDJSON line; the bridge reads with `asyncio.StreamReader.readline()` (default limit **65,536 B**). The review `limit=50` page is ~192KB → `LimitOverrunError` → read loop dies → all futures time out. `create_subprocess_exec(..., limit=2**24)` raises it; `_read_loop` fails pending futures on exit so a future overrun is instant, not a 60s hang. **When you add an endpoint/handler that returns a big payload, mind the line size.** (2026-06-12, the actual multi-day Genre Review root cause) |
 | **Harness passes, real GUI fails** | every test/repro green, user still hits the bug | The harness used toy params (`limit=3`) while the GUI sends `limit=50`. **Reproduce through the REAL HTTP server (`serve_web.py` + curl) with the EXACT params the client sends** — not a bridge/asyncio harness with convenient values. This single discipline would have caught the 64KB bug on day one. |
 
+| **Redirected `serve_web.py` output dies on cp1252** | a scratch server started with `> file 2>&1` exits at startup with `UnicodeEncodeError: '\u2192'` | the startup banner prints `→`; a redirected Windows console stream is cp1252. Start throwaway servers with `PYTHONUTF8=1`. (2026-12-14) |
+
 ## Testing the web layer
+
+**Scratch server for write-path checks (2026-12-14):** to exercise Radio history, exports or any
+anchor-relative write without touching the live `data/radio_history.db`, set `MIXARC_HOME` to a
+scratch folder holding a `config.yaml` whose `database_path` / `artifact_path` are absolute
+(`tools/create_satellite.py::rewrite_config_text` does the rewrite), then
+`serve_web.py --port <spare> --no-browser --no-build`. The library DB is only read.
 
 **Windows trap (cost a full debugging cycle, 2026-06-12):** `TestClient` runs the app on an anyio portal loop that does NOT faithfully read the *real* worker subprocess's stdout — a real-worker endpoint call **times out under TestClient even when the code is correct** (the FAKE worker stub works fine; the discrepancy is the trap). Two reliable ways to verify a real-worker endpoint on Windows:
 - Pure `asyncio.run` driving `WorkerBridge` directly (Proactor loop — subprocess pipes work).

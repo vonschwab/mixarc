@@ -3,7 +3,7 @@
 **What this is.** The authoritative, enforced contract for the pier-bridge beam search — the engine
 that fills each segment between two piers with an interior of bridge tracks. The beam is this
 codebase's most delicate hotspot (`src/playlist/pier_bridge/beam.py` + the segment loop and post-beam
-cascade in `src/playlist/pier_bridge_builder.py`, ~5.3k LOC). Read this **before** changing anything in
+cascade in `src/playlist/pier_bridge_builder.py`, the largest file in the engine). Read this **before** changing anything in
 the beam or its scoring.
 
 **Why a contract.** The beam's per-candidate score is a sum of ~20 optional terms, and it is trivially
@@ -13,8 +13,7 @@ invariants that must hold, and — the "live" part — names the test that enfor
 the beam, keep these tests green or update this contract in the same commit. A claim here without a
 green test next to it is a bug in this document.
 
-Line references are anchors (they drift); the cited **function names and test files** are stable. When
-in doubt, grep the function, not the line.
+This document cites **function names and test files**, not line numbers; grep the function.
 
 ---
 
@@ -25,9 +24,10 @@ The per-candidate **ranking** score (`combined_score`) and the per-edge **transi
 (`T` / `trans_score_in_beam`) are two different numbers. Every "prefer this candidate" term — genre
 tie-break, waypoint, coverage, popularity, roam, seed-character, progress, `dest_pull`, and the tag-
 steering term (Task 6) — is added to `combined_score` only. `T` comes from a single function,
-`transition_metrics.score_transition_edge` (`transition_metrics.py:183`), called once per edge via the
-memoized `beam._score_shared_transition` (`beam.py:591`), and the recorded `edge_component["T"]` reads
-straight from that untouched result (`beam.py:1469`, tie-break path `beam.py:1614`). This is what lets
+`transition_metrics.score_transition_edge`, called once per edge via the memoized
+`beam._score_shared_transition`, and the recorded `edge_component["T"]` reads straight from that
+untouched result (in both the normal path and the tie-break path). `T` itself is 20% outro → intro
+plus 80% whole-track, each on its own sigmoid (`PLAYLIST_ORDERING_TUNING.md` Knob 3b). This is what lets
 the beam prefer on-tag / on-genre candidates *without* being able to degrade the edge quality the
 worst-edge machinery reads.
 **Enforced by:** `tests/unit/test_transition_metric_alignment.py` (asserts `trans_score_in_beam == reporter T`
@@ -82,7 +82,7 @@ silently change the other.
 
 `_beam_search_segment(pier_a, pier_b, interior_length, candidates, X_full, X_full_norm, X_start, X_mid,
 X_end, X_genre_norm, cfg, beam_width, **optional)` → `(interior_indices | None, genre_penalty_hits,
-edges_scored, failure_reason | None)` (`beam.py:159`).
+edges_scored, failure_reason | None)` (`beam.py`).
 
 - **Two sonic spaces, deliberately:** `X_full`/`X_start/mid/end` are the (optionally centered)
   *transition-space* matrices that feed `T`; `X_full_norm` is the plain L2-normalized sonic matrix used
@@ -93,14 +93,15 @@ edges_scored, failure_reason | None)` (`beam.py:159`).
   roam (`roam_detour_sonic`, `roam_dev_energy`); tag-steering (`sonic_tag_affinity`, `sonic_tag_beam_weight`).
 
 `build_pier_bridge_playlist(seed_track_ids, total_tracks, bundle, candidate_pool_indices, **optional)`
-(`pier_bridge_builder.py:437`) owns the segment loop and the post-beam cascade. It pulls sonic/genre
-matrices off `bundle`, not as raw arrays. It has exactly one production caller (`pipeline/core.py:919`).
+(`pier_bridge_builder.py`) owns the segment loop and the post-beam cascade. It pulls sonic/genre
+matrices off `bundle`, not as raw arrays. It has exactly one production caller
+(`generate_playlist_ds` in `pipeline/core.py`).
 
 ---
 
 ## Candidate ranking score (`combined_score`)
 
-Built per candidate, in execution order (`beam.py:1250-1425`; the tie-break path `beam.py:1500-1643`
+Built per candidate, in execution order (inside `_beam_search_segment`; its tie-break path
 re-applies the same arithmetic, only gating the multiplicative genre penalty on the tie-break band):
 
 ```
@@ -133,7 +134,7 @@ new_score    = state.score + combined_score + dest_pull    # dest_pull (0.10) is
 progress monotonicity, segment-pool-too-small. Opt-in / inert by default: BPM & onset bands (both
 `inf`), anti-alignment `is_broken_transition` (only with `center_transitions=True`), genre-arc floor,
 local-sonic hard floor. **Note:** the legacy `transition_floor` hard-reject has been *removed*
-(`transition_metrics.py:243-251`); it no longer gates.
+(see `transition_metrics.py`); it no longer gates.
 
 **Soft penalties** subtract/multiply `combined_score` and never reject — see the block above for which
 are on by default.
@@ -159,7 +160,7 @@ segment (bit-identical, read-only sharing).
 4. **Greedy terminal fill** — last resort under `guarantee_feasible`; not a beam.
 5. **Tail-DP** (default ON) — re-optimize the last ≤2 slots' min-T (I3).
 6. Segment concatenation (piers de-duplicated across boundaries).
-7. **Edge-repair** (opt-in) — whole-playlist break-glass swaps (I3, local-pair; I4).
+7. **Edge-repair** (dataclass off, shipped on) — whole-playlist break-glass swaps (I3, local-pair; I4).
 8. **Edge-delete** (default ON) — remove-only worst-edge fix (I3; I4; `min_gap`-safe; cap 4).
 9. **Final edge-score recompute** — fresh `score_transition_edge` over the emitted playlist; this is the
    authoritative `T` in `stats`.
@@ -178,8 +179,8 @@ class of candidate." To add such a term:
    the pool/prototype is already resolved) — do not compute per-candidate inside the beam loop.
 2. **Thread it + its weight** through `build_pier_bridge_playlist` → `_beam_search_segment` as optional
    params defaulting to `None`/`0.0` (so every other caller is unaffected — I2).
-3. **Add it to `combined_score`, next to `coverage_bonus`, in BOTH passes** (normal `beam.py:~1397` and
-   tie-break `beam.py:~1524`). Never add it to `trans_score`/`edge_metric` (I1).
+3. **Add it to `combined_score`, next to `coverage_bonus`, in BOTH passes** (the normal path and the
+   tie-break path of `_beam_search_segment`). Never add it to `trans_score`/`edge_metric` (I1).
 4. **Gate on the feature being active** (`vector is not None and weight > 0`) and **log once per segment**
    at INFO when active (diagnostic logging is part of the feature).
 5. **Keep the weight small and soft** — the post-beam cascade (I3) is your safety net, but a term large
@@ -192,6 +193,12 @@ at any weight — the beam only reorders within the candidate pool it is handed,
 centered sonic-admission lever) is the binding lever for tag adherence, not the beam. The term remains
 wired, tested (contract I1), and documented here for opt-in experimentation; treat it as a demonstration
 of the extension pattern, not a live default.
+
+**Update 2026-12-15:** that sweep predates corridor pooling, which force-includes every on-tag
+track into each segment's corridor, so the beam is no longer handed a pool without them. Seed mode
+now runs the term at a gentle default (`tag_steering_seed_beam_weight=0.5`,
+`tag_steering_seed_worst_edge_band=0.05`; `PLAYLIST_ORDERING_TUNING.md` Knob 6d). Artist mode is
+unchanged at 0.0 and was not re-swept.
 
 **Known coverage gap:** the tag-steering term is threaded into the primary beam call but **not** into the
 micro-pier fallback (`micro_pier.py`). Mini-pier interior segments therefore do not get the on-tag bonus.

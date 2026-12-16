@@ -19,7 +19,7 @@ There is no "or". Answers like "read the authority *or* query `album_genres` dir
 
 | Layer | Where | Role | New consumers may read? |
 |---|---|---|---|
-| `data/layered_genre_taxonomy.yaml` | repo | Curated SP3a graph (455 genres). Source of truth for taxonomy *structure* | Build/steering code only, via `src/genre/graph_adapter.py` |
+| `data/layered_genre_taxonomy.yaml` | repo | Curated SP3a graph (679 canonical genre rows). Source of truth for taxonomy *structure* | Build/steering code only, via `src/genre/graph_adapter.py` |
 | `track_genres` / `album_genres` / `artist_genres` / `track_effective_genres` | metadata.db | Raw tags from files/MusicBrainz/Discogs/Last.fm. **Inputs** to enrichment | ❌ — last-resort display fallback only |
 | `ai_genre_source_pages`, `ai_genre_source_tags`, `ai_genre_tag_classifications`, **`enriched_genres`**, hybrid evidence, review queue — i.e. everything read via `SidecarStore` | ai_genre_enrichment.db | Pipeline-internal working data (collection + adjudication). `enriched_genres` looks like "the source of truth for collected tags" — it is not; it's pre-publish working data | ❌ never — not even when they "have more tags" |
 | `enriched_genre_signatures` | ai_genre_enrichment.db | **Deprecated** bandcamp-era layer. Never refreshed (`skipped_existing`); often 1–2 stale tags while the authority has 10–34 | ❌ — exists only as a documented mid-chain fallback in old display paths |
@@ -35,11 +35,17 @@ There is no "or". Answers like "read the authority *or* query `album_genres` dir
   — observed_leaf+legacy only (inferred hub families excluded by design), exact
   case-insensitive match on `tracks.artist`, ordered by (release_count, max_confidence).
 
+- Genres a set of tracks is *named* with, most common first (seed-mode genre-lean chips,
+  Radio Mode's Mixcloud tag suggestions): `genre_track_counts(conn, track_ids)`.
+- "Named with" predicate for your own query: `named_genre_clause(conn, alias="reg")`. Use it
+  instead of `assignment_layer NOT LIKE 'inferred%'` whenever the question is "which releases
+  ARE this genre" — see the umbrella trap below.
+
 Display fallback chain (legacy tolerance, NOT preference): **authority → signature → raw tags**. Never reorder it; never add an internal layer to it.
 
 ## Who writes what
 
-`scan/genres/discogs/lastfm` collect raw tags → `enrich` adjudicates into the sidecar → **`publish` is the ONLY writer of `release_effective_genres`** (timestamped metadata.db backup on first run) → `artifacts` bakes the authority into the artifact (`genre_source: graph`) → generation/display read artifact/authority.
+`scan/genres/discogs/lastfm` collect raw tags → `adjudicate` writes album-grain adjudications into the sidecar and `apply` materializes them → **`publish` is the ONLY writer of `release_effective_genres`** (timestamped metadata.db backup on first run) → `artifacts` bakes the authority into the artifact (`genre_source: graph`) → generation/display read artifact/authority.
 
 ## Trap catalog (real incidents — don't repeat them)
 
@@ -49,10 +55,12 @@ Display fallback chain (legacy tolerance, NOT preference): **authority → signa
 | GUI chips showed 1 genre for Blood Orange (authority had 34) — worker + 2 web endpoints read the signature first (fixed 2026-06-12) | `enriched_genre_signatures` | authority-first via `display_genre_names_for_track` |
 | Baseline test agent, asked to fix sparse genres, proposed reading `hybrid_source_terms_for_release` + `fuse_hybrid_evidence` | pipeline-internal evidence | the authority (it never found it) |
 | Dormant seam (found 2026-06-12, not live): `similarity_calculator._get_combined_genres` prefers signature genres when an `enriched_resolver` is passed — no production caller passes one. Do NOT wire it up as an "upgrade"; if runtime similarity should see published genres, that's the `genre_graph.source: layered` lane | would be `enriched_genre_signatures` | leave unwired |
-| **Enrichment trusted a stranger over the user** (2026-06-12): a Bandcamp *label storefront* page tagged a hardcore record "indie rock/pop" at 0.95 and the fusion **replaced** the user's correct file tags (which went to an unapplied review queue). Same page counted twice (`bandcamp_release` + `ai_enriched_accepted`). | n/a — collection/fusion bug | `hybrid_evidence.py`: bandcamp artist/label/unknown split, `ai_enriched_accepted` corroborating-only, `local_metadata` raised + never-drop, inject `track:file`. See `docs/GENRE_DATA_QUALITY_FINDINGS_2026-06-12.md` |
+| **Enrichment trusted a stranger over the user** (2026-06-12): a Bandcamp *label storefront* page tagged a hardcore record "indie rock/pop" at 0.95 and the fusion **replaced** the user's correct file tags (which went to an unapplied review queue). Same page counted twice (`bandcamp_release` + `ai_enriched_accepted`). | n/a — collection/fusion bug | `hybrid_evidence.py`: bandcamp artist/label/unknown split, `ai_enriched_accepted` corroborating-only, `local_metadata` raised + never-drop, inject `track:file`. See `docs/archive/findings/GENRE_DATA_QUALITY_FINDINGS_2026-06-12.md` |
 | **Last.fm name-collision** (2026-06-12): tags fetched by artist-name string → "Green-House" (ambient) got a Ukrainian hip-hop act's `hip hop`/`underground hip-hop`, published on all 6 albums. ~76 artists, mostly generic names. `extract-lastfm` stamps `identity_status="confirmed"` unconditionally. | `lastfm_tags` mis-identified at collection | Fusion now sends Last.fm-only → review; legacy cleaned by the surgical delta (Delta C). Source-side fix (stamp `probable`, verify identity) still open. |
 | **Inferred hub-families saturated the genre vector** (2026-06-12): artifact baked `inferred_family`/`parent` into `X_genre_*` → random-pair cosine p50≈0.42, genre signal near-useless. Plus `legacy` layer silently half-weighted (`.get(layer,0.5)`). | over-inclusion in artifact, not a wrong read | `build_beat3tower_artifacts.py`: observed_leaf+legacy full weight only; inferred excluded from vectors (re-enter via similarity matrix); unknown layer raises |
 | **Wholesale re-derivation un-decides good past calls** (2026-06-12): re-running the library through corrected fusion stripped correct Last.fm-only tags (Duster "dream pop") and re-materialization caused collateral (Beach Fossils lost 6 correct tags). | process trap, not a layer read | Surgical observed-leaf delta (`assignment_migration.py`): additive A / subtractive B+C, grandfather the rest. Never re-derive to deploy a policy fix. |
+
+| **Observed broad genres hide in `inferred_family`** (2026-12-15): publish files a broad genre under `inferred_family` even when it is the release's own tag. "ambient" (kind `umbrella`) is the ONLY row for 467 albums, so an "observed layers only" filter made an all-ambient seed set list no ambient chip and shrank the ambient sonic prototype to 345 tracks (4401 with the fix). | a correct layer, filtered too hard | `authority.named_genre_clause`: observed layers + `inferred_family` rows whose `genre_graph_canonical_genres.kind = 'umbrella'`; hub families (kind `family`: rock, electronic, jazz) stay out. Falls back to observed-only when the table has no `kind` column. |
 
 ## Red flags — stop and re-read the layer map
 

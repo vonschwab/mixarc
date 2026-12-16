@@ -1,54 +1,34 @@
-# React + TypeScript + Vite
+# MixArc web front-end
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React 19, TypeScript, Vite and Tailwind 4. The FastAPI app in `src/playlist_web/` serves the built
+bundle from `web/dist` and talks to the worker process over NDJSON; this folder holds only the
+browser code. For how the layers are wired, see the `web-gui` skill
+(`.claude/skills/web-gui/SKILL.md`); for layout, touch-target and token rules, see
+[`docs/UI_UX_DISCIPLINE.md`](../docs/UI_UX_DISCIPLINE.md).
 
-Currently, two official plugins are available:
+## Commands
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+Run from the repository root.
 
-## Expanding the ESLint configuration
+| Command | What it does |
+|---|---|
+| `python tools/serve_web.py` | Builds `web/dist`, starts the server (port 8770) and opens the browser. `--no-build` skips the build, `--port N` changes the port. |
+| `npm --prefix web run dev` | Vite dev server on 5173 with hot reload. It proxies `/api` and `/ws` to a server already running on 8770. |
+| `npm --prefix web run build` | Type-check (`tsc -b`) and build into `web/dist`. |
+| `npm --prefix web test` | Vitest unit and component tests (`src/**/*.test.ts(x)`). |
+| `npm --prefix web run test:e2e` | Playwright specs in `web/tests/`. It builds, then serves on port 8771 against the fake worker in `tests/fixtures/fake_worker.py`. |
+| `npm --prefix web run lint` | ESLint. |
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+The served GUI runs `web/dist`, not the source: an edit under `web/src/` is invisible until the
+bundle is rebuilt.
 
-```js
-export default tseslint.config({
-  extends: [
-    // Remove ...tseslint.configs.recommended and replace with this
-    ...tseslint.configs.recommendedTypeChecked,
-    // Alternatively, use this for stricter rules
-    ...tseslint.configs.strictTypeChecked,
-    // Optionally, add this for stylistic rules
-    ...tseslint.configs.stylisticTypeChecked,
-  ],
-  languageOptions: {
-    // other options...
-    parserOptions: {
-      project: ['./tsconfig.node.json', './tsconfig.app.json'],
-      tsconfigRootDir: import.meta.dirname,
-    },
-  },
-})
-```
+## Layout
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default tseslint.config({
-  plugins: {
-    // Add the react-x and react-dom plugins
-    'react-x': reactX,
-    'react-dom': reactDom,
-  },
-  rules: {
-    // other rules...
-    // Enable its recommended typescript rules
-    ...reactX.configs['recommended-typescript'].rules,
-    ...reactDom.configs.recommended.rules,
-  },
-})
-```
+- `src/App.tsx` mounts the Generate and Tools tabs and holds the restore and reconcile state.
+- `src/components/` holds the panels and dialogs; `GenerateControls.tsx` has the mode dials and the
+  One Each and Instrumental checkboxes, and `SeedTrackSection.tsx` has the First / Last seed-lock
+  buttons.
+- `src/lib/` holds the API client (`api.ts`), the WebSocket client (`ws.ts`), shared types and the
+  small pure helpers (`oneEach.ts`, `seedLocks.ts`, `playlistEdit.ts`).
+- `tests/` holds the Playwright specs, including the mobile screenshot sweep
+  (`mobile-audit.spec.ts`, output under `web/test-results/`).
