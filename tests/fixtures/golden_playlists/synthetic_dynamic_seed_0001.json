@@ -6,14 +6,17 @@
     "golden_track_0075",
     "golden_track_0020",
     "golden_track_0046",
-    "golden_track_0048"
+    "golden_track_0038",
+    "golden_track_0079",
+    "golden_track_0054",
+    "golden_track_0065"
   ],
-  "track_count": 7,
+  "track_count": 10,
   "metrics": {
-    "mean_transition": 0.12153204790995008,
-    "min_transition": 0.0045490467183107374,
+    "mean_transition": 0.18735272920698964,
+    "min_transition": 0.059539578787530356,
     "artist_diversity": 1.0,
-    "unique_artists": 7
+    "unique_artists": 10
   },
   "mode": "dynamic",
   "seed_info": {
