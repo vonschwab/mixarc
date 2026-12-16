@@ -37,7 +37,8 @@ _VERSION_WORDS = VERSION_KEYWORDS | _PERFORMANCE_WORDS | {
     "mastering", "remastering", "rvg", "unissued", "unreleased",
 }
 _TITLE_SUFFIX = re.compile(r"\s*(?:\(([^()]+)\)|\[([^\[\]]+)\])$")
-_TITLE_GUESTS = re.compile(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s[^()\[\]]*[)\]]|(?<=\S)\s+(?:feat\.|featuring)\s.+$")
+_BRACKETED_GUESTS = re.compile(r"\s*[(\[](?:feat\.?|ft\.?|featuring)\s[^()\[\]]*[)\]]")
+_OPEN_GUESTS = re.compile(r"(?<=\S)\s+(?:feat\.|featuring)\s.+$")
 _DROPPED_G = re.compile(r"\b(\w{2,}in)'(?!\w)")
 _YEAR = re.compile(r"(?:19|20)\d\d")
 _OTHER_PERFORMANCE_ALBUM = re.compile(
@@ -137,26 +138,35 @@ def _version_like(value: str) -> bool:
     return bool(_VERSION_WORDS.intersection(words) or any(_YEAR.fullmatch(word) for word in words))
 
 
+def _pop_versions(text: str) -> tuple[str, set[str]]:
+    """Take trailing version labels such as "(Live)" or "- 2019 Remaster" off a title."""
+    versions = set()
+    while True:
+        bracket = _TITLE_SUFFIX.search(text)
+        if bracket is not None:
+            prefix, suffix = text[:bracket.start()], bracket.group(1) or bracket.group(2)
+        else:
+            prefix, _, suffix = text.rpartition(" - ")
+        prefix, suffix = prefix.strip(), suffix.strip()
+        if not prefix or not _version_like(suffix):
+            return text, versions
+        text = prefix
+        versions.add(suffix)
+
+
 def _split_title(title: str, catalogue_version: str = "") -> tuple[str, frozenset[str]]:
     """Compare tagged versions whether they appear in the title or their own field."""
     key = _key(title)
-    base = _TITLE_GUESTS.sub("", key).strip() or key
+    base = _BRACKETED_GUESTS.sub("", key).strip() or key
     catalogue_version = _key(catalogue_version)
     versions = {catalogue_version} if catalogue_version else set()
-    while base:
-        bracket = _TITLE_SUFFIX.search(base)
-        if bracket is not None:
-            suffix = (bracket.group(1) or bracket.group(2)).strip()
-            prefix = base[:bracket.start()].strip()
-        else:
-            prefix, separator, suffix = base.rpartition(" - ")
-            if not separator:
-                break
-        if not prefix or not _version_like(suffix):
-            break
-        base = prefix
-        versions.add(suffix)
-    return _fold(base), frozenset(versions)
+    guests = _OPEN_GUESTS.search(base)
+    if guests is not None:
+        # A label can follow the guest's name: "Song feat. Guest (Live)".
+        versions |= _pop_versions(guests.group().strip())[1]
+        base = base[:guests.start()].strip()
+    base, labels = _pop_versions(base)
+    return _fold(base), frozenset(versions | labels)
 
 
 def recording_title_key(title: str) -> str:
@@ -210,13 +220,13 @@ def _plain_query(track: _LocalTrack) -> tuple[str, str]:
 
 
 def _album_key(album: str) -> str:
-    key = _key(album)
-    while True:
-        bracket = _TITLE_SUFFIX.search(key)
-        if bracket is None or not bracket.start() or _OTHER_PERFORMANCE_ALBUM.search(bracket.group().strip()):
-            break
+    """Drop edition labels. Labels such as (Live) stay, wherever they are listed."""
+    key, performance = _key(album), ""
+    while (bracket := _TITLE_SUFFIX.search(key)) is not None and bracket.start():
+        if _OTHER_PERFORMANCE_ALBUM.search(bracket.group().strip()):
+            performance = f"{bracket.group()} {performance}"
         key = key[:bracket.start()].strip()
-    return _fold(_ALBUM_SUFFIX.sub("", key) or key)
+    return _fold(f"{_ALBUM_SUFFIX.sub('', key) or key} {performance}")
 
 
 def _same_album(local: str, remote: str) -> bool:
@@ -267,6 +277,12 @@ def _match_rank(
         same_album = True
     elif not here and not comparable:
         return None
+    elif local_kind and not same_album:
+        # Another live or remix album is another performance, unless both titles
+        # name the same venue, date or remixer, or a compilation repeats the label.
+        named = (here & there) - _PERFORMANCE_WORDS
+        if not here or not named and len(comparable) == len(remote_albums):
+            return None
 
     if gap is None:
         if not same_album or credit != "same":
@@ -277,7 +293,7 @@ def _match_rank(
         return None
     return (
         0 if _fold(local.album) in map(_fold, remote_albums) else 1 if same_album else 2,
-        (gap or 0) // 1500,
+        _SAME_RELEASE_TOLERANCE_MS if gap is None else gap,
         credit != "same",
         local_versions != remote_versions,
         not candidate.explicit,
