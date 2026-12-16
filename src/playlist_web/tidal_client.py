@@ -221,6 +221,7 @@ def _candidate(
         duration_ms=_duration_ms(attributes.get("duration")),
         isrc=_text(attributes.get("isrc")) or None,
         albums=albums,
+        explicit=attributes.get("explicit") is True,
     )
 
 
@@ -514,14 +515,24 @@ class TidalClient:
     def _search_page(
         page: _JsonObject, included: dict[tuple[str, str], _JsonObject], title_key: str,
     ) -> Iterator[Candidate]:
+        incomplete = None
+        found = False
         for ref in _objects(page.get("data")):
             track = _object(included.get(("tracks", _id(ref, "tracks"))))
             title = _text(_object(track.get("attributes", {})).get("title"))
-            # Unrelated results can omit credits from the compound response.
-            # An incomplete hit with a possible matching title still fails closed.
             if title_key and title and recording_title_key(title) != title_key:
                 continue
-            yield _candidate(track, included)
+            try:
+                candidate = _candidate(track, included)
+            except TidalError as error:
+                # TIDAL can omit a credited name from the compound response.
+                # That hit can't be compared, but the complete ones still can.
+                incomplete = error
+                continue
+            found = True
+            yield candidate
+        if incomplete is not None and not found:
+            raise incomplete
 
     def search_tracks(self, title: str, artist: str) -> tuple[Candidate, ...]:
         return self._catalogue_lookup("/searchResults", {

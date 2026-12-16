@@ -76,8 +76,8 @@ class ControlledTidal:
             return (Candidate("30", title, (artist,), "Cindy", "Live", 200000),)
         if title == "Only A Fool Would Say That":
             return (
-                Candidate("41", title, (artist,), "Can't Buy A Thrill", duration_ms=178000),
-                Candidate("42", title, (artist,), "Can't Buy A Thrill", "Remastered", 178000),
+                Candidate("41", title, (artist,), "Can't Buy A Thrill", "Single Edit", 178000),
+                Candidate("42", title, (artist,), "Can't Buy A Thrill", "2022 Mix", 178000),
             )
         return ()
 
