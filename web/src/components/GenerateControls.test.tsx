@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { GenerateControls } from "./GenerateControls";
 import { api } from "../lib/api";
 
@@ -40,6 +40,50 @@ describe("GenerateControls disclosure", () => {
   });
 });
 
+describe("GenerateControls Radio channels", () => {
+  it("selects the channel before generation and keeps the Last.fm settings independent", async () => {
+    vi.spyOn(api, "radioChannels").mockResolvedValue({ channels: [
+      { id: "night-channel", name: "Night Radio" }, { id: "day-channel", name: "Day Radio" },
+    ] });
+    const onSubmit = vi.fn();
+    renderControls({ onSubmit });
+    await screen.findByRole("option", { name: "Night Radio" });
+    const selector = screen.getByRole("combobox", { name: "Radio channel" });
+    const generate = screen.getByTestId("generate-playlist");
+    fireEvent.change(screen.getByPlaceholderText("Artist name…"), { target: { value: "Acetone" } });
+    fireEvent.change(selector, { target: { value: "night-channel" } });
+    fireEvent.click(generate);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ radio_channel_id: "night-channel", recency_enabled: true }));
+    fireEvent.change(selector, { target: { value: "day-channel" } });
+    fireEvent.click(generate);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ radio_channel_id: "day-channel" }));
+    fireEvent.change(selector, { target: { value: "" } });
+    fireEvent.click(generate);
+    expect(onSubmit.mock.lastCall?.[0]).not.toHaveProperty("radio_channel_id");
+  });
+
+  it("opens another channel's archive without changing the channel for generation", async () => {
+    vi.spyOn(api, "radioChannels").mockResolvedValue({ channels: [
+      { id: "night-channel", name: "Night Radio" }, { id: "day-channel", name: "Day Radio" },
+    ] });
+    const archive = vi.spyOn(api, "radioArchive").mockResolvedValue({ episodes: [] });
+    const onSubmit = vi.fn();
+    renderControls({ onSubmit });
+    await screen.findByRole("option", { name: "Night Radio" });
+    const generationChannel = screen.getByRole("combobox", { name: "Radio channel" });
+    fireEvent.change(generationChannel, { target: { value: "night-channel" } });
+    fireEvent.click(screen.getByRole("button", { name: "Manage radio archives" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Radio archives" }));
+    fireEvent.change(dialog.getByRole("combobox", { name: "Channel archive" }), { target: { value: "day-channel" } });
+    await waitFor(() => expect(archive).toHaveBeenLastCalledWith("day-channel"));
+    await dialog.findByText("This channel’s archive is empty.");
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    fireEvent.change(screen.getByPlaceholderText("Artist name…"), { target: { value: "Acetone" } });
+    fireEvent.click(screen.getByTestId("generate-playlist"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ radio_channel_id: "night-channel" }));
+  });
+});
+
 describe("GenerateControls genre mode", () => {
   it("shows genre autocomplete suggestions in genre mode and picking one fills the input with the canonical name", async () => {
     vi.spyOn(api, "genresSearch").mockResolvedValue({
@@ -60,6 +104,20 @@ describe("GenerateControls genre mode", () => {
   it("hides the artist Style popover in genre mode", () => {
     renderControls({ mode: "genre" });
     expect(screen.queryByText(/style/i)).toBeNull();
+  });
+
+  it("defaults to Sonic character and submits an explicit related-genre selection", () => {
+    const onSubmit = vi.fn();
+    renderControls({ mode: "genre", onSubmit });
+    const choice = screen.getByRole("combobox", { name: "Genre selection" }) as HTMLSelectElement;
+    expect(choice.value).toBe("character");
+    const generate = screen.getByRole("button", { name: /generate/i });
+    fireEvent.change(screen.getByPlaceholderText("Genre…"), { target: { value: "slowcore" } });
+    fireEvent.click(generate);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ genre_strategy: "character" }));
+    fireEvent.change(choice, { target: { value: "related" } });
+    fireEvent.click(generate);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ genre_strategy: "related" }));
   });
 
   it("Enter submits when no genre suggestions are open", async () => {
@@ -373,5 +431,76 @@ describe("GenerateControls multi-artist blend", () => {
     );
 
     expect(screen.queryByPlaceholderText(/second artist/i)).toBeNull();
+  });
+});
+
+describe("GenerateControls seed-mode genre lean", () => {
+  const SEEDS = { seedTrackIds: ["t1", "t2", "t3"], seedDisplays: ["A - X", "B - Y", "C - Z"] };
+
+  // The popover closes itself when its trigger has no layout box, which is
+  // always the case in jsdom: give elements one so it can open.
+  function withLayout() {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
+  }
+
+  async function openLean() {
+    fireEvent.click(await screen.findByRole("button", { name: /genre lean/i }));
+    return within(await screen.findByTestId("steering-chips"));
+  }
+
+  it("lists the seeds' genres most common first and sends the chosen one", async () => {
+    withLayout();
+    const seedGenres = vi.spyOn(api, "seedGenres").mockResolvedValue({ genres: [
+      { name: "slowcore", count: 3 }, { name: "dream pop", count: 2 }, { name: "post-rock", count: 1 },
+    ] });
+    const onSubmit = vi.fn();
+    renderControls({ mode: "seeds", onSubmit, ...SEEDS });
+    const chips = await openLean();
+    expect(seedGenres).toHaveBeenCalledWith(["t1", "t2", "t3"]);
+    expect(chips.getAllByRole("button").map((b) => b.textContent)).toEqual(["slowcore3", "dream pop2", "post-rock1"]);
+    expect(chips.getByRole("button", { name: /slowcore/ }).getAttribute("title")).toBe("3 of 3 seeds");
+
+    fireEvent.click(screen.getByTestId("generate-playlist"));
+    expect(onSubmit.mock.lastCall?.[0].steering_tags).toBeUndefined();
+
+    fireEvent.click(chips.getByRole("button", { name: /slowcore/ }));
+    expect(chips.getByRole("button", { name: /slowcore/ }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("generate-playlist"));
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "seeds", steering_tags: ["slowcore"] }));
+  });
+
+  it("drops a chosen genre the new seed set no longer carries", async () => {
+    withLayout();
+    vi.spyOn(api, "seedGenres").mockImplementation(async (ids) => ({
+      genres: ids.includes("t3")
+        ? [{ name: "slowcore", count: 2 }, { name: "dream pop", count: 1 }]
+        : [{ name: "dream pop", count: 1 }],
+    }));
+    const onSubmit = vi.fn();
+    const view = renderControls({ mode: "seeds", onSubmit, ...SEEDS });
+    const chips = await openLean();
+    fireEvent.click(chips.getByRole("button", { name: /slowcore/ }));
+    fireEvent.click(chips.getByRole("button", { name: /dream pop/ }));
+
+    view.rerender(
+      <GenerateControls mode="seeds" onModeChange={() => {}} seedTrackIds={["t1"]} seedDisplays={["A - X"]}
+        onSubmit={onSubmit} busy={false} />,
+    );
+    await waitFor(() => expect(screen.queryByRole("button", { name: /slowcore/ })).toBeNull());
+    fireEvent.click(screen.getByTestId("generate-playlist"));
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ steering_tags: ["dream pop"] }));
+  });
+
+  it("explains an empty list instead of showing a blank card", async () => {
+    withLayout();
+    vi.spyOn(api, "seedGenres").mockResolvedValue({ genres: [] });
+    renderControls({ mode: "seeds", ...SEEDS });
+    fireEvent.click(await screen.findByRole("button", { name: /genre lean/i }));
+    expect(await screen.findByText("No published genres for these seeds, so there is nothing to lean toward.")).toBeTruthy();
+  });
+
+  it("is not offered in genre mode", () => {
+    renderControls({ mode: "genre" });
+    expect(screen.queryByRole("button", { name: /genre lean/i })).toBeNull();
   });
 });

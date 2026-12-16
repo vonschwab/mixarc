@@ -1,14 +1,5 @@
+import { fmtScore as fmt, transitionColor } from "../lib/transition";
 import type { PlaylistOut } from "../lib/types";
-
-function barColor(t: number): string {
-  if (t >= 0.6) return "var(--color-accent)";
-  if (t >= 0.4) return "var(--color-warn)";
-  return "var(--color-danger)";
-}
-
-function fmt(n: number | null | undefined): string {
-  return typeof n === "number" ? n.toFixed(2) : "—";
-}
 
 export function DiagnosticsPanel({ playlist }: { playlist: PlaylistOut | null }) {
   if (!playlist || playlist.tracks.length === 0) {
@@ -40,14 +31,16 @@ export function DiagnosticsPanel({ playlist }: { playlist: PlaylistOut | null })
 
   return (
     <div className="h-full overflow-y-auto p-3 text-xs" data-testid="diagnostics-content">
-      <div className="text-2xs uppercase tracking-[.08em] text-faint mb-1">Summary</div>
-      <div className="grid grid-cols-2 gap-x-3">
-        {stat("Mean", fmt(m?.mean_transition))}
-        {stat("Min", fmt(m?.min_transition))}
-        {stat("P10", fmt(m?.p10_transition))}
-        {stat("P90", fmt(m?.p90_transition))}
-        {stat("Artists", m?.distinct_artists != null ? String(m.distinct_artists) : "—")}
-        {stat("Tracks", String(playlist.track_count))}
+      <div className="lg:hidden">
+        <div className="text-2xs uppercase tracking-[.08em] text-faint mb-1">Summary</div>
+        <div className="grid grid-cols-2 gap-x-3">
+          {stat("Mean", fmt(m?.mean_transition))}
+          {stat("Min", fmt(m?.min_transition))}
+          {stat("P10", fmt(m?.p10_transition))}
+          {stat("P90", fmt(m?.p90_transition))}
+          {stat("Artists", m?.distinct_artists != null ? String(m.distinct_artists) : "—")}
+          {stat("Tracks", String(playlist.track_count))}
+        </div>
       </div>
 
       {weakest && (
@@ -64,7 +57,7 @@ export function DiagnosticsPanel({ playlist }: { playlist: PlaylistOut | null })
           <div key={e.i} className="flex items-center gap-1.5">
             <span className="text-2xs text-faint w-7 text-right shrink-0">{e.i}→{e.i + 1}</span>
             <div className="flex-1 h-1.5 bg-hairline rounded-sm overflow-hidden">
-              <div className="h-full rounded-sm" style={{ width: `${e.score * 100}%`, background: barColor(e.score) }} />
+              <div className="h-full rounded-sm" style={{ width: `${e.score * 100}%`, background: transitionColor(e.score) }} />
             </div>
             <span className="text-2xs font-mono text-faint w-8 text-right shrink-0">{e.score.toFixed(2)}</span>
           </div>

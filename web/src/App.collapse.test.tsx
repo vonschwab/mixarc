@@ -50,8 +50,8 @@ class DeadWebSocket {
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   readyState = 0;
-  constructor(_url: string) {}
-  send(_d: string) {}
+  constructor() {}
+  send() {}
   close() {}
 }
 

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { usePlayer } from "../contexts/PlayerContext";
-import type { SeedTrack, TrackOut } from "../lib/types";
+import type { SeedPositions, SeedTrack, TrackOut } from "../lib/types";
+import type { SeedLockSlot } from "../lib/seedLocks";
 import { GenreChips } from "./GenreChips";
 import { useInfiniteSearch } from "../lib/useInfiniteSearch";
-import { chip as CHIP } from "../lib/ui";
+import { btnToggle, btnToggleOff, btnToggleOn, chip as CHIP } from "../lib/ui";
 
 function seedToTrackOut(seed: SeedTrack, index: number): TrackOut {
   return {
@@ -19,23 +20,76 @@ function seedToTrackOut(seed: SeedTrack, index: number): TrackOut {
   };
 }
 
+// First / Last toggles for one seed row. Each is always visible (never
+// hover-only) and marks its pressed state with a check mark as well as color.
+// The width is fixed so the check mark appearing never moves the button, and
+// First and Last line up from row to row.
+function SeedLockButtons({
+  title,
+  heldValue,
+  mobile,
+  onToggle,
+}: {
+  title: string;
+  heldValue: 0 | -1 | undefined;
+  mobile: boolean;
+  onToggle: (slot: SeedLockSlot) => void;
+}) {
+  const slots: { slot: SeedLockSlot; label: string; value: 0 | -1; name: string; tip: string }[] = [
+    { slot: "first", label: "First", value: 0, name: `First: open the playlist with ${title}`, tip: "Open the playlist with this seed" },
+    { slot: "last", label: "Last", value: -1, name: `Last: close the playlist with ${title}`, tip: "Close the playlist with this seed" },
+  ];
+  return (
+    <div className={`flex items-center gap-1.5 ${mobile ? "mt-1" : ""}`}>
+      {slots.map(({ slot, label, value, name, tip }) => {
+        const on = heldValue === value;
+        return (
+          <button
+            key={slot}
+            type="button"
+            aria-pressed={on}
+            aria-label={name}
+            title={tip}
+            onClick={() => onToggle(slot)}
+            className={`${btnToggle} ${on ? btnToggleOn : btnToggleOff} ${mobile
+              ? "min-h-11 min-w-18 px-3"
+              : "min-h-6 w-16 px-2 pointer-coarse:min-h-11"}`}
+          >
+            {on && <span aria-hidden="true">✓</span>}
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function SeedTrackSection({
   tracks,
   onAdd,
   onRemove,
   onClear,
+  locks,
+  onToggleLock,
+  mobile = false,
 }: {
   tracks: SeedTrack[];
   onAdd: (track: SeedTrack) => void;
   onRemove: (id: string) => void;
   onClear: () => void;
+  locks: SeedPositions;
+  onToggleLock: (id: string, slot: SeedLockSlot) => void;
+  mobile?: boolean;
 }) {
+  // First/Last only mean something when there is a middle to leave unpinned.
+  const lockable = tracks.length >= 2;
   const search = useInfiniteSearch<SeedTrack>({
     fetchPage: api.searchTracks,
     pageSize: 25,
     maxItems: 400,
   });
   const listRef = useRef<HTMLUListElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const player = usePlayer();
   const trackOuts = tracks.map(seedToTrackOut);
@@ -64,13 +118,13 @@ export function SeedTrackSection({
   }, [idsKey]);
 
   useEffect(() => {
-    function onOutside(e: MouseEvent) {
+    function onOutside(e: PointerEvent) {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         search.reset();
       }
     }
-    document.addEventListener("mousedown", onOutside);
-    return () => document.removeEventListener("mousedown", onOutside);
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -78,77 +132,121 @@ export function SeedTrackSection({
     if (tracks.some((t) => t.track_id === track.track_id)) return;
     onAdd(track);
     search.reset();
+    if (mobile) inputRef.current?.blur();
   }
 
-  return (
-    <div className="border-b border-border">
-      {/* Search bar */}
-      <div className="flex items-center border-b border-hairline bg-panel">
-        <div className="flex items-center gap-1.5 px-3 py-[7px] border-r border-hairline">
-          <span className="text-2xs uppercase tracking-[.08em] text-faint font-medium whitespace-nowrap">seeds</span>
-        </div>
-        <div ref={dropdownRef} className="relative flex-1 px-3 py-[5px]">
-          <input
-            data-testid="seed-search-input"
-            value={search.query}
-            onChange={(e) => search.setQuery(e.target.value)}
-            placeholder="Search by title, artist, or album…"
-            className="w-full bg-well border border-border rounded text-xs text-text px-2.5 py-1"
-          />
-          {search.items.length > 0 && (
-            <ul
-              ref={listRef}
-              onScroll={() => {
-                const el = listRef.current;
-                if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 48) search.loadMore();
-              }}
-              className="absolute z-20 left-3 right-3 mt-1 bg-panel border border-border rounded shadow-xl max-h-60 overflow-auto"
-            >
-              {search.items.map((r) => {
-                const already = tracks.some((t) => t.track_id === r.track_id);
-                return (
-                  <li
-                    key={r.track_id}
-                    onClick={() => !already && addTrack(r)}
-                    className={`flex items-center gap-2 px-3 py-2 text-xs border-b border-hairline last:border-b-0 ${
-                      already ? "opacity-40 cursor-default" : "hover:bg-rowsel cursor-pointer"
-                    }`}
-                  >
-                    <span className="text-text font-medium truncate min-w-0 flex-1">{r.title}</span>
-                    <span className="text-faint truncate shrink-0">{r.artist}</span>
+  const searchBox = (
+    <div ref={dropdownRef} className={mobile ? "min-w-0" : "relative min-w-0 flex-1 px-3 py-[5px]"}>
+      <input
+        ref={inputRef}
+        data-testid="seed-search-input"
+        aria-label="Search for seed tracks"
+        value={search.query}
+        onChange={(e) => search.setQuery(e.target.value)}
+        placeholder="Search by title, artist, or album…"
+        className={`w-full bg-well border border-border rounded text-text px-2.5 py-1 ${mobile ? "min-h-11 text-base" : "text-xs"}`}
+      />
+      {search.items.length > 0 && (
+        <ul
+          ref={listRef}
+          onScroll={() => {
+            const el = listRef.current;
+            if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 48) search.loadMore();
+          }}
+          className={`mt-1 bg-panel border border-border rounded overflow-auto overscroll-contain ${mobile
+            ? "max-h-[min(15rem,35dvh)]"
+            : "absolute z-20 left-3 right-3 max-h-60 shadow-xl"}`}
+        >
+          {search.items.map((r) => (
+            <li key={r.track_id} className="border-b border-hairline last:border-b-0">
+              <button
+                type="button"
+                className="flex w-full min-h-11 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-left text-xs enabled:hover:bg-rowsel disabled:opacity-40"
+                disabled={tracks.some((t) => t.track_id === r.track_id)}
+                onClick={() => addTrack(r)}
+              >
+                <span className="min-w-0 flex-1 basis-48">
+                  <span className="block wrap-anywhere font-medium text-text">{r.title}</span>
+                  <span className="block text-faint wrap-anywhere">
+                    <span>{r.artist}</span>
+                    {r.album && (
+                      <>
+                        <span aria-hidden="true"> — </span>
+                        <span>{r.album}</span>
+                      </>
+                    )}
+                  </span>
+                </span>
+                {r.genres.length > 0 && (
+                  <span className="flex max-w-full flex-wrap gap-1.5">
                     {r.genres.slice(0, 2).map((g) => (
-                      <span key={g} className={CHIP}>{g}</span>
+                      <span key={g} className={`${CHIP} max-w-full truncate`}>{g}</span>
                     ))}
-                  </li>
-                );
-              })}
-              {search.items.length >= 400 && search.hasMore ? (
-                <li className="px-3 py-2 text-2xs text-faint">Showing first 400 — refine your search</li>
-              ) : (search.loading || search.hasMore) ? (
-                <li className="px-3 py-2 text-2xs text-faint">{search.loading ? "Loading…" : "Scroll for more"}</li>
-              ) : null}
-            </ul>
+                  </span>
+                )}
+              </button>
+            </li>
+          ))}
+          {search.items.length >= 400 && search.hasMore ? (
+            <li className="px-3 py-2 text-2xs text-faint">Showing first 400 — refine your search</li>
+          ) : (search.loading || search.hasMore) ? (
+            <li className="px-3 py-2 text-2xs text-faint">{search.loading ? "Loading…" : "Scroll for more"}</li>
+          ) : null}
+        </ul>
+      )}
+    </div>
+  );
+
+  const clearButton = tracks.length > 0 && (
+    <button
+      type="button"
+      onClick={onClear}
+      className={`${mobile ? "min-h-11 px-2 text-xs" : "text-2xs"} text-faint hover:text-danger`}
+    >
+      Clear all
+    </button>
+  );
+
+  return (
+    <section aria-label="Seed tracks" className="border-b border-border">
+      {mobile ? (
+        <>
+          <div className="sticky top-0 z-20 border-b border-hairline bg-panel px-4 py-2">{searchBox}</div>
+          {tracks.length > 0 && (
+            <div className="flex items-center justify-between gap-2 border-b border-hairline px-4">
+              <span className="text-sm font-medium text-text" role="status">
+                {tracks.length} {tracks.length === 1 ? "seed" : "seeds"} selected
+              </span>
+              {clearButton}
+            </div>
           )}
-        </div>
-        {tracks.length > 0 && (
-          <div className="flex items-center px-3 border-l border-hairline">
-            <button
-              onClick={onClear}
-              className="text-2xs text-faint hover:text-danger"
-            >
-              clear all
-            </button>
+        </>
+      ) : (
+        <div className="flex items-center border-b border-hairline bg-panel">
+          <div className="px-3 py-[7px] border-r border-hairline">
+            <span className="text-2xs uppercase tracking-[.08em] text-faint font-medium whitespace-nowrap">seeds</span>
           </div>
-        )}
-      </div>
+          {searchBox}
+          {clearButton && <div className="px-3 border-l border-hairline">{clearButton}</div>}
+        </div>
+      )}
 
       {/* Track table */}
       {tracks.length === 0 ? (
-        <div className="text-center text-faint text-xs py-5 bg-bg">
-          Search above to add seed tracks
+        <div className="px-4 py-5 text-center text-sm text-faint">
+          Search for tracks to add as seeds. MixArc places them in the order that flows best.
         </div>
       ) : (
-        <table className="w-full text-xs bg-bg">
+        <>
+        {lockable && (
+          <p
+            data-testid="seed-lock-hint"
+            className={`border-b border-hairline text-xs ${mobile ? "bg-bg px-4 py-2 text-muted" : "bg-bg px-3 py-1.5 text-faint"}`}
+          >
+            First and Last pin a seed to the start or end of the playlist. The other seeds are placed where the playlist flows best.
+          </p>
+        )}
+        <table className={`w-full text-xs bg-bg ${mobile ? "table-fixed" : ""}`}>
           <tbody>
             {tracks.map((t, i) => {
               const isCurrent = player.current?.rating_key === t.track_id;
@@ -156,43 +254,83 @@ export function SeedTrackSection({
               return (
                 <tr
                   key={t.track_id}
+                  data-testid="seed-row"
                   className={`group border-b border-hairline ${isCurrent ? "bg-rowsel" : "hover:bg-panel2"}`}
                 >
                   {/* Play */}
-                  <td className="pl-3 pr-1 py-2 w-7 text-center">
+                  <td className={mobile ? "w-12 pl-1 text-center" : "pl-3 pr-1 py-2 w-7 text-center"}>
                     <button
+                      type="button"
                       onClick={() => {
                         if (isCurrent && isPlaying) player.setPlaying(false);
                         else if (isCurrent) player.setPlaying(true);
                         else player.load(trackOuts, i);
                       }}
-                      className={`text-sm leading-none ${isCurrent ? "text-accent" : "text-faint opacity-30 group-hover:opacity-80"}`}
+                      className={`text-sm leading-none ${mobile ? "size-11" : ""} ${isCurrent
+                        ? "text-accent" : mobile ? "text-muted" : "text-faint opacity-30 group-hover:opacity-80"}`}
+                      aria-label={`${isPlaying ? "Pause" : "Play"} ${t.title}`}
                       title={isPlaying ? "Pause" : "Play"}
                     >
                       {isPlaying ? "❚❚" : "▶"}
                     </button>
                   </td>
                   {/* Index */}
-                  <td className={`pr-3 py-2 w-7 text-right font-mono text-2xs ${isCurrent ? "text-accent" : "text-faint"}`}>
+                  <td className={`font-mono text-2xs ${mobile ? "w-6 text-center" : "pr-3 py-2 w-7 text-right"} ${isCurrent ? "text-accent" : "text-faint"}`}>
                     {i + 1}
                   </td>
                   {/* Title + genres */}
-                  <td className="py-2 pr-4">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className={`font-medium ${isCurrent ? "text-accent" : "text-text"}`}>{t.title}</span>
-                      <GenreChips genres={canonGenres[t.track_id] ?? t.genres} chipClass={CHIP} />
+                  <td className={mobile ? "p-2 wrap-anywhere" : "py-2 pr-4"}>
+                    <div className={mobile ? "" : "flex items-center gap-1.5 flex-wrap"}>
+                      <span className={`font-medium ${mobile ? "text-sm" : ""} ${isCurrent ? "text-accent" : "text-text"}`}>{t.title}</span>
+                      {mobile && (
+                        <div className="line-clamp-2 text-xs text-muted">
+                          {t.artist}{t.album ? ` — ${t.album}` : ""}
+                        </div>
+                      )}
+                      <div className={mobile ? "mt-1 flex flex-wrap gap-1" : "contents"}>
+                        <GenreChips
+                          genres={canonGenres[t.track_id] ?? t.genres}
+                          chipClass={mobile ? `${CHIP} max-w-full truncate` : CHIP}
+                          cap={mobile ? 2 : undefined}
+                        />
+                      </div>
+                      {mobile && lockable && (
+                        <SeedLockButtons
+                          title={t.title}
+                          heldValue={locks[t.track_id]}
+                          mobile
+                          onToggle={(slot) => onToggleLock(t.track_id, slot)}
+                        />
+                      )}
                     </div>
                   </td>
                   {/* Artist / album */}
-                  <td className="py-2 pr-4 text-faint whitespace-nowrap">
-                    {t.artist}{t.album ? ` — ${t.album}` : ""}
-                  </td>
+                  {!mobile && (
+                    <td className="py-2 pr-4 text-faint whitespace-nowrap">
+                      {t.artist}{t.album ? ` — ${t.album}` : ""}
+                    </td>
+                  )}
+                  {/* First / Last */}
+                  {!mobile && lockable && (
+                    <td className="py-1 pr-3">
+                      <SeedLockButtons
+                        title={t.title}
+                        heldValue={locks[t.track_id]}
+                        mobile={false}
+                        onToggle={(slot) => onToggleLock(t.track_id, slot)}
+                      />
+                    </td>
+                  )}
                   {/* Remove */}
-                  <td className="py-2 pr-3 w-7 text-center">
+                  <td className={mobile ? "w-12 pr-1 text-center" : "py-2 pr-3 w-7 text-center"}>
                     <button
+                      type="button"
                       onClick={() => onRemove(t.track_id)}
-                      className="text-faint opacity-0 group-hover:opacity-60 pointer-coarse:opacity-60 hover:!opacity-100 hover:text-danger text-base leading-none"
+                      className={`text-faint hover:text-danger leading-none ${mobile
+                        ? "size-11 text-xl"
+                        : "text-base opacity-0 group-hover:opacity-60 pointer-coarse:opacity-60 hover:!opacity-100"}`}
                       title="Remove seed"
+                      aria-label={`Remove seed ${t.title}`}
                     >
                       ×
                     </button>
@@ -202,7 +340,8 @@ export function SeedTrackSection({
             })}
           </tbody>
         </table>
+        </>
       )}
-    </div>
+    </section>
   );
 }

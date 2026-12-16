@@ -12,7 +12,7 @@ export function useLocalStorage<T>(key: string, defaultValue: T): [T, (v: T) => 
 
   function set(v: T) {
     setValue(v);
-    try { localStorage.setItem(key, JSON.stringify(v)); } catch {}
+    try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* storage unavailable (private mode or quota): the in-memory value still holds */ }
   }
 
   return [value, set];

@@ -17,12 +17,14 @@ export function JobsPanel({
   onCancel,
   onRerun,
   onClear,
+  busy = false,
 }: {
   jobs: JobOut[];
   onSelect: (j: JobOut) => void;
   onCancel: (j: JobOut) => void;
   onRerun: (params: GenerateRequestBody) => void;
   onClear: () => void;
+  busy?: boolean;
 }) {
   const clearable = jobs.some((j) => j.status !== "running" && j.status !== "pending");
   return (
@@ -46,12 +48,14 @@ export function JobsPanel({
         </div>
       )}
       {jobs.map((j) => {
-        const meanT = (j.playlist?.metrics?.mean_transition);
-        const tracks = j.playlist?.track_count;
+        const playlist = j.playlist ?? j.playlist_summary;
+        const meanT = playlist?.metrics?.mean_transition;
+        const tracks = playlist?.track_count;
+        const mode = j.request_params?.mode;
         return (
           <div key={j.job_id} className="px-3 py-2 border-b border-hairline">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-xs text-text truncate">{j.playlist?.name ?? j.stage ?? "Playlist"}</div>
+              <div className="text-xs text-text truncate">{playlist?.name ?? j.stage ?? "Playlist"}</div>
               <span className={`text-2xs ${dot[j.status] ?? "text-muted"}`}>{j.status}</span>
             </div>
             <div className="text-2xs text-faint mt-0.5">
@@ -64,11 +68,13 @@ export function JobsPanel({
                 <button data-testid="job-cancel" onClick={() => onCancel(j)}
                   className="text-2xs px-1.5 py-0.5 rounded border border-danger/30 text-danger">✕ cancel</button>
               )}
-              {j.status !== "running" && j.request_params && (
-                <button data-testid="job-rerun" onClick={() => onRerun(j.request_params as unknown as GenerateRequestBody)}
-                  className="text-2xs px-1.5 py-0.5 rounded border border-accent/30 text-accent">↺ re-run</button>
+              {j.status !== "running" && j.status !== "pending"
+                && (mode === "artist" || mode === "genre" || mode === "seeds") && (
+                <button data-testid="job-rerun" disabled={busy}
+                  onClick={() => onRerun(j.request_params as unknown as GenerateRequestBody)}
+                  className="text-2xs px-1.5 py-0.5 rounded border border-accent/30 text-accent disabled:opacity-40">↺ re-run</button>
               )}
-              {j.playlist && (
+              {playlist && (
                 <button onClick={() => onSelect(j)}
                   className="text-2xs px-1.5 py-0.5 rounded border border-border text-muted">restore</button>
               )}

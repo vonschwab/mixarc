@@ -1,12 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { usePlayer } from "../contexts/PlayerContext";
-
-const fmtTime = (s: number) => {
-  if (!Number.isFinite(s)) return "0:00";
-  const m = Math.floor(s / 60);
-  const sec = Math.floor(s % 60);
-  return `${m}:${sec.toString().padStart(2, "0")}`;
-};
+import { PlayTime, SeekBar } from "./SeekBar";
 
 export function MiniPlayer() {
   const { current, playing, setPlaying, next, prev } = usePlayer();
@@ -38,7 +32,7 @@ export function MiniPlayer() {
   return (
     <div
       data-testid="mini-player"
-      className="fixed bottom-16 lg:bottom-4 right-4 z-50 flex items-center gap-3 bg-panel border border-accent rounded-lg px-4 py-2 shadow-2xl min-w-[300px]"
+      className="flex min-w-0 shrink-0 items-center gap-2 border-t border-border bg-panel px-3 py-1 lg:fixed lg:bottom-4 lg:right-4 lg:z-50 lg:min-w-[300px] lg:gap-3 lg:rounded-lg lg:border lg:border-accent lg:px-4 lg:py-2 lg:shadow-2xl"
     >
       <audio
         ref={audioRef}
@@ -71,25 +65,14 @@ export function MiniPlayer() {
       </button>
       <div className="flex-1 min-w-0">
         <div className="text-text text-2xs truncate">{current.title} — {current.artist}</div>
-        {/* Padded hit area around the 2px visual track (discipline T1). */}
-        <div
-          data-testid="seek-bar"
-          className="py-2 cursor-pointer"
-          onClick={(e) => {
-            const audio = audioRef.current;
-            if (!audio || !duration) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            audio.currentTime = ((e.clientX - rect.left) / rect.width) * duration;
-          }}
-        >
-          <div className="h-0.5 bg-border rounded">
-            <div className="h-full bg-accent rounded" style={{ width: `${duration ? (elapsed / duration) * 100 : 0}%` }} />
-          </div>
-        </div>
+        <SeekBar
+          testId="seek-bar"
+          elapsed={elapsed}
+          duration={duration}
+          onSeek={(fraction) => { if (audioRef.current) audioRef.current.currentTime = fraction * duration; }}
+        />
       </div>
-      <span className="text-faint text-2xs font-mono whitespace-nowrap">
-        {fmtTime(elapsed)} / {fmtTime(duration)}
-      </span>
+      <PlayTime elapsed={elapsed} duration={duration} />
     </div>
   );
 }

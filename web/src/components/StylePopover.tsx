@@ -1,30 +1,34 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-type Tag = { name: string; release_count: number; confidence: number };
+/** A genre chip. `detail` is the hover text; `count`, when given, is shown on the chip. */
+export type LeanTag = { name: string; detail: string; count?: number };
 
 /**
- * Unified "Style" popover for artist mode: a fixed-width trigger that opens a
- * floating card holding the Style Spread selector + the genre-lean chips.
+ * Genre-lean popover: a trigger that opens a floating card holding the
+ * genre-lean chips. Artist mode lists the artist's genres ("style"); Seed mode lists the genres of
+ * the staged seeds, most common first ("genre lean").
  *
  * The card is PORTALED to document.body and positioned `fixed` under the
  * trigger, so it escapes the toolbar's `overflow-hidden` ancestors (the
- * GenerateControls root and the App content wrapper) instead of being clipped.
- * Presentational only — all steering/spread state is owned by the parent
+ * App content wrapper and mobile scroller) instead of being clipped.
+ * Presentational only — all steering state is owned by the parent
  * (GenerateControls), which threads it into the generate request.
  */
 export function StylePopover({
-  artistVariety,
-  onVarietyChange,
+  label = "style",
+  triggerTitle = "Style: which of the artist's genres to lean toward.",
+  emptyText = "No published genres for this artist — run enrichment publish to enable tag steering.",
   artistTags,
   steeringTags,
   onToggleTag,
   tagsFetched,
   onOpen,
 }: {
-  artistVariety: string;
-  onVarietyChange: (v: string) => void;
-  artistTags: Tag[];
+  label?: string;
+  triggerTitle?: string;
+  emptyText?: string;
+  artistTags: LeanTag[];
   steeringTags: string[];
   onToggleTag: (name: string) => void;
   tagsFetched: boolean;
@@ -40,8 +44,12 @@ export function StylePopover({
   useLayoutEffect(() => {
     if (!open) return;
     function place() {
-      const r = triggerRef.current?.getBoundingClientRect();
-      if (!r) return;
+      const trigger = triggerRef.current;
+      if (!trigger?.getClientRects().length) {
+        setOpen(false);
+        return;
+      }
+      const r = trigger.getBoundingClientRect();
       // Clamp to the viewport: the trigger sits in a wrapping toolbar, so on
       // a narrow phone the card would otherwise run past the right edge.
       const width = 280;
@@ -88,30 +96,10 @@ export function StylePopover({
             style={{ position: "fixed", top: pos.top, left: pos.left }}
             className="z-50 w-[280px] max-h-[70dvh] overflow-y-auto bg-panel border border-border rounded shadow-xl p-3 flex flex-col gap-3"
           >
-            {/* Spread */}
-            <div className="flex items-center gap-2">
-              <label
-                className="uppercase tracking-wide text-2xs text-muted w-14 shrink-0"
-                title="How much of the seed artist's stylistic range to draw from. Some artists span many styles across their catalog — Focused draws from one corner, Sprawling draws from across the full range."
-              >
-                spread
-              </label>
-              <select
-                value={artistVariety}
-                onChange={(e) => onVarietyChange(e.target.value)}
-                title="How much of the seed artist's stylistic range to draw from."
-                className="flex-1 bg-well border border-border rounded text-xs text-text px-2 py-[3px]"
-              >
-                <option value="focused">focused</option>
-                <option value="balanced">balanced</option>
-                <option value="sprawling">sprawling</option>
-              </select>
-            </div>
-
             {/* Genre lean */}
             <div className="flex flex-col gap-1.5">
               <span className="uppercase tracking-wide text-2xs text-muted">
-                lean toward genres
+                lean toward genres · {count} of 3
               </span>
               {artistTags.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-1.5" data-testid="steering-chips">
@@ -124,25 +112,25 @@ export function StylePopover({
                         type="button"
                         disabled={capped}
                         onClick={() => onToggleTag(t.name)}
-                        title={`${t.release_count} release${t.release_count === 1 ? "" : "s"}`}
+                        aria-pressed={on}
+                        title={t.detail}
                         className={
-                          "rounded-full border px-2 py-0.5 text-xs transition-colors " +
+                          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs transition-colors pointer-coarse:min-h-11 " +
                           (on
                             ? "border-accent bg-accent/15 text-accent"
                             : capped
-                              ? "border-border text-muted opacity-40"
+                              ? "border-border text-muted opacity-70 cursor-not-allowed"
                               : "border-border text-muted hover:bg-rowsel")
                         }
                       >
                         {t.name}
+                        {t.count !== undefined && <span className="tabular-nums opacity-70">{t.count}</span>}
                       </button>
                     );
                   })}
                 </div>
               ) : tagsFetched ? (
-                <p className="text-xs text-faint">
-                  No published genres for this artist — run enrichment publish to enable tag steering.
-                </p>
+                <p className="text-xs text-faint">{emptyText}</p>
               ) : (
                 <p className="text-xs text-faint">Loading…</p>
               )}
@@ -160,10 +148,10 @@ export function StylePopover({
         aria-expanded={open}
         aria-controls="style-popover-card"
         onClick={() => setOpen((v) => { if (!v) onOpen?.(); return !v; })}
-        title="Style: how much of the artist's stylistic range to draw from, plus which genres to lean toward."
-        className="flex items-center gap-1.5 bg-well border border-border rounded text-xs text-text px-2.5 py-[3px]"
+        title={triggerTitle}
+        className="flex items-center gap-1.5 bg-well border border-border rounded text-xs text-text px-2.5 py-[3px] pointer-coarse:min-h-9"
       >
-        <span className="uppercase tracking-wide text-2xs text-muted">style</span>
+        <span className="uppercase tracking-wide text-2xs text-muted">{label}</span>
         {count > 0 && (
           <span className="inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-accent text-bg text-2xs font-bold leading-none">
             {count}

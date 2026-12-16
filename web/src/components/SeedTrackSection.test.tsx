@@ -1,8 +1,9 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { SeedTrackSection } from "./SeedTrackSection";
 import { PlayerProvider } from "../contexts/PlayerContext";
-import type { SeedTrack } from "../lib/types";
+import { api } from "../lib/api";
+import type { SeedPositions, SeedTrack } from "../lib/types";
 
 vi.mock("../lib/api", () => ({
   api: {
@@ -22,15 +23,136 @@ const seed: SeedTrack = {
   file_path: "/x.mp3",
   genres: ["slowcore"],
 };
+const second: SeedTrack = { ...seed, track_id: "t2", title: "Cobalt", artist: "Seam", album: "The Problem with Me" };
+
+function renderSection(props: Partial<Parameters<typeof SeedTrackSection>[0]> = {}) {
+  return render(
+    <PlayerProvider>
+      <SeedTrackSection
+        tracks={[seed, second]}
+        onAdd={() => {}}
+        onRemove={() => {}}
+        onClear={() => {}}
+        locks={{}}
+        onToggleLock={() => {}}
+        {...props}
+      />
+    </PlayerProvider>,
+  );
+}
+
+it("shows albums in search results so the listener can pick the right release", async () => {
+  const compilation = { ...seed, track_id: "t2", album: "Acetone (Compilation)" };
+  vi.mocked(api.searchTracks).mockResolvedValueOnce({ items: [seed, compilation], has_more: false });
+  const onAdd = vi.fn();
+  renderSection({ tracks: [], onAdd });
+
+  fireEvent.change(screen.getByTestId("seed-search-input"), { target: { value: "Acetone Sundown" } });
+  expect(await screen.findByText(seed.album)).toBeTruthy();
+  fireEvent.click(screen.getByText(compilation.album));
+  expect(onAdd).toHaveBeenCalledExactlyOnceWith(compilation);
+});
 
 describe("SeedTrackSection touch affordances", () => {
   it("keeps the remove-seed button visible on coarse pointers", () => {
-    render(
-      <PlayerProvider>
-        <SeedTrackSection tracks={[seed]} onAdd={() => {}} onRemove={() => {}} onClear={() => {}} />
-      </PlayerProvider>,
-    );
+    renderSection({ tracks: [seed] });
     // Hover-reveal is desktop-only; touch needs it visible (discipline T3).
     expect(screen.getByTitle("Remove seed").className).toContain("pointer-coarse:opacity-60");
+  });
+});
+
+describe("SeedTrackSection guidance text", () => {
+  it("does not claim the seed order guides the playlist", () => {
+    renderSection({ tracks: [] });
+    expect(screen.queryByText(/order guides/i)).toBeNull();
+    expect(screen.getByText(/flows best/i)).toBeTruthy();
+  });
+
+  it("explains First, Last and floating seeds once there are two seeds", () => {
+    renderSection();
+    expect(screen.getByTestId("seed-lock-hint").textContent).toMatch(/other seeds are placed where the playlist flows best/i);
+  });
+});
+
+describe("SeedTrackSection First/Last locks", () => {
+  it("starts each button's accessible name with its visible word (voice control)", () => {
+    renderSection();
+    for (const title of ["Sundown", "Cobalt"]) {
+      for (const word of ["First", "Last"]) {
+        const button = screen.getByRole("button", { name: new RegExp(`^${word}: .*${title}$`) });
+        expect(button.getAttribute("aria-label")?.startsWith(word)).toBe(true);
+        expect(button.textContent).toContain(word);
+      }
+    }
+  });
+
+  it("offers First and Last on every row once there are two seeds", () => {
+    renderSection();
+    for (const title of ["Sundown", "Cobalt"]) {
+      expect(screen.getByRole("button", { name: `First: open the playlist with ${title}` }).textContent).toMatch(/First/);
+      expect(screen.getByRole("button", { name: `Last: close the playlist with ${title}` }).textContent).toMatch(/Last/);
+    }
+  });
+
+  it("hides the buttons and the hint with a single seed", () => {
+    renderSection({ tracks: [seed] });
+    expect(screen.queryByRole("button", { name: /First: open the playlist with/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Last: close the playlist with/ })).toBeNull();
+    expect(screen.queryByTestId("seed-lock-hint")).toBeNull();
+  });
+
+  it("reports the pressed state with aria-pressed and a visible mark", () => {
+    const locks: SeedPositions = { t1: 0, t2: -1 };
+    renderSection({ locks });
+    const first = screen.getByRole("button", { name: "First: open the playlist with Sundown" });
+    const lastOfFirst = screen.getByRole("button", { name: "Last: close the playlist with Sundown" });
+    const last = screen.getByRole("button", { name: "Last: close the playlist with Cobalt" });
+    expect(first.getAttribute("aria-pressed")).toBe("true");
+    expect(lastOfFirst.getAttribute("aria-pressed")).toBe("false");
+    expect(last.getAttribute("aria-pressed")).toBe("true");
+    // Not color alone: the active label carries a check mark, the idle one does not.
+    expect(first.textContent).toContain("✓");
+    expect(lastOfFirst.textContent).not.toContain("✓");
+  });
+
+  it("asks to toggle the matching slot for the pressed seed", () => {
+    const onToggleLock = vi.fn();
+    renderSection({ onToggleLock });
+    fireEvent.click(screen.getByRole("button", { name: "First: open the playlist with Cobalt" }));
+    expect(onToggleLock).toHaveBeenLastCalledWith("t2", "first");
+    fireEvent.click(screen.getByRole("button", { name: "Last: close the playlist with Sundown" }));
+    expect(onToggleLock).toHaveBeenLastCalledWith("t1", "last");
+  });
+
+  it("keeps a fixed width so the check mark never moves the buttons on desktop", () => {
+    const { rerender } = renderSection({ locks: {} });
+    const widthClasses = (name: string) =>
+      screen.getByRole("button", { name }).className.split(/\s+/).filter((c) => /^(w|min-w|max-w)-/.test(c));
+    const idle = widthClasses("First: open the playlist with Sundown");
+    expect(idle).toContain("w-16");
+    rerender(
+      <PlayerProvider>
+        <SeedTrackSection tracks={[seed, second]} onAdd={() => {}} onRemove={() => {}} onClear={() => {}} locks={{ t1: 0 }} onToggleLock={() => {}} />
+      </PlayerProvider>,
+    );
+    expect(widthClasses("First: open the playlist with Sundown")).toEqual(idle);
+    expect(widthClasses("Last: close the playlist with Sundown")).toEqual(idle);
+  });
+
+  it("is always visible, not hover-only, on the desktop layout", () => {
+    renderSection();
+    const button = screen.getByRole("button", { name: "First: open the playlist with Sundown" });
+    expect(button.className).not.toContain("opacity-0");
+    expect(button.className).not.toContain("group-hover");
+  });
+
+  it("uses 44px targets on the phone layout and a compact target on desktop", () => {
+    const { unmount } = renderSection({ mobile: true });
+    expect(screen.getByRole("button", { name: "First: open the playlist with Sundown" }).className).toContain("min-h-11");
+    unmount();
+    renderSection({ mobile: false });
+    const desktop = screen.getByRole("button", { name: "First: open the playlist with Sundown" });
+    expect(desktop.className).toContain("min-h-6");
+    expect(desktop.className).toContain("pointer-coarse:min-h-11");
   });
 });

@@ -127,6 +127,8 @@ for (const width of [390, 320]) {
   test(`style popover stays within the viewport @ ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
+    // On a phone the Style control lives in the collapsed advanced region.
+    await page.getByTestId("more-controls").tap();
     await page.getByRole("button", { name: /style/i }).tap();
     const card = page.locator("#style-popover-card");
     await expect(card).toBeVisible();

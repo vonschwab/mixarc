@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { friendlyError } from "./lib/errors";
 import { Shell } from "./components/Shell";
 import { AdvancedPanel } from "./components/AdvancedPanel";
@@ -16,16 +16,22 @@ import { useWorkerEvents } from "./lib/ws";
 import { useJobReconcile } from "./lib/useJobReconcile";
 import { useLocalStorage } from "./lib/useLocalStorage";
 import { useMediaQuery } from "./lib/useMediaQuery";
-import type { CandidateOut, GenerateRequestBody, JobOut, Mode, PlaylistOut, SeedTrack, SetupStatus, TrackOut, WsEvent } from "./lib/types";
+import type { CandidateOut, GenerateRequestBody, JobOut, Mode, PlaylistOut, SeedPositions, SeedTrack, SetupStatus, TrackOut, WsEvent } from "./lib/types";
+import { sanitizeSeedLocks, toggleSeedLock, type SeedLockSlot } from "./lib/seedLocks";
 import { TrackContextMenu, type MenuTarget } from "./components/TrackContextMenu";
 import { ReplaceDialog } from "./components/ReplaceDialog";
+import { QuitMixarc } from "./components/QuitMixarc";
+import { RestartMixarc } from "./components/RestartMixarc";
 import { EditGenresDialog } from "./components/EditGenresDialog";
 import { ExportPlexDialog } from "./components/ExportPlexDialog";
+import { ExportTidalDialog } from "./components/ExportTidalDialog";
+import { ExportRadioDialog } from "./components/ExportRadioDialog";
 import { ExportM3U8Dialog } from "./components/ExportM3U8Dialog";
 import { DegradedNotice } from "./components/DegradedNotice";
 import { RelaxationNotice } from "./components/RelaxationNotice";
 import { GeneratingIndicator } from "./components/GeneratingIndicator";
-import { defaultPlaylistName } from "./lib/playlistName";
+import { defaultPlaylistName, defaultRadioShowName } from "./lib/playlistName";
+import { replacePlaylistTrack } from "./lib/playlistEdit";
 import SetupPage from "./components/SetupPage";
 
 // The last generated playlist, persisted so it survives a page reload.
@@ -70,21 +76,39 @@ export default function App() {
   const addSeed = useCallback((t: SeedTrack) => {
     setSeedTracks(seedTracks.some((s) => s.track_id === t.track_id) ? seedTracks : [...seedTracks, t]);
   }, [seedTracks, setSeedTracks]);
+  // First/Last locks live beside the seed list and persist with it. They are
+  // always read through sanitizeSeedLocks, so a lock for a seed that is no longer
+  // staged (or a malformed stored value) is never shown or sent.
+  const [storedLocks, setStoredLocks] = useLocalStorage<SeedPositions>("pg_seed_locks", {});
+  const seedLocks = useMemo(
+    () => sanitizeSeedLocks(storedLocks, seedTracks.map((t) => t.track_id)),
+    [storedLocks, seedTracks],
+  );
+  const toggleLock = useCallback((id: string, slot: SeedLockSlot) => {
+    setStoredLocks(toggleSeedLock(seedLocks, id, slot));
+  }, [seedLocks, setStoredLocks]);
   const removeSeed = useCallback((id: string) => {
-    setSeedTracks(seedTracks.filter((t) => t.track_id !== id));
-  }, [seedTracks, setSeedTracks]);
-  const clearSeeds = useCallback(() => setSeedTracks([]), [setSeedTracks]);
+    const remaining = seedTracks.filter((t) => t.track_id !== id);
+    setSeedTracks(remaining);
+    setStoredLocks(sanitizeSeedLocks(seedLocks, remaining.map((t) => t.track_id)));
+  }, [seedTracks, seedLocks, setSeedTracks, setStoredLocks]);
+  const clearSeeds = useCallback(() => {
+    setSeedTracks([]);
+    setStoredLocks({});
+  }, [setSeedTracks, setStoredLocks]);
 
   const [tab, setTab] = useState<"generate" | "tools">("generate");
   const [busy, setBusy] = useState(false);
-  const [rerunValues, setRerunValues] = useState<GenerateRequestBody | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistOut | null>(loadStoredPlaylist);
+  const displayedTrackIds = useMemo(() => playlist?.tracks.map((track) => track.rating_key ?? "") ?? [], [playlist]);
   // Persist the current playlist so it survives a reload; clear on reset.
   useEffect(() => {
     try {
       if (playlist) localStorage.setItem(PLAYLIST_KEY, JSON.stringify(playlist));
       else localStorage.removeItem(PLAYLIST_KEY);
-    } catch {}
+    } catch {
+      // The current playlist still works when browser storage is unavailable.
+    }
   }, [playlist]);
   // On the phone, the payoff owns the viewport (discipline S5): when a
   // playlist arrives, the generate controls collapse into a summary bar.
@@ -92,15 +116,18 @@ export default function App() {
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const desktopRef = useRef(isDesktop);
   desktopRef.current = isDesktop;
+  const restoreRequest = useRef(0);
   // Start collapsed when a playlist was restored, so a reloaded phone shows the
   // playlist (not the controls) straight away; desktop ignores collapse.
   const [controlsOpen, setControlsOpen] = useState(() => playlist == null);
-  const showPlaylist = useCallback((pl: PlaylistOut) => {
-    setPlaylist(pl);
+  const showPlaylist = useCallback((pl: PlaylistOut, jobId: string) => {
+    restoreRequest.current++;
+    setPlaylist({ ...pl, job_id: jobId });
     if (!desktopRef.current) setControlsOpen(false);
   }, []);
   const controlsCollapsed = !isDesktop && !controlsOpen && playlist != null;
   const [logs, setLogs] = useState<string[]>([]);
+  const logRequest = useRef(0);
   const [jobs, setJobs] = useState<JobOut[]>(() => {
     try {
       const raw = localStorage.getItem("pg_jobs_history");
@@ -113,23 +140,33 @@ export default function App() {
   const [menuTarget, setMenuTarget] = useState<MenuTarget | null>(null);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
   const [blacklisted, setBlacklisted] = useState<Set<string>>(new Set());
-  const [jobId, setJobId] = useState<string>("");
-  // The generation awaiting its `done` event. Distinct from `jobId`, which the
-  // Replace dialog keeps pointing at the LAST completed job indefinitely.
   const [pendingJobId, setPendingJobId] = useState<string | null>(null);
-  const [replaceOpen, setReplaceOpen] = useState(false);
-  const [replacePos, setReplacePos] = useState(0);
+  const submitInFlight = useRef(false);
+  const [replacement, setReplacement] = useState<{ playlist: PlaylistOut; position: number } | null>(null);
   const [editGenresOpen, setEditGenresOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<{ artist: string; album: string; genres: string[] }>({ artist: "", album: "", genres: [] });
   const [plexOpen, setPlexOpen] = useState(false);
+  const [tidalReturn, setTidalReturn] = useState(() => new URLSearchParams(window.location.search).get("tidal"));
+  const [tidalOpen, setTidalOpen] = useState(tidalReturn === "connected" || tidalReturn === "error");
+  const tidalButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!tidalReturn) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("tidal");
+    window.history.replaceState(window.history.state, "", url);
+  }, [tidalReturn]);
   const [m3u8Open, setM3u8Open] = useState(false);
+  const [radioOpen, setRadioOpen] = useState(false);
+  const [radioTidalName, setRadioTidalName] = useState<string>();
 
   // Persist slim job history (no playlist payload) across server restarts.
   useEffect(() => {
     try {
-      const slim = jobs.map(({ playlist: _, ...j }) => j);
-      localStorage.setItem("pg_jobs_history", JSON.stringify(slim.slice(0, 30)));
-    } catch {}
+      const slim = jobs.slice(0, 30).map((job) => ({ ...job, playlist: undefined, playlist_summary: undefined }));
+      localStorage.setItem("pg_jobs_history", JSON.stringify(slim));
+    } catch {
+      // Keep the in-memory history when browser storage is unavailable.
+    }
   }, [jobs]);
 
   // Merge server jobs into local history; server wins for the same job_id.
@@ -144,6 +181,7 @@ export default function App() {
       });
     }).catch(() => {});
   }, []);
+  useEffect(() => { refreshJobs(); }, [refreshJobs]);
 
   const handleCancel = useCallback(async (j: JobOut) => {
     try { await api.cancelJob(j.job_id); refreshJobs(); }
@@ -162,10 +200,19 @@ export default function App() {
     catch { setJobs((prev) => prev.filter((j) => j.status === "running" || j.status === "pending")); }
   }, []);
 
-  const handleRerun = useCallback((params: GenerateRequestBody) => {
-    setMode((params.mode as Mode) ?? "artist");
-    setRerunValues({ ...params });
-  }, [setMode]);
+  const handleRestore = useCallback(async (job: JobOut) => {
+    // The job's stored copy is the original, so restoring drops replacements made since.
+    if (playlist?.edited && !window.confirm(
+      "Restoring this job replaces the playlist you edited here, and your track replacements will be lost. Continue?",
+    )) return;
+    const request = ++restoreRequest.current;
+    try {
+      const result = job.playlist ?? (await api.job(job.job_id)).playlist;
+      if (result && restoreRequest.current === request) showPlaylist(result, job.job_id);
+    } catch (err) {
+      if (restoreRequest.current === request) setError(friendlyError(err));
+    }
+  }, [playlist, showPlaylist]);
 
   const openMenu = useCallback((track: TrackOut, index: number, x: number, y: number) => {
     const last = (playlist?.tracks.length ?? 0) - 1;
@@ -209,31 +256,17 @@ export default function App() {
 
   const handleReplace = useCallback((t: MenuTarget) => {
     setMenuOpen(false);
-    setReplacePos(t.index);
-    setReplaceOpen(true);
-  }, []);
+    if (!playlist?.job_id || displayedTrackIds.some((id) => !id)) {
+      setError("Replacement is unavailable for this playlist. Re-run it to find new candidates.");
+      return;
+    }
+    setReplacement({ playlist, position: t.index });
+  }, [playlist, displayedTrackIds]);
 
   const applyReplacement = useCallback((position: number, cand: CandidateOut) => {
-    setPlaylist((pl) => {
-      if (!pl) return pl;
-      const tracks = [...pl.tracks];
-      const old = tracks[position];
-      tracks[position] = {
-        ...old,
-        rating_key: cand.track_id,
-        // file_path is the identity the Plex/M3U exporters resolve on — without it
-        // the export keeps the OLD track's path and the replacement is lost.
-        file_path: cand.file_path,
-        duration_ms: cand.duration_ms,
-        title: cand.title,
-        artist: cand.artist,
-        album: cand.album,
-        genres: cand.genres,
-        sonic_similarity: cand.fit_score,
-      };
-      return { ...pl, tracks };
-    });
-  }, []);
+    setPlaylist((current) => current && current === replacement?.playlist
+      ? replacePlaylistTrack(current, position, cand) : current);
+  }, [replacement]);
 
   const handleEditGenres = useCallback((t: MenuTarget) => {
     setMenuOpen(false);
@@ -251,37 +284,36 @@ export default function App() {
     });
   }, []);
 
-  useWorkerEvents(useCallback((e: WsEvent) => {
-    if (e.type === "log") setLogs((l) => [...l, `${e["level"] ?? "INFO"}: ${e["msg"] ?? ""}`].slice(-500));
-    if (e.type === "error") setError(friendlyError(e["message"]));
-    if (e.type === "done") {
-      setBusy(false);
-      const jid = e.job_id;
-      if (jid) {
-        setPendingJobId((p) => (p === jid ? null : p));
-        api.job(jid).then((j) => { if (j.playlist) showPlaylist(j.playlist); }).catch(() => {});
-      }
-      refreshJobs();
-    }
-  }, [refreshJobs]));
-
-  // Backstop for a dead/backgrounded WebSocket (iOS Safari kills the socket
-  // when the tab leaves the foreground): while a generation is pending, poll
-  // the job registry and finish from its authoritative state. Idempotent with
-  // the WS `done` path — whichever fires first clears pendingJobId.
-  const finishGenerate = useCallback((jid: string) => {
+  const finishGenerate = useCallback((jid: string, job: JobOut | null) => {
+    submitInFlight.current = false;
     setPendingJobId(null);
     setBusy(false);
-    api.job(jid).then((j) => {
-      if (j.playlist) showPlaylist(j.playlist);
-      else if (j.status === "failed") setError(j.error ?? "generation failed");
-    }).catch(() => {});
+    if (job?.status === "success" && job.playlist) showPlaylist(job.playlist, jid);
+    if (job?.status === "failed") setError(friendlyError(job.error ?? "Generation failed"));
+    if (!job) setError("The generation is no longer available. You can run it again.");
+    if (job) {
+      const request = ++logRequest.current;
+      api.jobLogs(jid).then(({ logs: lines }) => {
+        if (logRequest.current === request && Array.isArray(lines)) setLogs(lines);
+      }).catch(() => {});
+    }
     refreshJobs();
-  }, [refreshJobs]);
-  useJobReconcile(pendingJobId, finishGenerate);
+  }, [refreshJobs, showPlaylist]);
+  const checkGeneration = useJobReconcile(pendingJobId, finishGenerate);
+  useWorkerEvents(useCallback((e: WsEvent) => {
+    if (pendingJobId && e.job_id === pendingJobId) {
+      if (e.type === "log") setLogs((l) => [...l, `${e["level"] ?? "INFO"}: ${e["msg"] ?? ""}`].slice(-500));
+      if (e.type === "done") void checkGeneration();
+    } else if (e.type === "done" && e.job_id) {
+      refreshJobs();
+    }
+  }, [checkGeneration, pendingJobId, refreshJobs]));
 
   async function submit(body: GenerateRequestBody) {
-    setError(null); setBusy(true); setLogs([]); setPlaylist(null);
+    if (submitInFlight.current) return;
+    submitInFlight.current = true;
+    logRequest.current++;
+    setError(null); setBusy(true); setLogs([]);
     try {
       const { job_id } = await api.generate(body);
       setJobs((prev) => {
@@ -299,10 +331,10 @@ export default function App() {
           .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0))
           .slice(0, 30);
       });
-      setJobId(job_id);
       setPendingJobId(job_id);
       refreshJobs();
     } catch (err) {
+      submitInFlight.current = false;
       setError(friendlyError(err)); setBusy(false);
     }
   }
@@ -324,13 +356,13 @@ export default function App() {
         topBar={
           <>
             <div className="font-bold text-sm"><span className="text-accent">◆</span> MixArc</div>
-            <div className="flex items-center gap-1 ml-4">
+            <div className="flex items-center gap-1 lg:ml-4">
               {(["generate", "tools"] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => setTab(t)}
                   className={[
-                    "px-3 py-1 pointer-coarse:min-h-11 text-xs rounded transition-colors capitalize",
+                    "px-2.5 py-1 pointer-coarse:min-h-11 text-xs rounded transition-colors capitalize lg:px-3",
                     tab === t
                       ? "bg-border text-text"
                       : "text-faint hover:text-muted",
@@ -340,19 +372,23 @@ export default function App() {
                 </button>
               ))}
             </div>
+            <div className="flex items-center gap-1">
+              <RestartMixarc />
+              <QuitMixarc />
+            </div>
             {error && <div className="text-danger text-xs ml-auto">{error}</div>}
           </>
         }
-        jobs={<JobsPanel jobs={jobs} onSelect={(j) => (j.playlist ? showPlaylist(j.playlist) : setPlaylist(null))} onCancel={handleCancel} onRerun={handleRerun} onClear={handleClearJobs} />}
+        jobs={<JobsPanel jobs={jobs} onSelect={handleRestore} onCancel={handleCancel} onRerun={submit} onClear={handleClearJobs} busy={busy} />}
         center={
           tab === "tools" ? (
             <ToolsPanel externalBusy={busy} refreshJobs={refreshJobs} />
           ) : (
-            <div className="h-full flex flex-col overflow-hidden">
-              {controlsCollapsed && (
+            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+              {controlsCollapsed && !busy && (
                 <div
                   data-testid="controls-summary"
-                  className="flex items-center justify-between gap-2 px-4 py-2 bg-panel border-b border-border"
+                  className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 bg-panel border-b border-border"
                 >
                   <div className="text-xs text-muted truncate">
                     <span className="text-text font-medium">{playlist?.name ?? "Playlist"}</span>
@@ -367,31 +403,49 @@ export default function App() {
                   </button>
                 </div>
               )}
+              {!isDesktop && !controlsCollapsed && playlist && !busy && (
+                <div className="shrink-0 border-b border-border bg-panel px-4">
+                  <button
+                    type="button"
+                    className="min-h-11 text-sm text-accent"
+                    onClick={() => setControlsOpen(false)}
+                  >
+                    Back to playlist
+                  </button>
+                </div>
+              )}
               {/* Hidden, not unmounted: the form state must survive the collapse. */}
-              <div className={controlsCollapsed ? "hidden" : "contents"}>
+              <div className={controlsCollapsed || (!isDesktop && busy)
+                ? "hidden"
+                : isDesktop ? "contents" : "flex min-h-0 flex-1 flex-col"}>
                 <GenerateControls
                   mode={mode}
                   onModeChange={setMode}
                   seedTrackIds={seedTracks.map((t) => t.track_id)}
                   seedDisplays={seedTracks.map((t) => `${t.title} - ${t.artist}`)}
+                  seedPositions={seedLocks}
                   onSubmit={submit}
                   busy={busy}
-                  initialValues={rerunValues ?? undefined}
-                />
-                {mode === "seeds" && (
-                  <SeedTrackSection
-                    tracks={seedTracks}
-                    onAdd={addSeed}
-                    onRemove={removeSeed}
-                    onClear={clearSeeds}
-                  />
-                )}
+                  mobile={!isDesktop}
+                >
+                  {mode === "seeds" && (
+                    <SeedTrackSection
+                      tracks={seedTracks}
+                      onAdd={addSeed}
+                      onRemove={removeSeed}
+                      onClear={clearSeeds}
+                      locks={seedLocks}
+                      onToggleLock={toggleLock}
+                      mobile={!isDesktop}
+                    />
+                  )}
+                </GenerateControls>
               </div>
               {busy ? (
-                <div className="flex-1 overflow-auto">
+                <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
                   <GeneratingIndicator status={logs[logs.length - 1]} />
                 </div>
-              ) : (
+              ) : (isDesktop || controlsCollapsed) && (
                 <>
                   <QualityStats
                     metrics={playlist?.metrics}
@@ -400,10 +454,19 @@ export default function App() {
                     tracks={playlist?.tracks ?? []}
                     onExportM3U8={() => setM3u8Open(true)}
                     onExportPlex={() => setPlexOpen(true)}
+                    onExportTidal={() => setTidalOpen(true)}
+                    onExportRadio={() => setRadioOpen(true)}
+                    radioChannelName={playlist?.radio_channel?.name}
+                    tidalButtonRef={tidalButton}
                   />
                   <DegradedNotice warnings={playlist?.warnings ?? []} />
+                  {playlist?.history_status?.stale && (
+                    <p role="status" className="border-b border-border px-3 py-2 text-xs text-warn">
+                      Last.fm history was incomplete when this playlist was built. Some recent plays may be missing.
+                    </p>
+                  )}
                   <RelaxationNotice relaxations={playlist?.relaxations ?? []} />
-                  <div className="flex-1 overflow-auto">
+                  <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
                     <TrackTable
                       tracks={playlist?.tracks ?? []}
                       blacklisted={blacklisted}
@@ -417,8 +480,8 @@ export default function App() {
         }
         right={<AdvancedPanel playlist={playlist} />}
         logs={<LogPanel lines={logs} />}
+        player={<MiniPlayer />}
       />
-      <MiniPlayer />
       <TrackContextMenu
         open={menuOpen}
         onOpenChange={setMenuOpen}
@@ -432,12 +495,12 @@ export default function App() {
         onEditGenres={handleEditGenres}
       />
       <ReplaceDialog
-        open={replaceOpen}
-        onOpenChange={setReplaceOpen}
-        jobId={jobId}
-        position={replacePos}
-        prevTitle={playlist?.tracks[replacePos - 1]?.title ?? ""}
-        nextTitle={playlist?.tracks[replacePos + 1]?.title ?? ""}
+        open={replacement != null && replacement.playlist === playlist}
+        onOpenChange={(open) => { if (!open) setReplacement(null); }}
+        playlist={playlist}
+        jobId={playlist?.job_id ?? ""}
+        playlistTrackIds={displayedTrackIds}
+        position={replacement?.position ?? 0}
         onConfirm={applyReplacement}
       />
       <EditGenresDialog
@@ -453,6 +516,33 @@ export default function App() {
         onOpenChange={setPlexOpen}
         tracks={playlist?.tracks ?? []}
         defaultName={defaultPlaylistName(playlist)}
+      />
+      <ExportTidalDialog
+        open={tidalOpen}
+        onOpenChange={(open) => {
+          setTidalOpen(open);
+          if (!open) {
+            setTidalReturn(null);
+            setRadioTidalName(undefined);
+          }
+        }}
+        authorizationFailed={tidalReturn === "error"}
+        triggerRef={tidalButton}
+        tracks={playlist?.tracks ?? []}
+        defaultName={radioTidalName ?? defaultPlaylistName(playlist)}
+      />
+      <ExportRadioDialog
+        open={radioOpen}
+        onOpenChange={setRadioOpen}
+        tracks={playlist?.tracks ?? []}
+        channel={playlist?.radio_channel}
+        programming={playlist?.radio_programming}
+        defaultName={defaultRadioShowName(playlist)}
+        onExportTidal={(title) => {
+          setRadioTidalName(title);
+          setRadioOpen(false);
+          setTidalOpen(true);
+        }}
       />
       <ExportM3U8Dialog
         open={m3u8Open}

@@ -52,6 +52,7 @@ export interface SetupConfigDraft {
 
 export interface GenerateRequestBody {
   mode: Mode;
+  radio_channel_id?: string;
   tracks: number;
   artist?: string;
   // Multi-artist blend: when set (2+ entries), `artist` is index 0. Sent only
@@ -59,6 +60,7 @@ export interface GenerateRequestBody {
   // for a plain single-artist request so the wire payload is unchanged.
   artists?: string[];
   genre?: string;
+  genre_strategy?: "character" | "related";
   seed_tracks?: string[];
   seed_track_ids?: string[];
   range_dial?: RangeDial;
@@ -75,12 +77,15 @@ export interface GenerateRequestBody {
   recency_days?: number;
   recency_plays_threshold?: number;
   artist_spacing?: string;
-  diversity_gamma?: number;
   artist_diversity_mode?: string;
   artist_presence?: string;
-  artist_variety?: string;
   steering_tags?: string[];
+  // Seeds mode only: seed track id -> 0 (opens the playlist) or -1 (closes it).
+  // Omitted when no seed is locked.
+  seed_positions?: SeedPositions;
 }
+
+export type SeedPositions = Record<string, 0 | -1>;
 
 export interface SeedTrack {
   track_id: string;
@@ -96,6 +101,7 @@ export interface TrackOut {
   position: number;
   rating_key?: string;
   artist: string;
+  artist_key?: string | null;
   title: string;
   album: string;
   duration_ms: number;
@@ -104,6 +110,8 @@ export interface TrackOut {
   genre_similarity?: number | null;
   transition_score?: number | null;
   popularity_rank?: number | null;
+  /** Undefined on playlists saved before tracks carried a tempo. */
+  bpm?: number | null;
   genres: string[];
 }
 
@@ -130,17 +138,25 @@ export interface Receipt {
 }
 
 export interface PlaylistOut {
+  job_id?: string;
   name: string;
   track_count: number;
   tracks: TrackOut[];
   metrics: MetricsOut;
   relaxations?: RelaxationEntry[];
   receipt?: Receipt | null;
+  history_status?: { source: string; complete: boolean; stale: boolean } | null;
+  radio_channel?: RadioChannel | null;
+  /** The Radio channel's programming rules as applied to this candidate. A report
+   *  only: generating never writes channel history. */
+  radio_programming?: RadioProgramming | null;
   /** Hard-invariant breaches (artist gap, per-artist cap). Distinct from
    *  `relaxations`: a relaxation is the generator bending a guideline on
    *  purpose; `degraded` means a stated guarantee was broken. */
   warnings?: string[];
   degraded?: boolean;
+  /** Tracks were replaced in the browser, so this differs from the job's stored original. */
+  edited?: boolean;
 }
 
 export interface JobOut {
@@ -149,6 +165,7 @@ export interface JobOut {
   stage: string;
   error?: string | null;
   playlist?: PlaylistOut | null;
+  playlist_summary?: Pick<PlaylistOut, "name" | "track_count" | "metrics"> | null;
   tool_result?: Record<string, unknown> | null;
   created_at?: number | null;
   request_params?: Record<string, unknown> | null;
@@ -164,9 +181,13 @@ export interface CandidateOut {
   track_id: string;
   title: string;
   artist: string;
+  artist_key?: string | null;
   album: string;
   genres: string[];
   fit_score: number;
+  incoming_transition?: number | null;
+  outgoing_transition?: number | null;
+  bpm?: number | null;
   // Identity the exporters resolve on — must be stamped onto the replaced track,
   // or Plex/M3U export keeps the old track's file_path.
   file_path: string;
@@ -212,6 +233,229 @@ export interface EditGenresResponse {
 export interface PlexExportRequest {
   title: string;
   tracks: TrackOut[];
+}
+
+export interface PlexExportResponse {
+  ok: boolean;
+  playlist_key: string;
+  // The fields below are absent when an older server (one that has not been
+  // restarted since the front end was updated) answers with only ok + playlist_key.
+  matched?: number;
+  total?: number;
+  /** Tracks Plex could not match; they are missing from the exported playlist. */
+  unmatched?: { artist: string; title: string }[];
+  /** True when an existing playlist of the same name was replaced. */
+  replaced?: boolean;
+  warnings?: string[];
+}
+
+export interface TidalConnection {
+  configured: boolean;
+  connected: boolean;
+  message?: string | null;
+}
+
+/** Per-channel programming rules. Each one is independent of the others and of
+ *  the personal Last.fm freshness filter. */
+export interface RadioRules {
+  artist_rotation_enabled: boolean;
+  /** Artists of the previous N finalized episodes sit out the next one. */
+  artist_cooldown_episodes: number;
+  track_cooldown_enabled: boolean;
+  track_cooldown_days: number;
+  /** A seed you pick yourself may break a rule, with a warning. */
+  allow_seed_overrides: boolean;
+}
+
+export interface RadioChannel {
+  id: string;
+  name: string;
+  rules?: RadioRules;
+}
+
+export interface RadioEpisode {
+  id: string;
+  title: string;
+  aired_on: string | null;
+  created_on?: string;
+  status: "draft" | "aired" | "pending";
+  track_count: number;
+  url: string | null;
+  has_playlist?: boolean;
+  /** Place among the channel's finalized episodes, by air date. Null until finalized. */
+  number?: number | null;
+  finalized_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface RadioEpisodeRef {
+  id: string;
+  number: number | null;
+  title: string;
+  aired_on: string;
+}
+
+export interface RadioEpisodeDetail extends RadioEpisodeRef {
+  tracks: {
+    position: number;
+    track_id: string | null;
+    artist: string;
+    title: string;
+    album: string;
+    duration_ms: number;
+    seed: boolean;
+    overrides: string[];
+  }[];
+}
+
+export type RadioRuleKind = "artist_rotation" | "track_cooldown";
+
+export interface RadioSeedConflict {
+  kind: RadioRuleKind;
+  /** Null when the conflict is a seed artist (artist mode) and not one track. */
+  track_id: string | null;
+  artist: string;
+  title: string;
+  episode: RadioEpisodeRef;
+  overridden: boolean;
+  message: string;
+}
+
+export interface RadioReviewItem {
+  kind: RadioRuleKind;
+  track_id: string | null;
+  position: number;
+  message: string;
+}
+
+export interface RadioProgramming {
+  channel_id: string;
+  channel_name: string;
+  /** The episode a playlist generated now would become. */
+  episode_number: number;
+  rules: RadioRules;
+  rotation_episodes: RadioEpisodeRef[];
+  artists_excluded: number;
+  rotation_tracks_excluded: number;
+  cooldown_tracks_excluded: number;
+  tracks_excluded: number;
+  seed_conflicts: RadioSeedConflict[];
+  /** Only on a generated playlist: its seeds and the final-tracklist check. */
+  seed_track_ids?: string[];
+  review?: { artist_overlap: number; track_overlap: number; overrides: RadioReviewItem[]; violations: RadioReviewItem[] };
+}
+
+export interface RadioRequest {
+  title: string;
+  description: string;
+  track_ids: (string | null)[];
+  audio_format: "flac" | "mp3";
+  upload: boolean;
+  unlisted: boolean;
+  radio_channel_id?: string;
+  seed_track_ids?: string[];
+  /** Tracks kept although the channel's rotation or cooldown would exclude them. */
+  override_track_ids?: string[];
+  /** Mixcloud tags chosen for the show; the channel name is always added first. */
+  tags?: string[];
+  /** Cover art staged with api.stageRadioCover. */
+  cover_id?: string;
+}
+
+/** A genre carried by the show's tracks, with the number of tracks that carry it. */
+export interface RadioGenreTag { name: string; count: number }
+
+/** Last changes to a rendered show before it is uploaded. */
+export interface RadioUploadOptions { tags?: string[]; cover_id?: string; remove_cover?: boolean }
+
+export interface RadioPreview {
+  issues: string[];
+  /** Conflicts you explicitly overrode: shown, recorded, not blocking. */
+  notices?: string[];
+  conflicts?: { kind: RadioRuleKind; track_id: string; position: number; overridden: boolean; message: string }[];
+  can_override?: boolean;
+  episode_number?: number | null;
+  duration_ms: number;
+  render_available: boolean;
+  upload_available: boolean;
+  genre_tags?: RadioGenreTag[];
+}
+
+export interface RadioJob {
+  id: string;
+  status: "rendering" | "ready" | "uploading" | "uploaded" | "failed" | "upload_uncertain";
+  title: string;
+  unlisted: boolean;
+  position: number;
+  count: number;
+  error: string | null;
+  url: string | null;
+  duration_ms: number | null;
+  has_audio: boolean;
+  track_ids: (string | null)[];
+  upload_available: boolean;
+  archived?: boolean;
+  has_playlist?: boolean;
+  channel_id?: string | null;
+  channel_name?: string | null;
+  /** Tags the show is published with (channel name first). */
+  tags?: string[];
+  cover?: string | null;
+  genre_tags?: RadioGenreTag[];
+}
+
+export interface TidalPreviewRequest {
+  title: string;
+  track_ids: (string | null)[];
+}
+
+export interface TidalConfirmRequest extends TidalPreviewRequest {
+  preview_id: string;
+  choices?: { position: number; recording_id: string }[];
+}
+
+export interface TidalRecording {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  version?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface TidalPreviewRow {
+  position: number;
+  track_id: string | null;
+  title: string;
+  artist: string;
+  status: "matched" | "ambiguous" | "missing" | "unavailable";
+  match?: TidalRecording | null;
+  candidates?: TidalRecording[] | null;
+  reason?: string | null;
+  local_album?: string;
+  local_duration_ms?: number | null;
+  chosen_by_user?: boolean;
+}
+
+export interface TidalPreview {
+  preview_id: string;
+  title: string;
+  visibility: "unlisted";
+  can_choose_versions?: boolean;
+  rows: TidalPreviewRow[];
+}
+
+export interface TidalResultRow extends TidalPreviewRow {
+  export_status: "added" | "excluded" | "skipped" | "pending" | "uncertain";
+  export_reason?: string | null;
+}
+
+export interface TidalExportResult {
+  status: "complete" | "partial" | "pending" | "uncertain" | "in_progress";
+  playlist_url?: string | null;
+  rows: TidalResultRow[];
+  message?: string | null;
+  can_retry?: boolean;
 }
 
 export interface BlacklistEntry {

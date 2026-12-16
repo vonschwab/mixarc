@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
-import { api } from "./api";
+import { useCallback, useEffect, useRef } from "react";
+import { api, type ApiError } from "./api";
+import type { JobOut } from "./types";
 
 const TERMINAL = new Set(["success", "failed", "cancelled"]);
 
@@ -20,27 +21,51 @@ const TERMINAL = new Set(["success", "failed", "cancelled"]);
  */
 export function useJobReconcile(
   jobId: string | null,
-  onTerminal: (jobId: string) => void,
+  onTerminal: (jobId: string, job: JobOut | null) => void,
   intervalMs = 700,
 ) {
   const cb = useRef(onTerminal);
   cb.current = onTerminal;
+  const checkNow = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!jobId) return;
-    let cancelled = false;
+    const requestedJobId = jobId;
+    let stopped = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function finish(job: JobOut | null) {
+      if (stopped) return;
+      stopped = true;
+      cb.current(requestedJobId, job);
+    }
     const tick = async () => {
+      if (stopped || inFlight) return;
+      clearTimeout(timer);
+      inFlight = true;
       try {
-        const job = await api.job(jobId);
-        if (!cancelled && TERMINAL.has(job.status)) cb.current(jobId);
-      } catch {
-        // Job not found (server restarted) — stop waiting so the UI recovers.
-        if (!cancelled) cb.current(jobId);
+        const job = await api.job(requestedJobId);
+        if (TERMINAL.has(job.status)) finish(job);
+      } catch (error) {
+        if ((error as ApiError)?.status === 404) finish(null);
+      } finally {
+        inFlight = false;
+        if (!stopped) timer = setTimeout(tick, intervalMs);
       }
     };
-    const id = setInterval(tick, intervalMs);
+    checkNow.current = tick;
+    const wake = () => { if (document.visibilityState === "visible") void tick(); };
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("pageshow", wake);
+    window.addEventListener("online", wake);
+    timer = setTimeout(tick, intervalMs);
     return () => {
-      cancelled = true;
-      clearInterval(id);
+      stopped = true;
+      clearTimeout(timer);
+      checkNow.current = null;
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("pageshow", wake);
+      window.removeEventListener("online", wake);
     };
   }, [jobId, intervalMs]);
+  return useCallback(() => checkNow.current?.(), []);
 }

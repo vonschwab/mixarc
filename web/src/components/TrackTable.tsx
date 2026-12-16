@@ -89,7 +89,8 @@ export function TrackTable({ tracks, blacklisted, onContextAction }: TrackTableP
         );
       },
     }),
-    col.accessor("sonic_similarity", {
+    col.accessor((track) => track.transition_score === undefined ? track.sonic_similarity : track.transition_score, {
+      id: "transition_score",
       header: "T",
       cell: (c) => <span className="font-mono text-accent text-xs">{fmt(c.getValue())}</span>,
     }),

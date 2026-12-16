@@ -16,6 +16,16 @@ import type {
   LiveAlbumsResponse,
   Page,
   PlexExportRequest,
+  PlexExportResponse,
+  RadioJob,
+  RadioChannel,
+  RadioEpisode,
+  RadioEpisodeDetail,
+  RadioPreview,
+  RadioProgramming,
+  RadioRules,
+  RadioRequest,
+  RadioUploadOptions,
   EscalationDecisionRequest,
   EscalationQueueResponse,
   ReplaceSuggestionsResponse,
@@ -25,6 +35,11 @@ import type {
   TaxonomyDecisionRequest,
   TaxonomyProposal,
   TaxonomyQueueResponse,
+  TidalConfirmRequest,
+  TidalConnection,
+  TidalExportResult,
+  TidalPreview,
+  TidalPreviewRequest,
 } from "./types";
 
 // Thrown by jsonOrThrow on a non-ok response. `status` lets callers branch on
@@ -32,10 +47,35 @@ import type {
 // message text, which couples them to the server's exact wording.
 export type ApiError = Error & { status?: number };
 
+// FastAPI sends `detail` as a string for HTTPException but as a list of
+// {loc, msg} objects for request-validation (422) errors.
+export function formatErrorDetail(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        const msg = typeof item?.msg === "string" ? item.msg : "";
+        const field = Array.isArray(item?.loc)
+          ? item.loc.filter((part: unknown) => part !== "body" && part !== "query").join(".")
+          : "";
+        return field && msg ? `${field}: ${msg}` : msg;
+      })
+      .filter(Boolean)
+      .join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    const { message, msg } = detail as { message?: unknown; msg?: unknown };
+    if (typeof message === "string") return message;
+    if (typeof msg === "string") return msg;
+  }
+  return "";
+}
+
 async function jsonOrThrow(resp: Response) {
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({}));
-    const err: ApiError = new Error(body.detail || `HTTP ${resp.status}`);
+    const err: ApiError = new Error(formatErrorDetail(body?.detail) || `HTTP ${resp.status}`);
     err.status = resp.status;
     throw err;
   }
@@ -43,6 +83,111 @@ async function jsonOrThrow(resp: Response) {
 }
 
 export const api = {
+  async radioChannels(): Promise<{ channels: RadioChannel[] }> {
+    return jsonOrThrow(await fetch("/api/export/radio/channels", { cache: "no-store" }));
+  },
+  async createRadioChannel(name: string): Promise<RadioChannel> {
+    return jsonOrThrow(await fetch("/api/export/radio/channels", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+    }));
+  },
+  async radioArchive(channel: string): Promise<{ episodes: RadioEpisode[] }> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/archive`, { cache: "no-store" }));
+  },
+  async importRadioEpisode(channel: string, body: { title: string; aired_on: string; tracklist: string }): Promise<{ ok: boolean }> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/archive`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }));
+  },
+  async resolveRadioEpisode(channel: string, id: string, aired: boolean, airedOn?: string): Promise<{ ok: boolean }> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/archive/${encodeURIComponent(id)}/resolve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ aired, aired_on: airedOn }),
+    }));
+  },
+  async saveRadioRules(channel: string, rules: RadioRules): Promise<RadioRules> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/rules`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rules),
+    }));
+  },
+  /** What the channel's history excludes from its next episode. Read-only. */
+  async radioProgramming(
+    channel: string, body: { seed_track_ids?: string[]; artists?: string[] }, signal?: AbortSignal,
+  ): Promise<RadioProgramming> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/programming`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
+    }));
+  },
+  async radioEpisode(channel: string, id: string): Promise<RadioEpisodeDetail> {
+    return jsonOrThrow(await fetch(
+      `/api/export/radio/channels/${encodeURIComponent(channel)}/archive/${encodeURIComponent(id)}`, { cache: "no-store" }));
+  },
+  async correctRadioEpisode(channel: string, id: string, airedOn: string): Promise<{ ok: boolean }> {
+    return jsonOrThrow(await fetch(`/api/export/radio/channels/${encodeURIComponent(channel)}/archive/${encodeURIComponent(id)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ aired_on: airedOn }),
+    }));
+  },
+  async removeRadioEpisode(channel: string, id: string): Promise<{ ok: boolean }> {
+    return jsonOrThrow(await fetch(
+      `/api/export/radio/channels/${encodeURIComponent(channel)}/archive/${encodeURIComponent(id)}`, { method: "DELETE" }));
+  },
+  async archiveRadioJob(id: string, airedOn: string): Promise<RadioJob> {
+    return jsonOrThrow(await fetch(`/api/export/radio/jobs/${encodeURIComponent(id)}/archive`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ aired_on: airedOn }),
+    }));
+  },
+  async previewRadio(body: RadioRequest, signal: AbortSignal): Promise<RadioPreview> {
+    return jsonOrThrow(await fetch("/api/export/radio/preview", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
+    }));
+  },
+  async startRadio(body: RadioRequest): Promise<RadioJob> {
+    return jsonOrThrow(await fetch("/api/export/radio/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }));
+  },
+  async radioJob(id: string): Promise<RadioJob> {
+    return jsonOrThrow(await fetch(`/api/export/radio/jobs/${encodeURIComponent(id)}`, { cache: "no-store" }));
+  },
+  async uploadRadio(id: string, options?: RadioUploadOptions): Promise<RadioJob> {
+    return jsonOrThrow(await fetch(`/api/export/radio/jobs/${encodeURIComponent(id)}/upload`, options
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options) }
+      : { method: "POST" }));
+  },
+  /** Hand MixArc a cover image to hold until the show is rendered or uploaded. */
+  async stageRadioCover(file: File): Promise<{ id: string; format: "jpg" | "png" }> {
+    return jsonOrThrow(await fetch("/api/export/radio/cover", {
+      method: "PUT", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file,
+    }));
+  },
+  async restartMixarc(): Promise<{ instance_id: string }> {
+    return jsonOrThrow(await fetch("/api/system/restart", { method: "POST" }));
+  },
+  async quitMixarc(): Promise<{ instance_id: string }> {
+    return jsonOrThrow(await fetch("/api/system/quit", { method: "POST" }));
+  },
+  async mixarcInstance(signal: AbortSignal): Promise<{ instance_id: string }> {
+    return jsonOrThrow(await fetch("/api/system/restart", { cache: "no-store", signal }));
+  },
+  async tidalStatus(): Promise<TidalConnection> {
+    return jsonOrThrow(await fetch("/api/export/tidal/status"));
+  },
+  async connectTidal(): Promise<{ authorization_url: string }> {
+    return jsonOrThrow(await fetch("/api/export/tidal/connect", { method: "POST" }));
+  },
+  async previewTidal(body: TidalPreviewRequest): Promise<TidalPreview> {
+    return jsonOrThrow(await fetch("/api/export/tidal/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+  },
+  async confirmTidal(body: TidalConfirmRequest): Promise<TidalExportResult> {
+    return jsonOrThrow(await fetch("/api/export/tidal/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+  },
   async getSetupStatus(): Promise<SetupStatus> {
     return jsonOrThrow(await fetch("/api/setup/status"));
   },
@@ -56,8 +201,11 @@ export const api = {
   async job(id: string): Promise<JobOut> {
     return jsonOrThrow(await fetch(`/api/jobs/${id}`));
   },
+  async jobLogs(id: string): Promise<{ logs: string[] }> {
+    return jsonOrThrow(await fetch(`/api/jobs/${id}/logs`));
+  },
   async jobs(): Promise<JobOut[]> {
-    return jsonOrThrow(await fetch("/api/jobs"));
+    return jsonOrThrow(await fetch("/api/jobs?summary=true"));
   },
   async clearJobs(): Promise<{ cleared: number }> {
     return jsonOrThrow(await fetch("/api/jobs", { method: "DELETE" }));
@@ -77,11 +225,13 @@ export const api = {
       body: JSON.stringify({ track_ids: trackIds }),
     }));
   },
-  async replaceSuggestions(jobId: string, position: number, topK = 10): Promise<ReplaceSuggestionsResponse> {
+  async replaceSuggestions(
+    jobId: string, position: number, topK = 10, playlistTrackIds?: string[],
+  ): Promise<ReplaceSuggestionsResponse> {
     return jsonOrThrow(await fetch("/api/replace_suggestions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job_id: jobId, position, top_k: topK }),
+      body: JSON.stringify({ job_id: jobId, position, top_k: topK, playlist_track_ids: playlistTrackIds }),
     }));
   },
   async blacklist(req: BlacklistRequest): Promise<{ ok: boolean; updated?: number }> {
@@ -133,10 +283,18 @@ export const api = {
     const params = new URLSearchParams({ artist });
     return jsonOrThrow(await fetch(`/api/genres/for_artist?${params}`));
   },
+  /** Published genres across the staged seed tracks, most common first. */
+  async seedGenres(trackIds: string[]): Promise<{ genres: { name: string; count: number }[] }> {
+    return jsonOrThrow(await fetch("/api/genres/for_tracks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ track_ids: trackIds }),
+    }));
+  },
   async refreshGenreArtifact(): Promise<{ job_id: string }> {
     return jsonOrThrow(await fetch("/api/refresh_genre_artifact", { method: "POST" }));
   },
-  async exportPlex(req: PlexExportRequest): Promise<{ ok: boolean; playlist_key: string }> {
+  async exportPlex(req: PlexExportRequest): Promise<PlexExportResponse> {
     return jsonOrThrow(await fetch("/api/export/plex", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

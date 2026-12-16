@@ -34,7 +34,7 @@ describe("Analyze", () => {
       status: "failed",
       stage: "muq",
       error: "MuQ extraction crashed: out of memory",
-    } as any);
+    });
     const onSetupComplete = vi.fn();
 
     render(<Analyze onSetupComplete={onSetupComplete} />);
@@ -59,7 +59,7 @@ describe("Analyze", () => {
       status: "success",
       stage: "verify",
       error: null,
-    } as any);
+    });
     const onSetupComplete = vi.fn();
 
     render(<Analyze onSetupComplete={onSetupComplete} />);
@@ -85,7 +85,7 @@ describe("Analyze", () => {
       status: "success",
       stage: "verify",
       error: null,
-    } as any);
+    });
 
     render(<Analyze />);
 

@@ -45,6 +45,7 @@
 }
 
 html, body, #root { height: 100%; margin: 0; }
+html { color-scheme: dark; }
 body { background: #0f1115; color: #e6e9ec; font-family: "Spline Sans", system-ui, sans-serif; }
 
 /* ── Responsive / accessibility quality floor ──────────────────────────── */

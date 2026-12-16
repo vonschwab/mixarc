@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { friendlyError } from "../lib/errors";
-import { api } from "../lib/api";
+import { api, type ApiError } from "../lib/api";
 import { useJobReconcile } from "../lib/useJobReconcile";
 import { useWorkerEvents } from "../lib/ws";
 import { btnGhost, btnPrimary } from "../lib/ui";
 import type { AnalyzeToolRequest, EnrichToolRequest, WsEvent } from "../lib/types";
+import { LogPanel } from "./LogPanel";
 
 // Mirror of ANALYZE_LIBRARY_STAGE_ORDER (src/playlist/request_models.py) — keep in sync.
 // The album-grain adjudicate/apply/popularity stages are in the default run; the legacy
@@ -26,7 +27,7 @@ const STAGE_GLOSS: Record<AnalyzeStageName, string> = {
   discogs: "Fetch Discogs styles for releases",
   lastfm: "Fetch Last.fm tags for releases",
   sonic: "Extract rhythm/tempo features (BPM, onset)",
-  muq: "Extract the MuQ sonic embedding (the similarity space)",
+  muq: "Fill missing MuQ middle, 10-second intro, and 10-second outro embeddings",
   adjudicate: "Adjudicate genre evidence into per-release decisions",
   apply: "Apply adjudicated genres to the library graph",
   publish: "Publish the genre authority used by generation",
@@ -129,6 +130,47 @@ function StageTable({ stages }: { stages: StageResult[] }) {
   );
 }
 
+function AnalysisLogs({ jobId, running }: { jobId: string; running: boolean }) {
+  const [lines, setLines] = useState<string[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function load() {
+      try {
+        const { logs } = await api.jobLogs(jobId);
+        if (!stopped) {
+          setLines(logs);
+          setLoadFailed(false);
+        }
+      } catch {
+        if (!stopped) setLoadFailed(true);
+      } finally {
+        if (running && !stopped) timer = setTimeout(load, 2000);
+      }
+    }
+
+    void load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [jobId, running]);
+
+  const emptyMessage = loadFailed ? "Couldn’t load analysis logs."
+    : running ? "Waiting for analysis logs…" : "No logs are available for this run.";
+  return (
+    <details open className="rounded border border-border bg-well">
+      <summary className="cursor-pointer px-3 py-2 text-xs text-muted">Analysis logs</summary>
+      <div className="h-48">
+        <LogPanel lines={lines} emptyMessage={emptyMessage} />
+      </div>
+    </details>
+  );
+}
+
 export function ToolsPanel({
   externalBusy,
   refreshJobs,
@@ -143,9 +185,31 @@ export function ToolsPanel({
   const [force, setForce] = useState(false);
   const [dryRun, setDryRun] = useState(false);
   const [analyzeJobId, setAnalyzeJobId] = useState<string | null>(null);
+  const [analyzeLogJobId, setAnalyzeLogJobId] = useState<string | null>(null);
+  const [analyzeConnecting, setAnalyzeConnecting] = useState(true);
   const [analyzeProgress, setAnalyzeProgress] = useState("");
   const [lastAnalyzeStages, setLastAnalyzeStages] = useState<StageResult[] | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    api.jobs().then((jobs) => {
+      if (stopped) return;
+      const job = jobs.find(({ request_params }) =>
+        Array.isArray(request_params?.stages) && typeof request_params?.dry_run === "boolean"
+      );
+      if (!job) return;
+      setAnalyzeLogJobId(job.job_id);
+      if (job.status === "pending" || job.status === "running") {
+        setAnalyzeJobId(job.job_id);
+        setAnalyzeProgress(job.stage);
+      }
+    }).catch(() => {}).finally(() => {
+      if (!stopped) setAnalyzeConnecting(false);
+    });
+
+    return () => { stopped = true; };
+  }, []);
 
   // ── Enrich Genres state ─────────────────────────────────────────────────
   const [scope, setScope] = useState<EnrichToolRequest["scope"]>("all_unenriched");
@@ -182,7 +246,7 @@ export function ToolsPanel({
             setLastAnalyzeStages(tr["stages"] as StageResult[]);
           if (j.error) setAnalyzeError(j.error ?? null);
         })
-        .catch(() => {});
+        .catch((e) => setAnalyzeError(`Couldn't load the finished job: ${friendlyError(e)}`));
       refreshJobs();
     },
     [refreshJobs]
@@ -202,7 +266,7 @@ export function ToolsPanel({
             );
           if (j.error) setEnrichError(j.error ?? null);
         })
-        .catch(() => {});
+        .catch((e) => setEnrichError(`Couldn't load the finished job: ${friendlyError(e)}`));
       refreshJobs();
     },
     [refreshJobs]
@@ -222,7 +286,7 @@ export function ToolsPanel({
             );
           if (j.error) setRefreshError(j.error ?? null);
         })
-        .catch(() => {});
+        .catch((e) => setRefreshError(`Couldn't load the finished job: ${friendlyError(e)}`));
       refreshJobs();
     },
     [refreshJobs]
@@ -261,6 +325,7 @@ export function ToolsPanel({
 
   async function runAnalyze() {
     setAnalyzeError(null);
+    setAnalyzeConnecting(true);
     const req: AnalyzeToolRequest = {
       stages: selectedStages.length < ALL_STAGES.length ? [...selectedStages] : [],
       force,
@@ -269,9 +334,12 @@ export function ToolsPanel({
     try {
       const { job_id } = await api.analyzeLibrary(req);
       setAnalyzeJobId(job_id);
+      setAnalyzeLogJobId(job_id);
       refreshJobs();
     } catch (e) {
       setAnalyzeError(friendlyError(e));
+    } finally {
+      setAnalyzeConnecting(false);
     }
   }
 
@@ -302,14 +370,24 @@ export function ToolsPanel({
     }
   }
 
+  // The server answers 409 when the job is no longer running (it finished
+  // between the click and the request): nothing is left to cancel, so that is
+  // not a failure worth showing.
+  async function cancelJob(jobId: string, showError: (message: string) => void) {
+    try {
+      await api.cancelJob(jobId);
+    } catch (e) {
+      if ((e as ApiError).status === 409) return;
+      showError(`Couldn't cancel: ${friendlyError(e)}`);
+    }
+  }
+
   async function cancelAnalyze() {
-    if (!analyzeJobId) return;
-    try { await api.cancelJob(analyzeJobId); } catch { /* ignore */ }
+    if (analyzeJobId) await cancelJob(analyzeJobId, setAnalyzeError);
   }
 
   async function cancelEnrich() {
-    if (!enrichJobId) return;
-    try { await api.cancelJob(enrichJobId); } catch { /* ignore */ }
+    if (enrichJobId) await cancelJob(enrichJobId, setEnrichError);
   }
 
   return (
@@ -359,7 +437,7 @@ export function ToolsPanel({
             {analyzeJobId ? (
               <CancelBtn onClick={cancelAnalyze} />
             ) : (
-              <RunBtn disabled={runDisabled} onClick={runAnalyze}>
+              <RunBtn disabled={runDisabled || analyzeConnecting} onClick={runAnalyze}>
                 Run
               </RunBtn>
             )}
@@ -368,6 +446,10 @@ export function ToolsPanel({
           {/* Progress */}
           {analyzeJobId && analyzeProgress && (
             <ProgressBar label={analyzeProgress} />
+          )}
+
+          {analyzeLogJobId && (
+            <AnalysisLogs key={analyzeLogJobId} jobId={analyzeLogJobId} running={analyzeJobId === analyzeLogJobId} />
           )}
 
           {/* Error */}
