@@ -53,7 +53,10 @@ describe("Analyze", () => {
   });
 
   it("shows the success handoff and calls onSetupComplete when the analyze job's terminal state is a SUCCESS", async () => {
-    vi.spyOn(api, "analyzeLibrary").mockResolvedValue({ job_id: "job-ok" });
+    // A slow reply: the job id lands well after the first render.
+    vi.spyOn(api, "analyzeLibrary").mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve({ job_id: "job-ok" }), 50)),
+    );
     vi.spyOn(api, "job").mockResolvedValue({
       job_id: "job-ok",
       status: "success",
@@ -67,8 +70,12 @@ describe("Analyze", () => {
     // Fire the "done" event exactly once, after jobId has landed — unlike
     // the FAILURE test above (which only asserts on rendered text, so a
     // waitFor-retriggered re-fire is harmless), this test asserts a call
-    // COUNT, so it must not risk firing the WS event more than once.
-    await waitFor(() => expect(wsHandler).not.toBeNull());
+    // COUNT, so it must not risk firing the WS event more than once. Progress
+    // events are ignored until then, so one showing up proves the id is there.
+    await waitFor(() => {
+      act(() => wsHandler?.({ type: "progress", job_id: "job-ok", detail: "Scanning files" }));
+      expect(screen.getByText("Scanning files")).toBeTruthy();
+    });
     act(() => wsHandler?.({ type: "done", job_id: "job-ok" }));
     await waitFor(() => screen.getByText(/Analysis finished/));
 
