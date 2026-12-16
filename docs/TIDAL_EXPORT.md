@@ -83,7 +83,9 @@ artist. Searches are paced across the playlist. The rules are in
   the runtime must both agree.
 - **Release or runtime** must support the match. On the same release the runtime can
   differ by 8 seconds. On another release, such as a box set or compilation, it can
-  differ by 3.5 seconds. A live or remix album never stands in for a studio one.
+  differ by 3.5 seconds. A live or remix album never stands in for a studio one, or
+  for a different live or remix album unless both titles name the same venue, date or
+  remixer.
 
 When TIDAL lists the recording several times, MixArc takes the closest release, then
 the closest runtime, and prefers an explicit listing over a clean one. Anything else

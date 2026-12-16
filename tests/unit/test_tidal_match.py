@@ -367,6 +367,66 @@ def test_a_different_performance_is_left_for_review(local, reply):
     assert [candidate.id for candidate in row.candidates] == ["x"]
 
 
+@pytest.mark.parametrize("title", [
+    "Signal feat. Guest (Live)", "Signal featuring Guest - Live", "Signal feat. Guest & Other [Live] (2019 Remaster)",
+    "Signal (Live) feat. Guest", "Signal (feat. Guest) (Live)",
+])
+def test_a_live_label_beside_a_guest_credit_is_kept(title):
+    studio, live = ("Signal", "Artist", "Release", 200_000), ("Signal (Live)", "Artist", "Release", 200_000)
+    reply = _hit("x", title, "Artist", "Release", 200)
+    assert _jazz(*studio, reply).status == "ambiguous"
+    assert _jazz(*live, reply).status == "matched"
+
+
+@pytest.mark.parametrize("title", [
+    "Signal feat. Guest", "Signal featuring Guest & Other", "Signal feat. Guest (Remastered 2019)",
+    "Signal - Remastered feat. Guest", "Signal feat. Guest (of The Others)", "Signal (feat. Take 6)",
+])
+def test_a_guest_credit_alone_does_not_change_the_version(title):
+    assert _jazz("Signal", "Artist", "Release", 200_000, _hit("x", title, "Artist", "Release", 200)).status == "matched"
+
+
+@pytest.mark.parametrize(("title", "album", "reply"), [
+    pytest.param("Signal", "Live at Hall A", ("Signal", "Live at Hall B"), id="two-venues"),
+    pytest.param("Signal", "Live at Hall A", ("Signal", "Signal: The Acoustic Versions"), id="live-and-acoustic"),
+    pytest.param("Signal (Live)", "Live at Hall A", ("Signal (Live)", "Live at Hall B"), id="two-venues-labelled-live"),
+    pytest.param("Signal", "Release (Live at Hall A) [Deluxe]", ("Signal", "Release (Live at Hall B)"),
+                 id="two-venues-in-album-labels"),
+])
+def test_different_performance_albums_are_not_matched_on_runtime_alone(title, album, reply):
+    row = _jazz(title, "Artist", album, 200_000, _hit("x", reply[0], "Artist", reply[1], 200))
+    assert row.status == "ambiguous" and [candidate.id for candidate in row.candidates] == ["x"]
+
+
+@pytest.mark.parametrize(("title", "album", "reply"), [
+    pytest.param("Signal", "Live at Hall A", ("Signal", "Live at Hall A (Deluxe Edition)"), id="same-album"),
+    pytest.param("Swamp (Live)", "Stop Making Sense (Deluxe Edition) (Live)",
+                 ("Swamp (Live)", "Stop Making Sense (Live) [Deluxe Edition]"), id="album-labels-in-another-order"),
+    pytest.param("Signal", "Live at Hall A", ("Signal (Live)", "Live at Hall A"), id="label-on-one-side"),
+    pytest.param("Signal (Live)", "Live at Hall A", ("Signal (Live)", "Best Of"), id="compilation"),
+    pytest.param("Signal (Live at Hall A)", "Live Tracks: In Concert", ("Signal (Live at Hall A)", "Live Box"),
+                 id="both-titles-name-the-venue"),
+    pytest.param("Signal (Northeast Remix)", "Signal Remixes", ("Signal (Northeast Remix)", "All The Remixes"),
+                 id="both-titles-name-the-remix"),
+])
+def test_the_same_performance_still_matches_across_its_releases(title, album, reply):
+    row = _jazz(title, "Artist", album, 200_000, _hit("x", reply[0], "Artist", reply[1], 200))
+    assert row.status == "matched", row.reason
+
+
+def test_the_closest_runtime_wins_among_listings_of_one_release():
+    def chosen(*replies):
+        row = _jazz("Signal", "Artist", "Release", 200_000, *replies)
+        return row.match and row.match.id
+
+    exact = _hit("exact", "Signal", "Artist", "Release", 200)
+    near = _hit("near", "Signal", "Artist", "Release", 201)
+    assert chosen(near, exact) == "exact"
+    assert chosen(replace(near, explicit=True), exact) == "exact"
+    assert chosen(near, replace(exact, artists=("Artist", "Guest"))) == "exact"
+    assert chosen(replace(exact, id="unknown", duration_ms=None), near) == "near"
+
+
 def test_misspelled_credits_are_offered_for_review_when_nothing_else_fits():
     right = _hit("99351705", "The Sleeper", "Cannonball Adderley", "Cannonball Adderley Quintet In Chicago", 432)
     cover = _hit("c", "The Sleeper", "Somebody Else", "Covers", 435)
