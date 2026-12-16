@@ -13,22 +13,21 @@ candidate-pool feasibility and pier-bridge construction logic — it only
 exercises the orchestrator's prep + override-parsing phases.
 
 For each scenario in SCENARIOS, the resolved cfg is reduced to a JSON-comparable
-dict and compared against tests/unit/goldens/pipeline/<scenario>.json. First
-run on a new scenario writes the baseline and skips; subsequent runs fail on
-drift.
+dict and compared against tests/unit/goldens/pipeline/<scenario>.json. A missing
+golden fails; create or refresh one with --generate-golden (see tests/support/golden.py).
 
-To re-baseline after an INTENTIONAL behavior change, delete the relevant
-golden file and re-run.
+To re-baseline after an INTENTIONAL behavior change, re-run with --generate-golden
+and review the diff.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from tests.support.golden import load_golden
 
 GOLDEN_DIR = Path(__file__).parent / "goldens" / "pipeline"
 
@@ -100,7 +99,6 @@ SCENARIOS = {
                     "penalty_weight": 0.18,
                 },
                 "genre": {"tie_break_band": 0.025},
-                "segment_pool_strategy": "segment_scored",
                 "segment_pool_max": 350,
                 "max_segment_pool_max": 1100,
             }
@@ -220,14 +218,13 @@ def _normalize_value(v):
 
 
 @pytest.mark.parametrize("scenario_name", sorted(SCENARIOS.keys()))
-def test_pier_bridge_config_matches_golden(scenario_name, tmp_path, monkeypatch):
+def test_pier_bridge_config_matches_golden(scenario_name, tmp_path, monkeypatch, request):
     """
     Override-parsing golden: capture the resolved PierBridgeConfig that
     pipeline hands to build_pier_bridge_playlist, compare against the
     checked-in JSON snapshot.
 
-    First run on a new scenario writes the baseline and skips; subsequent
-    runs hard-fail on drift. This is the load-bearing safety net for the
+    A missing golden fails; runs hard-fail on drift. This is the load-bearing safety net for the
     Tier-1.5 pipeline.py split — every extraction PR re-runs this and
     confirms the override parser still produces the same cfg.
     """
@@ -262,16 +259,7 @@ def test_pier_bridge_config_matches_golden(scenario_name, tmp_path, monkeypatch)
     snapshot = _serialize_pb_cfg(pb_cfg)
 
     golden_path = GOLDEN_DIR / f"{scenario_name}.json"
-    if not golden_path.exists():
-        golden_path.parent.mkdir(parents=True, exist_ok=True)
-        golden_path.write_text(
-            json.dumps(snapshot, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        pytest.skip(f"Created golden baseline at {golden_path}; rerun to verify.")
-
-    expected = json.loads(golden_path.read_text(encoding="utf-8"))
+    expected = load_golden(request, golden_path, snapshot)
     assert snapshot == expected, (
         f"Golden mismatch for {scenario_name}.\n"
         f"  golden file: {golden_path}\n"

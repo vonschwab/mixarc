@@ -14,8 +14,11 @@ test("generate loop renders tracks, stats, and logs", async ({ page }) => {
   await expect(page.getByText("Taxi")).toBeVisible();
 
   // Quality stats rendered
-  await expect(page.getByText("distinct artists")).toBeVisible();
+  await expect(page.getByText("artists", { exact: true })).toBeVisible();
 
-  // Logs streamed over websocket
+  // The panel starts collapsed so the playlist gets the available height.
+  await page.getByRole("button", { name: "Show logs" }).click();
+  // Finished logs also cover fast jobs whose initial WebSocket frames arrived
+  // before the generation request returned its job ID.
   await expect(page.getByTestId("log-panel")).toContainText("fake: starting", { timeout: 5000 });
 });

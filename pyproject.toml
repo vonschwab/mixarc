@@ -63,6 +63,9 @@ web = [
 muq = [
     "muq",
     "torch",
+    # MuQ 0.1.0 supplies an EasyDict config to the Conformer encoder;
+    # Transformers 5 requires additional internal config fields at inference.
+    "transformers<5",
 ]
 dev = [
     "pytest>=8.0",
@@ -200,6 +203,8 @@ markers = [
     "integration: exercises multiple modules with real data fixtures",
     "golden: compares against checked-in golden output files",
     "slow: takes more than a few seconds; skip in fast feedback loops",
+    "fake_worker: drives the web app against tests/fixtures/fake_worker.py; needs no library, artifact or config.yaml (run in CI)",
+    "live_mixarc_home: opts out of the MIXARC_HOME isolation so the test resolves the real checkout's config, data/ and exports/",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning:pkg_resources",

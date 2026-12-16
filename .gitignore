@@ -56,12 +56,16 @@ logs/
 
 # Local config (user-specific)
 config.yaml
+config.yaml.*
 
 # Data files (large, user-specific)
 data/metadata.db
 data/metadata.db-shm
 data/metadata.db-wal
+data/metadata.db.*
 data/artifacts/
+/exports/radio/
+data/radio_history.db*
 # Retired MERT data — irreplaceable, keep local, NEVER track (~3.1GB, see data/archive/mert_2026/README.md)
 data/archive/
 data/sonic_backups/
@@ -137,6 +141,7 @@ web/dist/
 # never committed (see src/playlist_web/app.py:resolve_static_dir).
 src/playlist_web/static_dist/
 # Playwright test output
+/test-results/
 web/test-results/
 web/playwright-report/
 

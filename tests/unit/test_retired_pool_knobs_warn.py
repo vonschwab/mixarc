@@ -252,3 +252,79 @@ def test_clean_config_warns_nothing():
 
 def test_empty_config_warns_nothing():
     assert _warn_retired_keys({}) == []
+
+
+def test_retired_playlists_level_keys_warn():
+    """Keys the pre-DS engine / dead similarity path used to read; nothing
+    reads them any more, so a leftover copy in config.yaml must warn."""
+    cfg = {"playlists": {
+        "max_tracks_per_artist": 3,
+        "artist_window_size": 8,
+        "max_artist_per_window": 1,
+        "min_seed_artist_ratio": 0.125,
+        "min_duration_minutes": 90,
+        "similar_per_seed": 20,
+        "dynamic_mode": {"sonic_ratio": 0.6},
+        "similarity": {"min_threshold": 0.5},
+        "limits": {"similar_tracks": 50},
+        "similar_artists": {"enabled": False},
+        "duration_match": {"enabled": True},
+        # NOT retired -- must not appear in `found` below.
+        "min_track_duration_seconds": 60,
+        "genre_similarity": {"enabled": True},
+    }}
+    found = _warn_retired_keys(cfg)
+    assert set(found) == {
+        f"playlists.{k}" for k in (
+            "max_tracks_per_artist", "artist_window_size", "max_artist_per_window",
+            "min_seed_artist_ratio", "min_duration_minutes", "similar_per_seed",
+            "dynamic_mode", "similarity", "limits", "similar_artists", "duration_match",
+        )
+    }
+
+
+def test_retired_scoring_gamma_embedding_components_and_pool_strategy_warn():
+    cfg = {"playlists": {"ds_pipeline": {
+        "scoring": {"gamma": 0.04, "alpha": 0.55},
+        "embedding": {"sonic_components": 32, "genre_components": 32, "sonic_weight": 0.6},
+        "pier_bridge": {"segment_pool_strategy": "segment_scored", "bridge_floor_dynamic": 0.02},
+    }}}
+    found = _warn_retired_keys(cfg)
+    assert set(found) == {
+        "scoring.gamma",
+        "embedding.sonic_components",
+        "embedding.genre_components",
+        "pier_bridge.segment_pool_strategy",
+    }
+
+
+def test_retired_logging_level_and_file_warn_but_playlist_logs_does_not():
+    cfg = {"logging": {"level": "DEBUG", "file": "logs/x.log", "playlist_logs": {"enabled": True}}}
+    found = _warn_retired_keys(cfg)
+    assert set(found) == {"logging.level", "logging.file"}
+
+
+def test_retired_warning_names_the_full_key_path(caplog):
+    _WARNED_RETIRED_KEYS.clear()
+    with caplog.at_level("WARNING"):
+        _warn_retired_keys({
+            "logging": {"level": "DEBUG"},
+            "playlists": {"ds_pipeline": {"scoring": {"gamma": 0.04}}},
+        })
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("'logging.level' is RETIRED" in m for m in messages)
+    assert any("'playlists.ds_pipeline.scoring.gamma' is RETIRED" in m for m in messages)
+
+
+def test_gui_policy_overrides_never_trigger_retired_warnings():
+    """Policy output is merged into every GUI run's config: it must not
+    contain a key the retired-key check flags (it used to write
+    dj_bridging.pooling.k_genre / strategy=dj_union on every run)."""
+    from src.playlist_gui.policy import derive_runtime_config
+    from src.playlist_gui.ui_state import UIStateModel
+
+    for mode, gm in (("seeds", "discover"), ("seeds", "narrow"), ("artist", "discover"), ("genre", "narrow")):
+        ui = UIStateModel(mode=mode, genre_mode=gm, sonic_mode=gm, cohesion_mode="dynamic",
+                          artist_diversity_mode="one_per_artist", seed_track_ids=["a", "b"])
+        decisions = derive_runtime_config(ui, seed_artist_keys=["x", "y"] if mode == "seeds" else None)
+        assert _warn_retired_keys(decisions.overrides) == [], (mode, gm)

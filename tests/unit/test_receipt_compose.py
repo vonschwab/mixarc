@@ -98,3 +98,14 @@ def test_internal_warnings_never_leak_engine_terms():
     blob = " ".join(r["notes"]).lower()
     for term in ("x_genre_raw", "genre_vocab", "idf", "bridge_floor", "strict", "discover"):
         assert term not in blob
+
+
+def test_inactive_instrumental_is_reported_as_not_applied():
+    pstats = {"instrumental": {"enabled": False, "inactive_reason": "no vocal data for this library"}}
+    out = compose_receipt(pstats, {})
+    joined = " ".join(out["notes"])
+    assert "not applied" in joined
+    assert "no vocal data for this library" in joined
+    # none of the "it worked" lines
+    assert "kept" not in joined
+    assert "processed vocals" not in joined

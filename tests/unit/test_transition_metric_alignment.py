@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from src.features.artifacts import ArtifactBundle
 from src.playlist import reporter
@@ -92,9 +93,11 @@ def test_beam_trans_score_matches_reporter_t_for_centered_weighted_edge(monkeypa
         X_end=X_end,
         X_genre=bundle.X_genre_smoothed,
         center_transitions=True,
+        weight_end_start=weights[0], weight_mid_mid=weights[1], weight_full_full=weights[2],
     )
     cfg = PierBridgeConfig(
         center_transitions=True,
+        weight_end_start=weights[0], weight_mid_mid=weights[1], weight_full_full=weights[2],
         transition_floor=0.0,
         progress_enabled=False,
         collapse_segment_pool_by_artist=False,
@@ -181,6 +184,7 @@ def test_builder_edge_scores_match_final_reporter_edges(monkeypatch):
 
     cfg = PierBridgeConfig(
         center_transitions=False,
+        weight_end_start=weights[0], weight_mid_mid=weights[1], weight_full_full=weights[2],
         transition_floor=-1.0,
         bridge_floor=-1.0,
         progress_enabled=False,
@@ -208,3 +212,58 @@ def test_builder_edge_scores_match_final_reporter_edges(monkeypatch):
     for builder_edge, reporter_edge in zip(builder_edges, reporter_edges):
         assert builder_edge["T"] == reporter_edge["T"]
         assert builder_edge["T_centered_cos"] == reporter_edge["T_centered_cos"]
+
+
+@pytest.mark.parametrize("restriction", ["allowed", "excluded", "both"])
+def test_filtered_builder_and_full_reporter_share_artifact_reference(monkeypatch, restriction):
+    """Stephen Steinbrink: removing unrelated rows changed .205 into .199."""
+    from src.playlist.pipeline.bundle_restrict import restrict_bundle
+
+    rng = np.random.default_rng(6)
+    full = rng.normal(size=(40, 8))
+    bundle = _bundle(X_sonic=full, X_start=full + .15, X_mid=full - .1, X_end=full + .3)
+    original_matrix = full.copy()
+    kept = ["t0", "t1", "t2"]
+    filtered, _, _ = restrict_bundle(
+        bundle, "t0", 0, anchor_seed_ids=["t0", "t2"],
+        allowed_track_ids=kept if restriction != "excluded" else None,
+        excluded_track_ids={f"t{i}" for i in range(3, 40)} if restriction != "allowed" else None,
+        allowed_track_ids_set=None,
+    )
+    assert filtered.sonic_centering is bundle.sonic_centering
+    assert filtered.sonic_centering.track_count == 40
+    assert not filtered.sonic_centering.full.flags.writeable
+    weights = (.2, .5, .3)
+    cfg = PierBridgeConfig(
+        center_transitions=True, weight_end_start=weights[0], weight_mid_mid=weights[1], weight_full_full=weights[2],
+        transition_floor=0, bridge_floor=-1, progress_enabled=False,
+        collapse_segment_pool_by_artist=False, tail_dp_enabled=False, edge_delete_enabled=False,
+    )
+    result = build_pier_bridge_playlist(
+        seed_track_ids=["t0", "t2"], total_tracks=3, bundle=filtered,
+        candidate_pool_indices=[filtered.track_id_to_index["t1"]], cfg=cfg,
+    )
+    assert result.success
+    assert set(result.track_ids) == set(kept)
+    monkeypatch.setattr(reporter, "load_artifact_bundle", lambda _: bundle)
+    reported = reporter.compute_edge_scores_from_artifact(
+        tracks=[{"rating_key": tid} for tid in result.track_ids], artifact_path="fake.npz",
+        center_transitions=True, transition_weights=weights,
+    )
+    assert [e["T"] for e in result.stats["edge_scores"]] == [e["T"] for e in reported]
+    np.testing.assert_array_equal(bundle.X_sonic, original_matrix)
+
+
+def test_nested_restriction_retains_original_centering():
+    from src.playlist.pipeline.bundle_restrict import _slice_bundle
+
+    full = np.random.default_rng(4).normal(size=(9, 6))
+    bundle = _bundle(X_sonic=full)
+    once = _slice_bundle(bundle, list(range(6)))
+    twice = _slice_bundle(once, [0, 1, 2])
+    assert twice.sonic_centering is bundle.sonic_centering
+    expected = build_transition_metric_context(X_sonic=full, center_transitions=True)
+    actual = build_transition_metric_context(
+        X_sonic=twice.X_sonic, center_transitions=True, sonic_centering=twice.sonic_centering,
+    )
+    assert score_transition_edge(actual, 0, 1)["T"] == score_transition_edge(expected, 0, 1)["T"]

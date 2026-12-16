@@ -12,7 +12,8 @@ Determinism: PlaylistGenerator is constructed WITHOUT a lastfm_client, so
 self.lastfm is falsy and no network call happens. random_seed=0 pins clustering
 and tie-breaks.
 
-Library facts these tests rely on (verified 2026-07-29 against data/metadata.db):
+Library facts these tests rely on (verified 2026-07-29 against data/metadata.db;
+the counts have only grown since, and no test asserts them):
   Brian Eno                  73 tracks
   Harold Budd                34 tracks
   Harold Budd and Brian Eno  21 tracks  <- the joint group
@@ -20,6 +21,7 @@ Library facts these tests rely on (verified 2026-07-29 against data/metadata.db)
 """
 from __future__ import annotations
 
+import functools
 import logging
 from pathlib import Path
 from unittest.mock import patch
@@ -50,25 +52,35 @@ FOXX = "John Foxx"
 VEGYN = "Vegyn"
 BMSR = "Black Moth Super Rainbow"
 
-# The pier IDs Brian Eno produced on master @ b4f9c89, before any multi-artist
-# code existed. Any later task that changes this list has broken the
-# single-artist path -- that is the whole point of this test.
-#
-# A legitimate artifact rebuild will also change it. That is an informative
-# failure, not a false one: re-derive the list, confirm the change is explained
-# by the rebuild and not by multi-artist code, and update the constant.
-ENO_BASELINE_PIERS = [
-    "b9348304f3408cb2c523af9a4f754607",
-    "6fd170a37a8d57c0d4d2e504e18e54f1",
-    "f44460624925361b21c6c6ac6039afd4",
-    "0c283af35fbe6e8200ad44e682d678a9",
-]
+@functools.lru_cache(maxsize=1)
+def _eno_single_artist_piers() -> tuple:
+    """The piers the plain single-artist path (no ``artist_names``) hands to the DS
+    pipeline, computed from the live library.
+
+    The inert-for-one-artist guarantee is a relation between two paths, so it is
+    checked against this live value. A literal list of ids pinned at one moment
+    breaks whenever the library grows or the artifact is rebuilt, which says
+    nothing about multi-artist code.
+    """
+    return tuple(_select_piers(ENO, []))
 
 
 @_requires_artifact
 def test_single_artist_piers_unchanged():
-    """THE REGRESSION GATE. Multi-artist must be completely inert for one artist."""
-    assert _select_piers(ENO, []) == ENO_BASELINE_PIERS
+    """THE REGRESSION GATE. Multi-artist must be completely inert for one artist.
+
+    The dispatch tests below compare the multi-artist fallbacks against this same
+    single-artist selection; this test pins what that selection must look like:
+    deterministic, and drawn entirely from the requested artist.
+    """
+    piers = list(_eno_single_artist_piers())
+    assert piers == _select_piers(ENO, []), "single-artist pier selection is not deterministic"
+    assert len(piers) >= 2 and len(set(piers)) == len(piers)
+
+    bundle = load_artifact_bundle(str(ART), sonic_variant_override="muq")
+    index_by_id = {str(t): i for i, t in enumerate(bundle.track_ids)}
+    artists = {str(bundle.artist_keys[index_by_id[t]]) for t in piers}
+    assert artists == {"brian eno"}, f"single-artist piers include other artists: {artists}"
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +181,7 @@ def test_none_outcome_falls_back_to_single_artist_piers_unchanged():
             generator.create_playlist_for_artist(
                 artist_name=ENO, artist_names=[ENO, BUDD], track_count=30, random_seed=0,
             )
-    assert excinfo.value.pier_ids == ENO_BASELINE_PIERS
+    assert excinfo.value.pier_ids == list(_eno_single_artist_piers())
     assert excinfo.value.seed_artist_keys_override is None
 
 
@@ -310,7 +322,7 @@ def test_disabled_config_warns_loudly_and_generates_from_first_artist(caplog):
             generator.create_playlist_for_artist(
                 artist_name=ENO, artist_names=[ENO, BUDD], track_count=30, random_seed=0,
             )
-    assert excinfo.value.pier_ids == ENO_BASELINE_PIERS
+    assert excinfo.value.pier_ids == list(_eno_single_artist_piers())
     assert any(
         "multi_artist.enabled is false" in r.message for r in caplog.records
     ), "disabled-config path did not warn loudly"

@@ -31,6 +31,18 @@ from .beat3tower_types import (
 logger = logging.getLogger(__name__)
 
 
+def _tempo_estimator():
+    """librosa's onset-envelope tempo estimator.
+
+    ``librosa.feature.tempo`` is the current location (0.10+); ``librosa.beat.tempo``
+    was removed in 1.0 but is the only location before 0.10.
+    """
+    estimator = getattr(librosa.feature, "tempo", None)
+    if estimator is None:
+        estimator = librosa.beat.tempo
+    return estimator
+
+
 @dataclass
 class Beat3TowerConfig:
     """Configuration for 3-tower feature extraction."""
@@ -323,18 +335,27 @@ class Beat3TowerExtractor:
             onset_env = librosa.onset.onset_strength(
                 y=y, sr=self.sr, hop_length=self.hop_length
             )
-            tempos = librosa.beat.tempo(
+            tempos = _tempo_estimator()(
                 onset_envelope=onset_env,
                 sr=self.sr,
                 hop_length=self.hop_length,
             )
             if tempos is None or len(tempos) == 0:
+                logger.warning("Tempo estimation returned no estimate; falling back to default tempo")
                 return None, None
             tempo = float(np.nanmedian(tempos))
             if not np.isfinite(tempo) or tempo <= 0:
+                logger.warning(
+                    "Tempo estimation returned a non-usable value (%r); falling back to default tempo",
+                    tempo,
+                )
                 return None, None
             return tempo, "onset_tempo"
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Tempo estimation failed (%s: %s); falling back to default tempo",
+                type(exc).__name__, exc,
+            )
             return None, None
 
     def _make_timegrid_beats(

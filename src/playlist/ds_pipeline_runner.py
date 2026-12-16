@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
 
 from src.playlist import reporter
 from src.playlist.pipeline import generate_playlist_ds as core_generate_playlist_ds
@@ -28,7 +31,7 @@ def _finite_t_values(edge_scores: List[Dict[str, Any]]) -> List[float]:
         if not isinstance(edge, dict):
             continue
         value = edge.get("T")
-        if isinstance(value, (int, float)) and value == value:
+        if isinstance(value, (int, float)) and math.isfinite(value):
             values.append(float(value))
     return values
 
@@ -59,6 +62,8 @@ def _refresh_playlist_metrics_from_final_edges(
         embedding_random_seed=random_seed,
         center_transitions=bool(playlist_stats.get("transition_centered")),
         transition_weights=transition_weights,
+        transition_endpoint_calib=playlist_stats.get("transition_endpoint_calib"),
+        previous_edges=playlist_stats.get("edge_scores"),
     )
     if len(edge_scores) != len(track_ids) - 1:
         return
@@ -70,6 +75,9 @@ def _refresh_playlist_metrics_from_final_edges(
     playlist_stats["edge_scores"] = edge_scores
     playlist_stats["min_transition"] = min(t_values)
     playlist_stats["mean_transition"] = sum(t_values) / len(t_values)
+    p10, p90 = np.percentile(t_values, [10, 90])
+    playlist_stats["p10_transition"] = float(p10)
+    playlist_stats["p90_transition"] = float(p90)
     if transition_floor is not None:
         floor = float(transition_floor)
         playlist_stats["below_floor_count"] = sum(1 for value in t_values if value < floor)
@@ -111,6 +119,7 @@ def generate_playlist_ds(
     tag_anchor_track_ids: Optional[set[str]] = None,
     seed_artist_keys_override: Optional[Sequence[str]] = None,
     multi_artist_group_count: int = 1,
+    seed_locks: Optional[Dict[str, int]] = None,
 ) -> DsRunResult:
     """Production-facing wrapper around the DS pipeline.
 
@@ -145,6 +154,8 @@ def generate_playlist_ds(
             seed_artist_keys_override=seed_artist_keys_override,
             multi_artist_group_count=multi_artist_group_count,
         )
+        if seed_locks:
+            _golden_kwargs["seed_locks"] = dict(seed_locks)
 
     logger.info(
         "DS_PIPELINE_RUNNER: anchor_seed_ids=%d (pier-bridge always enabled)",
@@ -184,6 +195,7 @@ def generate_playlist_ds(
         tag_anchor_track_ids=tag_anchor_track_ids,
         seed_artist_keys_override=seed_artist_keys_override,
         multi_artist_group_count=multi_artist_group_count,
+        seed_locks=seed_locks,
     )
 
     playlist_stats = result.stats.get("playlist", {})
@@ -197,6 +209,8 @@ def generate_playlist_ds(
         "below_floor": playlist_stats.get("below_floor_count"),
         "min_transition": playlist_stats.get("min_transition"),
         "mean_transition": playlist_stats.get("mean_transition"),
+        "p10_transition": playlist_stats.get("p10_transition"),
+        "p90_transition": playlist_stats.get("p90_transition"),
         "gap_sum": playlist_stats.get("gap_sum"),
         "gap_p90": playlist_stats.get("gap_p90"),
         "seed_sim_min": playlist_stats.get("seed_sim_min"),
@@ -209,6 +223,14 @@ def generate_playlist_ds(
         "num_segments": playlist_stats.get("num_segments"),
         "edge_metric_source": playlist_stats.get("edge_metric_source"),
     }
+
+    if ((metrics.get("below_floor") or 0) > 0
+            and metrics.get("min_transition") is not None and playlist_stats.get("transition_floor") is not None):
+        logger.warning(
+            "Playlist transition quality below target: min_T=%.3f below_target=%d target=%.3f; "
+            "best-effort result (separate from artist/recency invariants)",
+            metrics["min_transition"], metrics["below_floor"], playlist_stats["transition_floor"],
+        )
 
     if enable_logging:
         payload = {

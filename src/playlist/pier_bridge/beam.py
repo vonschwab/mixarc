@@ -18,7 +18,7 @@ from src.features.artifacts import ArtifactBundle
 from src.cancellation import raise_if_cancelled
 from src.playlist.artist_identity_resolver import (
     ArtistIdentityConfig,
-    resolve_artist_identity_keys,
+    resolve_canonical_artist_keys,
 )
 from src.playlist.artist_aliases import sibling_group_of
 from src.playlist.pier_bridge.config import PierBridgeConfig, _compute_transition_score
@@ -965,7 +965,7 @@ def _beam_search_segment(
                 if pier_artist_str:
                     if use_identity:
                         # Identity mode: add all identity keys for pier artist
-                        pier_identity_keys = resolve_artist_identity_keys(pier_artist_str, artist_identity_cfg)
+                        pier_identity_keys = resolve_canonical_artist_keys(pier_artist_str, artist_identity_cfg)
                         used_artists_init.update(pier_identity_keys)
                     else:
                         # Legacy mode: single artist key
@@ -975,7 +975,7 @@ def _beam_search_segment(
             for _seed_key in seed_artist_keys:
                 if use_identity:
                     # Identity mode: resolve seed artist to identity keys
-                    seed_identity_keys = resolve_artist_identity_keys(_seed_key, artist_identity_cfg)
+                    seed_identity_keys = resolve_canonical_artist_keys(_seed_key, artist_identity_cfg)
                     used_artists_init.update(seed_identity_keys)
                 else:
                     # Legacy mode: single seed artist key
@@ -1055,7 +1055,7 @@ def _beam_search_segment(
     def _cand_identity_keys(cand_int: int, cand_artist_str: str) -> Set[str]:
         keys = _identity_keys_cache.get(cand_int)
         if keys is None:
-            keys = resolve_artist_identity_keys(cand_artist_str, artist_identity_cfg)
+            keys = resolve_canonical_artist_keys(cand_artist_str, artist_identity_cfg)
             _identity_keys_cache[cand_int] = keys
         return keys
 
@@ -1382,7 +1382,10 @@ def _beam_search_segment(
                     # NOT similarity to the previous track. Plus the per-segment on-arc
                     # percentile floor (precomputed above into arc_step_floor).
                     if arc_target is not None and X_genre_for_sim is not None and cand_present:
-                        arc_sim = float(step_arc_sims.get(int(cand), float(np.dot(X_genre_for_sim[int(cand)], arc_target))))
+                        cand_index = int(cand)
+                        arc_sim = step_arc_sims.get(cand_index)
+                        if arc_sim is None:
+                            arc_sim = float(np.dot(X_genre_for_sim[cand_index], arc_target))
                         # Per-segment on-arc floor: drop below-floor candidates.
                         if arc_step_floor is not None and arc_sim < arc_step_floor:
                             continue

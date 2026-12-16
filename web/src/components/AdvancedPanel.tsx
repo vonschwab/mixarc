@@ -14,9 +14,11 @@ export function AdvancedPanel({ playlist }: { playlist: PlaylistOut | null }) {
   const tabBtn = (t: Tab, label: string) => (
     <button
       key={t}
+      type="button"
       data-testid={`tab-${t}`}
+      aria-pressed={tab === t}
       onClick={() => setTab(t)}
-      className={`text-xs px-2.5 py-1.5 rounded-t ${tab === t ? "text-accent bg-bg" : "text-muted"}`}
+      className={`max-w-full rounded text-xs px-2.5 py-1.5 pointer-coarse:min-h-11 ${tab === t ? "text-accent bg-bg" : "text-muted hover:text-text"}`}
     >
       {label}
     </button>
@@ -24,7 +26,7 @@ export function AdvancedPanel({ playlist }: { playlist: PlaylistOut | null }) {
 
   return (
     <div className="h-full flex flex-col">
-      <div className="flex gap-1 px-2 pt-2 bg-panel2">
+      <div role="group" aria-label="Advanced panels" className="flex shrink-0 flex-wrap gap-1 border-b border-border bg-panel2 p-2">
         {tabBtn("diagnostics", "Diagnostics")}
         {tabBtn("blacklist", "Blacklist")}
         {tabBtn("review", "Genre Review")}

@@ -1,5 +1,6 @@
 """Test configuration and fixtures."""
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -33,6 +34,67 @@ def _reset_sonic_variant_override():
     set_sonic_variant_override(None)
     yield
     set_sonic_variant_override(None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mixarc_home(request, tmp_path_factory, monkeypatch):
+    """Point MixArc's home at a scratch directory for every test.
+
+    ``resolve_home()`` falls back to the repo checkout, so a bare ``create_app()``
+    would open the live ``data/radio_history.db`` and write episodes under
+    ``exports/radio``. With ``MIXARC_HOME`` set, anything that resolves its paths
+    through MixArc's home lands in a throwaway directory instead. The scratch home
+    looks configured (a config.yaml, a music folder, a one-track library database)
+    so the app starts its worker, exactly as it would for a real install.
+
+    A test that must read the real checkout opts out with
+    ``@pytest.mark.live_mixarc_home``; a test that passes its own config path is
+    unaffected.
+    """
+    if request.node.get_closest_marker("live_mixarc_home"):
+        yield
+        return
+    home = tmp_path_factory.mktemp("mixarc_home")
+    (home / "music").mkdir()
+    (home / "data").mkdir()
+    (home / "config.yaml").write_text(
+        "library:\n"
+        f"  music_directory: {(home / 'music').as_posix()}\n"
+        f"  database_path: {(home / 'data' / 'metadata.db').as_posix()}\n",
+        encoding="utf-8",
+    )
+    con = sqlite3.connect(home / "data" / "metadata.db")
+    con.execute("CREATE TABLE tracks (track_id TEXT PRIMARY KEY, artist TEXT, title TEXT, album TEXT)")
+    con.execute("INSERT INTO tracks VALUES ('t0', 'Scratch Artist', 'Scratch Title', 'Scratch Album')")
+    con.commit()
+    con.close()
+    monkeypatch.setenv("MIXARC_HOME", str(home))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _testclient_loopback_host(monkeypatch):
+    """Give Starlette's TestClient an allowed Host (``localhost``) instead of its
+    ``testserver`` default, which the app's loopback guard refuses. A test that
+    names its own ``base_url`` or ``Host`` header is unaffected."""
+    from urllib.parse import urlparse
+
+    from starlette.testclient import TestClient
+
+    init = TestClient.__init__
+    websocket_connect = TestClient.websocket_connect
+
+    def patched_init(self, app, base_url="http://localhost", *args, **kwargs):
+        init(self, app, base_url, *args, **kwargs)
+
+    def patched_websocket_connect(self, url, subprotocols=None, **kwargs):
+        headers = dict(kwargs.pop("headers", None) or {})
+        if not any(name.lower() == "host" for name in headers):
+            headers["host"] = urlparse(str(self.base_url)).netloc
+        return websocket_connect(self, url, subprotocols, headers=headers, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", patched_init)
+    monkeypatch.setattr(TestClient, "websocket_connect", patched_websocket_connect)
 
 
 @pytest.fixture(autouse=True)

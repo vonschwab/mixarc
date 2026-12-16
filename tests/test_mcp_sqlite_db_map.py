@@ -52,3 +52,52 @@ def test_env_override_still_wins(tmp_path, monkeypatch):
     monkeypatch.setenv("SQLITE_RO_DBS", f'{{"metadata": "{override.as_posix()}"}}')
     dbs = mcp_mod._load_db_map(root=tmp_path)
     assert dbs["metadata"] == override.resolve()
+
+
+# ------------------------------ read-only guarantee ------------------------------
+
+@pytest.fixture()
+def ro_db(tmp_path, monkeypatch):
+    import sqlite3
+
+    path = tmp_path / "t.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE x (a INTEGER)")
+    con.execute("INSERT INTO x VALUES (1)")
+    con.commit()
+    con.close()
+    monkeypatch.setattr(mcp_mod, "_DBS", {"metadata": path.resolve()})
+    return path
+
+
+def test_trivial_query_is_answered(ro_db):
+    assert "1 row(s)" in mcp_mod.run_query("metadata", "SELECT a FROM x")
+
+
+def test_connection_itself_rejects_writes(ro_db):
+    import sqlite3
+
+    con = mcp_mod._connect("metadata")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            con.execute("INSERT INTO x VALUES (2)")
+    finally:
+        con.close()
+
+
+def test_write_statements_are_refused_and_leave_the_db_unchanged(ro_db):
+    import sqlite3
+
+    for sql in ("INSERT INTO x VALUES (2)", "DELETE FROM x", "DROP TABLE x"):
+        with pytest.raises(mcp_mod.ToolError, match="read-only"):
+            mcp_mod.run_query("metadata", sql)
+    with pytest.raises(mcp_mod.ToolError):  # chained second statement
+        mcp_mod.run_query("metadata", "SELECT 1; DELETE FROM x")
+    con = sqlite3.connect(ro_db)
+    assert con.execute("SELECT count(*) FROM x").fetchone()[0] == 1
+    con.close()
+
+
+def test_sql_errors_reach_the_caller_as_messages(ro_db):
+    with pytest.raises(mcp_mod.ToolError, match="no such column"):
+        mcp_mod.run_query("metadata", "SELECT nope FROM x")

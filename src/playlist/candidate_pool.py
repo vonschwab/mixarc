@@ -680,10 +680,19 @@ def build_candidate_pool(
 
     duration_penalty_active = bool(cfg.duration_penalty_enabled) and durations_ms is not None
     reference_duration_ms = 0.0
+    if cfg.duration_penalty_enabled and durations_ms is None:
+        logger.warning(
+            "duration_penalty_enabled=True but no track durations are loaded; "
+            "the long-track penalty and cutoff do not act this run"
+        )
     if duration_penalty_active:
         reference_duration_ms = compute_seed_reference_duration_ms(durations_ms, seed_list)
         if reference_duration_ms <= 0:
             duration_penalty_active = False
+            logger.warning(
+                "duration_penalty_enabled=True but no seed has a known duration; "
+                "the long-track penalty and cutoff do not act this run"
+            )
 
     duration_penalty_count = 0
     duration_cutoff_count = 0
@@ -1340,7 +1349,7 @@ def build_candidate_pool(
     # once max_pool_size/target_artists were hit; the beam already enforces
     # per-segment/cross-segment artist diversity downstream, and the pool cap was
     # independently deleting 14-60% of post-floor candidates for no benefit (M2,
-    # docs/POOL_STARVATION_RESEARCH_2026-07-12.md). Every eligible index is now
+    # docs/archive/research/POOL_STARVATION_RESEARCH_2026-07-12.md). Every eligible index is now
     # admitted, sonic-sorted within each artist group; ordering/dedup unchanged.
     for artist, _, idxs, _max_genre in artist_rank:
         _genre_key = genre_sim_all if genre_sim_all is not None else None

@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useState, type Ref } from "react";
 import type { MetricsOut, Receipt, TrackOut } from "../lib/types";
+import { btnCompact } from "../lib/ui";
 
 const fmt = (n?: number | null) => (n == null ? "—" : n.toFixed(2));
 
@@ -10,6 +11,10 @@ export interface QualityStatsProps {
   tracks: TrackOut[];
   onExportM3U8: () => void;
   onExportPlex: () => void;
+  onExportTidal: () => void;
+  onExportRadio?: () => void;
+  radioChannelName?: string;
+  tidalButtonRef: Ref<HTMLButtonElement>;
 }
 
 function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }) {
@@ -39,43 +44,67 @@ function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }) {
   );
 }
 
-export function QualityStats({ metrics, receipt, count, tracks, onExportM3U8, onExportPlex }: QualityStatsProps) {
+export function QualityStats({
+  metrics, receipt, count, tracks, onExportM3U8, onExportPlex, onExportTidal, onExportRadio, radioChannelName, tidalButtonRef,
+}: QualityStatsProps) {
   if (!metrics || count === 0) return null;
   const disabled = tracks.length === 0;
 
   const stat = (label: string, value: string) => (
-    <div className="flex flex-col">
-      <span className="text-2xs uppercase tracking-wide text-faint">{label}</span>
+    <div className="flex min-w-0 max-w-full flex-col">
+      <span className="max-w-48 truncate text-2xs uppercase tracking-wide text-faint" title={label}>{label}</span>
       <span className="font-mono text-accent text-xs">{value}</span>
     </div>
   );
 
   return (
-    <div className="flex flex-col px-3 py-2 border-b border-border bg-panel2">
+    <div className="@container flex flex-col px-3 py-2 border-b border-border bg-panel2">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         {stat("tracks", String(count))}
         {stat("mean T", fmt(metrics.mean_transition))}
         {stat("min T", fmt(metrics.min_transition))}
         {metrics.p10_transition != null && stat("p10", fmt(metrics.p10_transition))}
         {metrics.p90_transition != null && stat("p90", fmt(metrics.p90_transition))}
-        {stat("distinct artists", String(metrics.distinct_artists ?? "—"))}
-        <div className="ml-auto flex gap-2 shrink-0">
+        {stat("artists", String(metrics.distinct_artists ?? "—"))}
+        {radioChannelName && stat(radioChannelName, `${Math.round(tracks.reduce((ms, track) => ms + (track.duration_ms ?? 0), 0) / 60000)} min · 90 min target`)}
+        <div aria-label="Playlist exports" role="group" className="flex w-full flex-wrap gap-1.5 @xl:ml-auto @xl:w-auto">
           <button
+            type="button"
             data-testid="export-m3u8"
             onClick={onExportM3U8}
             disabled={disabled}
-            className="border border-border text-muted hover:text-text text-xs px-2.5 py-1 rounded disabled:opacity-40"
+            className={btnCompact}
           >
             ↓ M3U8
           </button>
           <button
+            type="button"
             data-testid="export-plex"
             onClick={onExportPlex}
             disabled={disabled}
-            className="border border-border text-muted hover:text-text text-xs px-2.5 py-1 rounded disabled:opacity-40"
+            className={btnCompact}
           >
             → Plex
           </button>
+          <button
+            type="button"
+            data-testid="export-tidal"
+            ref={tidalButtonRef}
+            onClick={onExportTidal}
+            disabled={disabled}
+            className={btnCompact}
+          >
+            → TIDAL
+          </button>
+          {onExportRadio && <button
+            type="button"
+            data-testid="export-radio"
+            onClick={onExportRadio}
+            disabled={disabled}
+            className={btnCompact}
+          >
+            Radio Mode
+          </button>}
         </div>
       </div>
       <ReceiptLine receipt={receipt} />

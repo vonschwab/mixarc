@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -23,6 +24,7 @@ _MIME = {
 }
 
 _CHUNK = 256 * 1024
+_RANGE = re.compile(r"bytes=(?P<start>\d*)-(?P<end>\d*)", re.IGNORECASE)
 
 
 def _lookup_path(track_id: str, db_path: Path) -> Optional[str]:
@@ -59,18 +61,20 @@ def stream_audio(track_id: str, db_path: Path, request: Request) -> Response:
             headers={"Accept-Ranges": "bytes"},
         )
 
-    # Parse "bytes=START-END"
-    try:
-        units, _, rng = range_header.partition("=")
-        if units.strip() != "bytes":
-            raise ValueError
-        start_s, _, end_s = rng.partition("-")
-        start = int(start_s) if start_s else 0
-        end = int(end_s) if end_s else file_size - 1
-    except ValueError:
+    # Parse a single "bytes=START-END", "bytes=START-" or suffix "bytes=-N" range.
+    match = _RANGE.fullmatch(range_header.strip())
+    if not match or not (match["start"] or match["end"]):
         raise HTTPException(status_code=416, detail="Invalid Range header")
+    if match["start"]:
+        start = int(match["start"])
+        end = int(match["end"]) if match["end"] else file_size - 1
+    else:
+        # Suffix range: the last N bytes (the whole file when N exceeds its size).
+        suffix = int(match["end"])
+        start = max(file_size - suffix, 0) if suffix else file_size
+        end = file_size - 1
 
-    if start >= file_size or start < 0:
+    if start >= file_size:
         raise HTTPException(
             status_code=416,
             detail="Range not satisfiable",

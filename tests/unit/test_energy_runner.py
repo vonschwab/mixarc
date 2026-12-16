@@ -117,7 +117,7 @@ def test_run_energy_scan_parses_result():
         "artifact=3 done=0 todo=3 workers=2\n",
         "  100/3  1.0 trk/s  ETA 0.0h\n",
         "scan pass done: 3 tracks in 0.00h\n",
-        "wrote /x/energy/energy_sidecar.npz: ok=2 missing=1 error=0 total=3\n",
+        "wrote /x/energy/energy_sidecar.npz: ok=2 missing=1 error=1 total=4\n",
     ]
     captured = {}
 
@@ -132,7 +132,7 @@ def test_run_energy_scan_parses_result():
         logger=logging.getLogger("test"),
         popen=fake_popen,
     )
-    assert res == {"ok": 2, "missing": 1, "error": 0, "total": 3,
+    assert res == {"ok": 2, "missing": 1, "error": 1, "total": 4, "processed": 3,
                    "sidecar": "/x/energy/energy_sidecar.npz"}
     # command shells to wsl with the translated repo path
     joined = " ".join(captured["cmd"])

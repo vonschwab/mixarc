@@ -121,3 +121,33 @@ async def test_command_untracked_bypasses_busy():
     finally:
         bridge._active_request_id = None
         await bridge.stop()
+
+
+def test_cancel_targets_the_active_job_and_stream_exit_finishes_it():
+    from types import SimpleNamespace
+    import json
+
+    writes = []
+    events = []
+
+    async def collect(event):
+        events.append(event)
+
+    async def scenario():
+        bridge = WorkerBridge(FAKE, collect)
+        bridge._proc = SimpleNamespace(
+            returncode=None, stdout=object(), stdin=SimpleNamespace(write=writes.append, drain=lambda: _noop(None))
+        )
+        rid = await bridge.submit({"cmd": "generate_playlist", "job_id": "active"})
+        assert not await bridge.cancel("rejected")
+        assert len(writes) == 1
+        assert await bridge.cancel("active")
+        assert json.loads(writes[-1]) == {"cmd": "cancel", "request_id": rid}
+        bridge._read_loop_inner = lambda: _noop(None)
+        await bridge._read_loop()
+        assert not bridge.busy
+        assert events[0]["job_id"] == "active" and not events[0]["ok"]
+
+    # The fake transport accepts and drains its writes without scheduling I/O.
+    with pytest.raises(StopIteration):
+        scenario().send(None)

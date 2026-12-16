@@ -57,17 +57,18 @@ import App from "./App";
 
 // Inert socket: connects, never delivers anything.
 class DeadWebSocket {
+  static latest: DeadWebSocket;
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   readyState = 0;
-  constructor(_url: string) {}
-  send(_d: string) {}
+  constructor() { DeadWebSocket.latest = this; }
+  send() {}
   close() {}
 }
 
-async function generateAndWaitForRecovery() {
+async function startGeneration() {
   render(<App />);
   // Flush SP-1's setup gate: App shows a "Checking setup…" spinner until
   // api.getSetupStatus() resolves (mocked to {} -> not needs_setup). The
@@ -82,6 +83,10 @@ async function generateAndWaitForRecovery() {
     await vi.advanceTimersByTimeAsync(0);
   });
   expect(screen.getByRole("button", { name: "Generating…" })).toBeTruthy();
+}
+
+async function generateAndWaitForRecovery() {
+  await startGeneration();
   // No WS `done` ever arrives; only the reconcile poll can recover.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1500);
@@ -115,5 +120,34 @@ describe("generate flow reconcile backstop (dead WebSocket)", () => {
     await generateAndWaitForRecovery();
     expect(screen.getByRole("button", { name: "▸ Generate" })).toBeTruthy();
     expect(screen.getByText(/seed artist not found/)).toBeTruthy();
+  });
+
+  it("ignores an unrelated completion and retries a transient failure", async () => {
+    fixtures.api.job.mockRejectedValueOnce(Object.assign(new Error("Unavailable"), { status: 503 }));
+    fixtures.api.job.mockResolvedValueOnce(fixtures.successJob);
+    await startGeneration();
+    act(() => {
+      DeadWebSocket.latest.onmessage?.({ data: JSON.stringify({ type: "done", cmd: "get_genre_review_queue" }) });
+    });
+    expect(fixtures.api.job).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+    expect(screen.getByRole("button", { name: "Generating…" })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+    expect(screen.getByText("Sundown")).toBeTruthy();
+    expect(fixtures.api.job).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-runs the complete saved request with its original seeds", async () => {
+    const request = { mode: "seeds", tracks: 35, seed_track_ids: ["older-a", "older-b"], instrumental: true, seed_epoch: 4 };
+    localStorage.setItem("pg_jobs_history", JSON.stringify([
+      { job_id: "prior", status: "success", request_params: request },
+    ]));
+    localStorage.setItem("pg_seed_tracks", JSON.stringify([{ track_id: "current-seed" }]));
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByTestId("tab-mobile-jobs"));
+    fireEvent.click(screen.getByTestId("job-rerun"));
+    expect(fixtures.api.generate).toHaveBeenCalledWith(request);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
   });
 });

@@ -68,7 +68,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from src.features.artifacts import ArtifactBundle, load_artifact_bundle
+from src.features.artifacts import ArtifactBundle, get_sonic_variant_override, load_artifact_bundle
 from src.playlist.pier_bridge.config import PierBridgeConfig
 from src.playlist.pier_bridge.eligible_universe import build_eligible_universe
 from src.playlist.pier_bridge_builder import build_pier_bridge_playlist
@@ -89,6 +89,12 @@ SEEDS = [
     "b587eb56fa1e173138152bf09565eb80",  # Bill Callahan - Let's Move to the Country
 ]
 
+# Variable-bridge flex used by the re-entry generation. Pinned in the overrides
+# below so the length band the test asserts is derived from the exact values the
+# run used, not from whatever the config happens to hold.
+_REENTRY_FLEX = PierBridgeConfig().variable_bridge_flex
+_REENTRY_MAX_FLEX_SEGMENTS = 3
+
 CORRIDOR_OVERRIDES = {
     "playlists": {"ds_pipeline": {"pier_bridge": {"pooling": "corridor"}}},
 }
@@ -100,10 +106,141 @@ def _l2norm(X: np.ndarray) -> np.ndarray:
     return X / norms
 
 
+# ── Shared re-entry generation cache ────────────────────────────────────────
+#
+# test_corridor_pooling_generation_completes_with_corridor_membership_and_
+# health_line and test_corridor_widening_ladder_health_line_survives_
+# variable_bridge_reentry (both real, live-artifact @slow generations) now
+# want IDENTICAL inputs (same SEEDS, ui, length=20, random_seed=0,
+# variable_bridge_min_edge: 0.95 override) -- both need genuine variable-
+# bridge re-entry to exercise their respective assertions. Rather than pay
+# for two identical ~3-minute generations, run it once and cache the result
+# alongside the log records both tests parse.
+#
+# caplog is per-TEST (pytest resets its handler/records between tests), so a
+# module-scoped cache can't rely on it -- the second test to consume this
+# entry would see an empty caplog even though the (single) generation
+# already ran under the first. Instead we attach our own recording handler
+# directly to the "src.playlist.pier_bridge_builder" logger around the one
+# real call and stash the raw LogRecord list next to the result; both tests
+# read from that list instead of caplog.records. Precedent for the
+# module-scoped-cache shape (not the logging piece, which caplog's
+# architecture makes test-local): test_gui_fidelity_regressions.py's
+# _cached_full_generation.
+_REENTRY_GENERATION_CACHE: dict = {}
+
+
+class _RecordingHandler(logging.Handler):
+    """Minimal logging.Handler that just accumulates raw LogRecord objects,
+    mirroring what caplog.records exposes -- so downstream assertions (which
+    parse r.getMessage() / r.name) work unchanged against a cached list.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _cached_reentry_generation():
+    """Runs the shared corridor re-entry generation ONCE and caches
+    ``(res, records, sonic_variant_override)`` for both re-entry tests to share.
+
+    ``variable_bridge_min_edge: 0.95`` is manufactured (see the fixture-
+    recalibration comment on the first consumer test below) to force genuine
+    variable-bridge re-entry on this fixture; production default is 0.30.
+    ``variable_bridge_max_flex_segments`` is pinned at its current default
+    (3) rather than left to inherit config.yaml: at min_edge=0.95, segments
+    1-3 consume all 3 flex slots for THIS fixture, so if config drift ever
+    raised the cap or let segment 0 flex too, segment 3 could be forced back
+    to nominal and the re-entry precondition would silently narrow without
+    either test's override changing.
+
+    ``constraints.transition_floor: 0.95`` is ALSO manufactured (it was 0.80
+    until 2026-12-15: the transition score's scale rose when the end->start term
+    got its own sigmoid, and at 0.80 one of segment 3's two length builds cleared
+    the floor outright, so its ladder ran once and the re-entry check below went
+    vacuous; 0.95 keeps every build under the floor). The notes that follow
+    describe the original 0.80 probe on the older scale. It pins a
+    SEPARATE re-entry axis from variable_bridge_min_edge: the latter drives
+    ``choose_segment_length`` to try more than one interior LENGTH for
+    segment 2 (nominal=4, chosen=5); the former is what
+    ``_run_corridor_widening_ladder`` compares its own min_edge_T against
+    (see that function's ``floor = cfg_base.transition_floor``) -- at this
+    fixture's production-default floor (0.20, or even 0.55-0.72), segment 2's
+    corridor already clears the floor at attempt 0 for BOTH candidate
+    lengths, so the widening ladder itself never re-enters (zero
+    "CorridorWiden[seg 2]" log lines at all -- empirically probed at 0.20,
+    0.55, 0.60, 0.65, 0.72 via a throwaway diagnostic script before landing
+    on 0.80). 0.80 forces genuine widening-ladder re-entry for segment 2
+    across BOTH its length-candidate builds (observed: 3 independent ladder
+    conclusions), which is what
+    test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry
+    actually needs beyond the bare var-bridge length flag. Empirically
+    verified NOT to change segment 2's final beam-selected tracks, corridor
+    thresholds, or overall track count vs. the un-stressed floor (0.20) --
+    the accepted "best_result" at attempt 0 is already the ladder's best
+    result at every floor tried, so this only changes DIAGNOSTIC/widening
+    behavior, never the emitted playlist -- the membership recheck and
+    health-line assertions in the sibling test above remain unaffected.
+
+    Also captures ``get_sonic_variant_override()`` right after the one real
+    ``generate_like_gui`` call: that call sets the process-wide
+    ``artifacts.sonic_variant_override`` ("muq") as a side effect, but
+    ``tests/conftest.py``'s autouse ``_reset_sonic_variant_override`` fixture
+    resets that global to None at the end of EVERY test -- so the second
+    consumer (a cache hit that never calls ``generate_like_gui`` itself) would
+    otherwise see the global back at None and fail to load the artifact
+    bundle (``X_sonic`` missing -- this artifact only carries ``X_sonic_muq``).
+    Callers must pass the captured value explicitly to ``load_artifact_bundle``
+    rather than relying on the global.
+    """
+    key = "reentry"
+    if key in _REENTRY_GENERATION_CACHE:
+        return _REENTRY_GENERATION_CACHE[key]
+
+    ui = gui_ui_state(
+        cohesion_mode="narrow", genre_mode="narrow", sonic_mode="narrow", pace_mode="narrow",
+    )
+    reentry_overrides = {
+        "playlists": {"ds_pipeline": {
+            "pier_bridge": {
+                **CORRIDOR_OVERRIDES["playlists"]["ds_pipeline"]["pier_bridge"],
+                "variable_bridge_min_edge": 0.95,
+                "variable_bridge_flex": _REENTRY_FLEX,
+                "variable_bridge_max_flex_segments": _REENTRY_MAX_FLEX_SEGMENTS,
+            },
+            "constraints": {"transition_floor": 0.95},
+        }}
+    }
+
+    logger = logging.getLogger("src.playlist.pier_bridge_builder")
+    handler = _RecordingHandler()
+    handler.setLevel(logging.INFO)
+    prev_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        res = generate_like_gui(
+            seeds=SEEDS, ui=ui, length=20, random_seed=0,
+            config_overrides=reentry_overrides,
+        )
+        sonic_variant = get_sonic_variant_override()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(prev_level)
+
+    entry = (res, handler.records, sonic_variant)
+    _REENTRY_GENERATION_CACHE[key] = entry
+    return entry
+
+
 @pytest.mark.integration
 @pytest.mark.slow
 @_requires_artifact
-def test_corridor_pooling_generation_completes_with_corridor_membership_and_health_line(caplog):
+def test_corridor_pooling_generation_completes_with_corridor_membership_and_health_line():
     """Step 1 (task-3-brief.md): corridor flag on, 4-segment (5-seed) generation
     completes; every non-pier playlist track is a member of its segment's
     corridor; the health line appears once per segment.
@@ -120,32 +257,52 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
     (i.e. the diagnostics genuinely describe the attempt that supplied the
     emitted tracks, not merely that every emitted track happens to clear
     some lower threshold) -- see the per-segment recomputation loop.
+
+    Fixture recalibration (2026-08-20), required by the re-entry guard below.
+
+    Re-entry needs a segment whose nominal bottleneck is weak but BUILDABLE
+    (-inf < b < variable_bridge_min_edge) -- that is the only case where
+    choose_segment_length goes on to try other lengths. At this fixture's stock
+    0.30 threshold NO segment qualifies: segment 0's nominal has no path at all,
+    and segments 1-3 clear 0.30 outright and short-circuit after a single build.
+
+    Segment 0 used to satisfy the guard by accident -- its nominal had no path, so
+    the old code probed the longer lengths anyway. `variable_bridge_stop_on_no_path`
+    (production default ON) now correctly declines that provably-useless work, which
+    left this fixture with zero flexing segments. Raising the threshold moves
+    segments 1-3 into the weak-but-buildable band and restores GENUINE re-entry
+    (measured: 3 segments flex, and segment 2 actually lands on 5 instead of 4).
+
+    This tunes WHEN flex triggers; it disables nothing. Both variable_bridge_length
+    and variable_bridge_stop_on_no_path stay at their production defaults, so the
+    membership recheck still runs against real production behaviour -- and segment 0
+    keeps exercising the stop rule in the very same run.
+
+    This generation (SEEDS/ui/length=20/random_seed=0/variable_bridge_min_edge=0.95,
+    transition_floor=0.80) is shared with test_corridor_widening_ladder_health_
+    line_survives_variable_bridge_reentry below via _cached_reentry_generation --
+    see that function's docstring for why (both tests need the same manufactured
+    re-entry geometry; transition_floor=0.80 is purely a widening-ladder diagnostic
+    stressor, empirically verified not to change this test's track count, corridor
+    thresholds, or membership -- see _cached_reentry_generation's docstring).
     """
-    ui = gui_ui_state(
-        cohesion_mode="narrow", genre_mode="narrow", sonic_mode="narrow", pace_mode="narrow",
-    )
+    res, records, sonic_variant = _cached_reentry_generation()
 
-    with caplog.at_level(logging.INFO, logger="src.playlist.pier_bridge_builder"):
-        res = generate_like_gui(
-            seeds=SEEDS, ui=ui, length=20, random_seed=0,
-            config_overrides=CORRIDOR_OVERRIDES,
-        )
-
-    # Loaded AFTER generate_like_gui (not before): generate_like_gui's config
-    # chain sets the process-wide artifacts.sonic_variant_override ("muq") as
-    # a side effect via load_config_with_overrides. Loading the bundle first
-    # (before anything has set the override) fails -- this artifact carries
-    # only X_sonic_muq, not a plain X_sonic key.
+    # sonic_variant_override passed explicitly (not relying on the process-wide
+    # global): see _cached_reentry_generation's docstring -- the autouse
+    # reset fixture clears the global between tests, and this test may be a
+    # cache HIT that never calls generate_like_gui itself.
     load_artifact_bundle.cache_clear()
-    bundle = load_artifact_bundle(str(ART))
+    bundle = load_artifact_bundle(str(ART), sonic_variant_override=sonic_variant)
 
-    # 20 (nominal) or 21: variable_bridge_length is add-only -- one segment may
-    # legitimately flex one track longer under this fixture's corridor width,
-    # same relaxation precedent as test_gui_fidelity_regressions.py's
-    # test_hard_seed_pair_never_fails (>= 30) and the Phase 1 min_gap fix's
-    # forward-pier-gap blocking, which can shrink a segment's pool by exactly
-    # one candidate.
-    assert len(res.track_ids) in (20, 21), f"expected 20 or 21 tracks, got {len(res.track_ids)}"
+    # Total length is a soft band: variable_bridge_length is add-only, so each of at
+    # most `variable_bridge_max_flex_segments` segments may flex up to
+    # `variable_bridge_flex` tracks longer than the nominal 20.
+    max_len = 20 + _REENTRY_FLEX * _REENTRY_MAX_FLEX_SEGMENTS
+    assert 20 <= len(res.track_ids) <= max_len, (
+        f"expected 20..{max_len} tracks (nominal 20 + {_REENTRY_FLEX} x "
+        f"{_REENTRY_MAX_FLEX_SEGMENTS} flexing segments), got {len(res.track_ids)}"
+    )
 
     playlist_stats = res.playlist_stats.get("playlist", {})
     assert playlist_stats.get("pooling_strategy") == "corridor"
@@ -161,7 +318,7 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
 
     # Health line (contract F7): exactly one "Corridor[seg N]:" line per segment.
     corridor_lines = [
-        r.getMessage() for r in caplog.records
+        r.getMessage() for r in records
         if r.name == "src.playlist.pier_bridge_builder" and r.getMessage().startswith("Corridor[seg ")
     ]
     assert len(corridor_lines) == num_segments, (
@@ -214,7 +371,7 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
     # `variable_bridge_length` on (see config.yaml / config.example.yaml), so
     # this is exercising the real production default, not a test-only knob.
     var_bridge_lines = [
-        r.getMessage() for r in caplog.records
+        r.getMessage() for r in records
         if r.name == "src.playlist.pier_bridge_builder" and r.getMessage().startswith("Var-bridge seg ")
     ]
     flexed_segments = [
@@ -232,8 +389,7 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
 @pytest.mark.integration
 @pytest.mark.slow
 @_requires_artifact
-@pytest.mark.xfail(reason="fixture drift: corridor_width_percentile_narrow re-pin 0.9675->0.975 (P2 Task 4) changed this fixture's segment-length choices so its precondition (reentered_segments non-empty) no longer holds this run; the guarded health-line mechanism is NOT regressed (verified P2 final review 2026-07-19). Recalibrate the fixture to force variable-bridge re-entry under the new width — tracked follow-up.", strict=False)
-def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry(caplog):
+def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry():
     """Focused regression for the Task 9 diagnostics-staleness fix.
 
     Same real 5-seed fixture as the test above (its segment 2 deterministically
@@ -246,19 +402,27 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry(c
     attempt's un-widened corridor, not the ACCEPTED (chosen-length) attempt's
     widened one -- even though the accepted attempt supplied the emitted
     tracks. Post-fix, the two must agree.
+
+    Regime note: re-entry is exercised at a MANUFACTURED variable_bridge_min_edge
+    of 0.95 -- a value at which every buildable segment flexes. At production
+    defaults (0.30) this fixture has ZERO re-entering segments: segment 0's nominal
+    has no path so variable_bridge_stop_on_no_path correctly declines to probe, and
+    segments 1-3 clear 0.30 and short-circuit after one build. This test verifies
+    the MECHANISM, not its production frequency.
+
+    Shares its generation with test_corridor_pooling_generation_completes_with_
+    corridor_membership_and_health_line above via _cached_reentry_generation --
+    same SEEDS/ui/length=20/random_seed=0/variable_bridge_min_edge=0.95 inputs,
+    run once.
     """
-    ui = gui_ui_state(
-        cohesion_mode="narrow", genre_mode="narrow", sonic_mode="narrow", pace_mode="narrow",
-    )
+    res, records, sonic_variant = _cached_reentry_generation()
 
-    with caplog.at_level(logging.INFO, logger="src.playlist.pier_bridge_builder"):
-        res = generate_like_gui(
-            seeds=SEEDS, ui=ui, length=20, random_seed=0,
-            config_overrides=CORRIDOR_OVERRIDES,
-        )
-
+    # sonic_variant_override passed explicitly -- see _cached_reentry_
+    # generation's docstring (this test is a cache HIT and never calls
+    # generate_like_gui itself, so the process-wide global may already be
+    # reset back to None by the autouse fixture from the prior test).
     load_artifact_bundle.cache_clear()
-    bundle = load_artifact_bundle(str(ART))
+    bundle = load_artifact_bundle(str(ART), sonic_variant_override=sonic_variant)
 
     # Find a segment that actually re-entered the ladder: chosen != nominal
     # length (var-bridge flexed it), evidenced by the "Var-bridge seg N:
@@ -266,11 +430,18 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry(c
     # once the interior length is picked (after however many lengths
     # choose_segment_length tried).
     var_bridge_lines = [
-        r.getMessage() for r in caplog.records
+        r.getMessage() for r in records
         if r.name == "src.playlist.pier_bridge_builder" and r.getMessage().startswith("Var-bridge seg ")
     ]
     reentered_segments = []
     for line in var_bridge_lines:
+        # "Var-bridge seg N: " also prefixes a DIFFERENT log line -- "no path at
+        # interior=... — stopped probing" (variable_bridge_stop_on_no_path) --
+        # which carries no nominal=/chosen= fields at all. Skip it here; only
+        # the chosen-length summary line (the second logger.info call in the
+        # loop, always carrying both fields) is relevant to re-entry detection.
+        if "nominal=" not in line or "chosen=" not in line:
+            continue
         seg_num = int(line.split("Var-bridge seg ")[1].split(":")[0])
         nominal = int(line.split("nominal=")[1].split(" ")[0])
         chosen = int(line.split("chosen=")[1].split(" ")[0])
@@ -284,7 +455,13 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry(c
 
     # Evidence the ladder really ran MORE THAN ONCE for the same seg_idx (the
     # Task 9 trigger): count independent widen-ladder attempt sequences via
-    # their terminal marker ("recovered at attempt" or "EXHAUSTED after") --
+    # their terminal marker -- "recovered at attempt", "EXHAUSTED after", or
+    # "STOPPED after attempt" (the empirical continue-gate's early-stop exit,
+    # corridor_widen_decision's third terminal state -- omitted from this
+    # count in this test's original, never-actually-executed authoring; under
+    # the transition_floor=0.80 stressor above, STOPPED is what segment 2's
+    # widening ladder actually concludes with on both its length-candidate
+    # builds, so the count would be a false vacuity failure without it) --
     # each candidate interior length runs its own ladder to one such
     # conclusion. A single conclusion would mean no re-entry actually
     # happened despite the length differing, which would make this test
@@ -292,10 +469,14 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry(c
     for seg_num in reentered_segments:
         prefix = f"CorridorWiden[seg {seg_num}]"
         conclusions = [
-            r.getMessage() for r in caplog.records
+            r.getMessage() for r in records
             if r.name == "src.playlist.pier_bridge_builder"
             and r.getMessage().startswith(prefix)
-            and ("recovered at attempt" in r.getMessage() or "EXHAUSTED after" in r.getMessage())
+            and (
+                "recovered at attempt" in r.getMessage()
+                or "EXHAUSTED after" in r.getMessage()
+                or "STOPPED after attempt" in r.getMessage()
+            )
         ]
         assert len(conclusions) >= 2, (
             f"expected segment {seg_num} (flagged as re-entered above) to show "

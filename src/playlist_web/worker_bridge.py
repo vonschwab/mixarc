@@ -40,14 +40,19 @@ class WorkerBridge:
         self._on_event = on_event
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task] = None
+        self._restart_lock = asyncio.Lock()
         self._active_request_id: Optional[str] = None
+        self._active_job_id: Optional[str] = None
         self._pending: dict[str, asyncio.Future] = {}
         self._results: dict[str, dict] = {}
         self._errors: dict[str, str] = {}
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._proc is not None and self._proc.returncode is None
+            and (self._reader_task is None or not self._reader_task.done())
+        )
 
     @property
     def busy(self) -> bool:
@@ -60,7 +65,9 @@ class WorkerBridge:
             *self._cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            # The worker protocol uses stdout. Inherit stderr so diagnostics
+            # remain visible without filling an unread pipe.
+            stderr=None,
             # Raise the StreamReader line limit far above the default 64KB. The
             # worker emits whole results as one NDJSON line; the Genre Review
             # limit=50 page is ~192KB. At the default, readline() raises
@@ -89,18 +96,23 @@ class WorkerBridge:
                 pass
 
     async def submit(self, cmd: dict) -> str:
-        if not self.running:
-            raise WorkerUnavailable("Worker not running")
+        await self._ensure_running()
         if self.busy:
             raise BridgeBusy("Worker is busy with another request")
         request_id = str(uuid.uuid4())
         cmd = dict(cmd)
         cmd["request_id"] = request_id
         cmd["protocol_version"] = PROTOCOL_VERSION
-        self._active_request_id = request_id
         line = (json.dumps(cmd) + "\n").encode("utf-8")
-        self._proc.stdin.write(line)
-        await self._proc.stdin.drain()
+        self._active_request_id = request_id
+        self._active_job_id = cmd.get("job_id")
+        try:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+        except OSError as exc:
+            if self._active_request_id == request_id:
+                self._clear_active()
+            raise WorkerUnavailable("Worker command could not be sent") from exc
         return request_id
 
     async def command(self, cmd: dict, timeout: float = 60.0, *, untracked: bool = False) -> dict:
@@ -118,8 +130,7 @@ class WorkerBridge:
         UNTRACKED_COMMAND_HANDLERS design is defeated at the bridge layer and a
         long scan blocks the review panel entirely.
         """
-        if not self.running:
-            raise WorkerUnavailable("Worker not running")
+        await self._ensure_running()
         if not untracked and self.busy:
             raise BridgeBusy("Worker is busy with another request")
         request_id = str(uuid.uuid4())
@@ -131,9 +142,11 @@ class WorkerBridge:
         if not untracked:
             self._active_request_id = request_id
         line = (json.dumps(cmd) + "\n").encode("utf-8")
-        self._proc.stdin.write(line)
-        await self._proc.stdin.drain()
+        sent = False
         try:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+            sent = True
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError as exc:
             # The worker never emitted `done` for this request_id. Translate to a
@@ -142,25 +155,42 @@ class WorkerBridge:
             raise WorkerTimeout(
                 f"Worker did not respond within {timeout:.0f}s"
             ) from exc
+        except OSError as exc:
+            raise WorkerUnavailable("Worker command could not be sent") from exc
         finally:
             self._pending.pop(request_id, None)
             self._results.pop(request_id, None)
             self._errors.pop(request_id, None)
-            if self._active_request_id == request_id:
-                self._active_request_id = None
+            if not sent and self._active_request_id == request_id:
+                self._clear_active()
             fut.cancel()
 
-    async def cancel(self) -> bool:
-        """Fire-and-forget cancel for the currently running request.
+    async def _ensure_running(self) -> None:
+        if self.running:
+            return
+        if self._proc is None:
+            raise WorkerUnavailable("Worker not running")
+        # A configured worker that exited can be restarted by the next request.
+        # Never restart a job that may already have written data.
+        async with self._restart_lock:
+            if not self.running:
+                await self.stop()
+                try:
+                    await self.start()
+                except OSError as exc:
+                    raise WorkerUnavailable("Worker could not be restarted") from exc
 
-        Returns True if a cancel was dispatched, False if nothing was active.
-        """
-        if not (self._active_request_id and self._proc and self._proc.stdin):
+    async def cancel(self, job_id: str) -> bool:
+        """Send cancellation only if this exact job still owns the worker."""
+        if job_id != self._active_job_id or not self._active_request_id or not self.running:
             return False
         cmd = {"cmd": "cancel", "request_id": self._active_request_id}
         line = (json.dumps(cmd) + "\n").encode("utf-8")
-        self._proc.stdin.write(line)
-        await self._proc.stdin.drain()
+        try:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+        except OSError as exc:
+            raise WorkerUnavailable("Worker cancellation could not be sent") from exc
         return True
 
     async def _read_loop(self) -> None:
@@ -175,13 +205,23 @@ class WorkerBridge:
             # so callers get an immediate clear error instead of a 60s timeout.
             logger.exception("worker read loop crashed: %s", exc)
         finally:
+            job_id = self._active_job_id
             self._fail_pending(WorkerUnavailable("Worker stream closed"))
+            if job_id is not None:
+                await self._on_event({
+                    "type": "done", "job_id": job_id, "ok": False,
+                    "detail": "The playlist worker stopped before the job finished.",
+                })
+
+    def _clear_active(self) -> None:
+        self._active_request_id = None
+        self._active_job_id = None
 
     def _fail_pending(self, exc: BaseException) -> None:
         for rid, fut in list(self._pending.items()):
             if not fut.done():
                 fut.set_exception(exc)
-        self._active_request_id = None
+        self._clear_active()
 
     async def _read_loop_inner(self) -> None:
         assert self._proc and self._proc.stdout
@@ -212,5 +252,5 @@ class WorkerBridge:
                             msg = self._errors.get(rid) or event.get("detail") or "command failed"
                             fut.set_exception(WorkerCommandError(msg))
             if etype == "done" and rid == self._active_request_id:
-                self._active_request_id = None
+                self._clear_active()
             await self._on_event(event)

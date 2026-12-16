@@ -131,6 +131,11 @@ class PostOrderValidation:
     errors: List[str]
     recency_overlap_ids: List[str]
     warnings: List[str] = field(default_factory=list)
+    # Artist-identity picture of the final playlist (see
+    # ``summarize_artist_identities``): total tracks, distinct identities, and
+    # every duplicated identity with its positions and whether the user's own
+    # seeds asked for it. Always populated, whatever the diversity mode.
+    artist_report: Dict[str, Any] = field(default_factory=dict)
 
 
 def find_artist_gap_violations(
@@ -223,23 +228,116 @@ def find_artist_cap_violations(
     )
 
 
+def _positions_by_identity(identity_key_sets) -> Dict[str, List[int]]:
+    """identity key -> 0-indexed positions of every track carrying it."""
+    out: Dict[str, List[int]] = {}
+    for pos, keys in enumerate(identity_key_sets):
+        for key in set(keys):
+            if key:
+                out.setdefault(str(key), []).append(pos)
+    return out
+
+
+def summarize_artist_identities(identity_key_sets, *, seed_positions=None) -> Dict[str, Any]:
+    """What the final playlist looks like in artist-identity terms.
+
+    Purely descriptive -- it makes no judgement about any policy. Returns::
+
+        {"total_tracks": N,
+         "distinct_artist_identities": K,
+         "duplicates": [{"artist", "count", "positions", "seed_positions",
+                         "generated_positions", "requested_by_seeds"}, ...]}
+
+    Positions are 1-indexed. ``seed_positions`` (0-indexed) are the tracks the
+    USER asked for; ``requested_by_seeds`` is True when every occurrence of the
+    identity is one of those, i.e. the repeat is the user's own doing and not
+    something the generator added.
+    """
+    sets = [set(s) for s in identity_key_sets]
+    seeds = {int(p) for p in (seed_positions or ())}
+    by_key = _positions_by_identity(sets)
+    duplicates: List[Dict[str, Any]] = []
+    for key, positions in sorted(by_key.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(positions) < 2:
+            continue
+        seed_pos = [p + 1 for p in positions if p in seeds]
+        generated = [p + 1 for p in positions if p not in seeds]
+        duplicates.append({
+            "artist": key,
+            "count": len(positions),
+            "positions": [p + 1 for p in positions],
+            "seed_positions": seed_pos,
+            "generated_positions": generated,
+            "requested_by_seeds": not generated,
+        })
+    return {
+        "total_tracks": len(sets),
+        "distinct_artist_identities": len(by_key),
+        "duplicates": duplicates,
+    }
+
+
+def find_artist_diversity_violations(
+    identity_key_sets, artist_cap: Optional[int], *, seed_positions=None
+) -> List[Dict[str, Any]]:
+    """Breaches of the playlist-wide artist cap ("One Each" = cap 1).
+
+    Every track counts toward the cap, seeds included -- but seeds are the
+    user's explicit request and are never themselves a breach. For each
+    identity the generator may add at most ``max(0, cap - seed_count)`` tracks
+    of its own; anything beyond that is a violation. So with cap 1:
+
+      * a seed artist appearing again in a bridge  -> violation
+      * two seeds by one artist, nothing else      -> fine (requested)
+      * two seeds by one artist plus a bridge pick -> violation
+      * one bridge artist used twice               -> violation
+
+    ``artist_cap`` of None or <= 0 disables the check. Positions are 1-indexed;
+    results are ordered by artist key.
+    """
+    if artist_cap is None or isinstance(artist_cap, bool) or int(artist_cap) <= 0:
+        return []
+    cap = int(artist_cap)
+    sets = [set(s) for s in identity_key_sets]
+    seeds = {int(p) for p in (seed_positions or ())}
+    out: List[Dict[str, Any]] = []
+    for key, positions in sorted(_positions_by_identity(sets).items()):
+        seed_pos = [p + 1 for p in positions if p in seeds]
+        generated = [p + 1 for p in positions if p not in seeds]
+        allowed = max(0, cap - len(seed_pos))
+        if len(generated) > allowed:
+            out.append({
+                "artist": key,
+                "count": len(positions),
+                "positions": [p + 1 for p in positions],
+                "seed_positions": seed_pos,
+                "generated_positions": generated,
+                "allowed_generated": allowed,
+            })
+    return out
+
+
 def _resolve_artist_identities(
     bundle: ArtifactBundle, ordered_track_ids: List[str], cfg
 ) -> List[set]:
     """One identity key SET per ordered track, matching how the beam compares artists.
 
     Mirrors the beam's gate (``artist_identity_cfg is not None and cfg.enabled``):
-    when identity resolution is on, use ``resolve_artist_identity_keys`` so a
-    collaboration yields one key per participant; when off, fall back to the
-    bundle's own artist key as a single-element set. Unresolvable tracks get an
-    empty set, which by construction never conflicts with anything.
+    when identity resolution is on, use ``resolve_canonical_artist_keys`` (the
+    beam's own resolver) so a collaboration yields one key per participant and
+    alias-linked names collapse to one identity; when off, fall back to the
+    bundle's own artist key (alias-resolved) as a single-element set.
+    Unresolvable tracks get an empty set, which by construction never conflicts
+    with anything.
     """
+    from src.playlist.artist_aliases import resolve_alias
+
     use_identity = cfg is not None and getattr(cfg, "enabled", False)
     resolver = None
     if use_identity:
-        from src.playlist.artist_identity_resolver import resolve_artist_identity_keys
+        from src.playlist.artist_identity_resolver import resolve_canonical_artist_keys
 
-        resolver = resolve_artist_identity_keys
+        resolver = resolve_canonical_artist_keys
 
     out: List[set] = []
     for tid in ordered_track_ids:
@@ -255,9 +353,9 @@ def _resolve_artist_identities(
                 out.append(set(resolver(artist, cfg)))
                 continue
             if bundle.artist_keys is not None:
-                out.append({str(bundle.artist_keys[int(idx)]).strip().lower()})
+                out.append({resolve_alias(str(bundle.artist_keys[int(idx)]).strip().lower())})
             else:
-                out.append({artist.strip().lower()} if artist else set())
+                out.append({resolve_alias(artist.strip().lower())} if artist else set())
         except Exception:
             out.append(set())
     return out
@@ -276,6 +374,7 @@ def run_post_order_validation(
     max_tracks_per_artist_overrides: Optional[Dict[str, int]] = None,
     pier_ratio_target: float = 0.0,
     pier_ratio_tolerance: float = 0.0,
+    playlist_artist_cap: Optional[int] = None,
 ) -> PostOrderValidation:
     """Run the post-order DS contract checks.
 
@@ -294,6 +393,15 @@ def run_post_order_validation(
         ``find_artist_cap_violations``.
       * Pier ratio: piers/total must stay within ``pier_ratio_tolerance`` of
         ``pier_ratio_target``.
+      * Artist diversity ("One Each"): with ``playlist_artist_cap`` set (the
+        run's ``pier_bridge.max_non_seed_tracks_per_artist``), no identity may
+        have more generator-added tracks than the cap leaves after the user's
+        own seeds -- see ``find_artist_diversity_violations``. Repeated
+        explicit seeds are reported, never flagged.
+
+    Independently of any policy, the artist-identity picture of the final
+    playlist (total / distinct / every duplicate with positions and whether the
+    seeds asked for it) is logged at INFO and returned as ``artist_report``.
 
     Length is deliberately NOT checked. Variable-bridge mode flexes interior
     length to lift the worst edge (approved 2026-06-28), so totals intentionally
@@ -391,6 +499,55 @@ def run_post_order_validation(
     summary["artist_gap_violations"] = int(len(gap_violations))
     summary["artist_cap_violations"] = int(len(cap_violations))
 
+    # Artist-identity report + the playlist-wide artist cap ("One Each").
+    # `pier_positions` are the user's seeds (seed_track_ids_for_pier), not the
+    # generated mini-pier waypoints -- a waypoint is a generator pick and is
+    # judged like any bridge track.
+    artist_report = summarize_artist_identities(identities, seed_positions=pier_positions)
+    diversity_violations = find_artist_diversity_violations(
+        identities, playlist_artist_cap, seed_positions=pier_positions
+    )
+    for violation in diversity_violations:
+        msg = (
+            f"artist_diversity_violation: artist={violation['artist']} "
+            f"positions={violation['positions']} "
+            f"seed_positions={violation['seed_positions']} "
+            f"generated_positions={violation['generated_positions']} "
+            f"configured_max_per_artist={int(playlist_artist_cap or 0)} "
+            f"allowed_generated={violation['allowed_generated']}"
+        )
+        warnings.append(msg)
+        logger.warning("post_order_validation: %s", msg)
+    duplicates = artist_report["duplicates"]
+    requested = [d for d in duplicates if d["requested_by_seeds"]]
+    artist_report["playlist_artist_cap"] = (
+        int(playlist_artist_cap) if playlist_artist_cap else None
+    )
+    artist_report["diversity_violations"] = diversity_violations
+    summary["distinct_artist_identities"] = int(artist_report["distinct_artist_identities"])
+    summary["duplicate_artist_identities"] = int(len(duplicates))
+    summary["duplicates_requested_by_seeds"] = int(len(requested))
+    summary["artist_diversity_violations"] = int(len(diversity_violations))
+    logger.info(
+        "post_order_validation: artists | total_tracks=%d distinct_artist_identities=%d "
+        "(every credited artist, collaborators included, so it can exceed total_tracks; "
+        "the playlist's distinct_artists counts primary credits only) "
+        "duplicate_identities=%d (requested_by_seeds=%d) artist_cap=%s diversity_violations=%d",
+        int(artist_report["total_tracks"]),
+        int(artist_report["distinct_artist_identities"]),
+        len(duplicates),
+        len(requested),
+        (int(playlist_artist_cap) if playlist_artist_cap else "none"),
+        len(diversity_violations),
+    )
+    for dup in duplicates:
+        logger.info(
+            "post_order_validation: duplicate artist=%s positions=%s seed_positions=%s "
+            "generated_positions=%s requested_by_seeds=%s",
+            dup["artist"], dup["positions"], dup["seed_positions"],
+            dup["generated_positions"], dup["requested_by_seeds"],
+        )
+
     if recency_overlap_ids:
         offenders: List[str] = []
         for tid in recency_overlap_ids[:10]:
@@ -418,4 +575,5 @@ def run_post_order_validation(
         errors=errors,
         recency_overlap_ids=recency_overlap_ids,
         warnings=warnings,
+        artist_report=artist_report,
     )

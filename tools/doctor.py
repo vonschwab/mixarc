@@ -90,6 +90,7 @@ _ID_TO_SECTION = {
     "satellite_paths": "Configuration",
     "database": "Database",
     "artifacts": "Artifacts",
+    "muq_endpoints": "Artifacts",
 }
 
 

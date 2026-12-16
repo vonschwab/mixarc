@@ -25,6 +25,23 @@ _requires_example = pytest.mark.skipif(
 
 
 @_requires_example
+def test_harness_forwards_artist_flags_and_preorder_exclusions(monkeypatch):
+    from tests.support import gui_fidelity
+
+    captured = {}
+    monkeypatch.setattr(gui_fidelity, "generate_playlist_ds", lambda **kwargs: captured.update(kwargs))
+    gui_fidelity.generate_like_gui(
+        seeds=["a", "b"], config_path=EXAMPLE_CONFIG,
+        ui=gui_ui_state(mode="artist", artist_spacing="strong"),
+        excluded_track_ids={"recent"}, artist_style_enabled=True, artist_playlist=True,
+    )
+    assert captured["excluded_track_ids"] == {"recent"}
+    assert captured["artist_style_enabled"] is True
+    assert captured["artist_playlist"] is True
+    assert captured["overrides"]["constraints"]["min_gap"] == 9
+
+
+@_requires_example
 def test_harness_surfaces_production_config_defaults():
     """The two keys that hand-built overrides kept dropping must resolve True."""
     ui = gui_ui_state(cohesion_mode="narrow", genre_mode="narrow", sonic_mode="narrow")

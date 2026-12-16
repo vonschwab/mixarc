@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import SetupWizard from "./SetupWizard";
+import type { SetupStatus } from "../../lib/types";
 
 // This project doesn't enable vitest `globals`, so RTL's own auto-cleanup
 // (gated on a global `afterEach`) never registers — every test file that
@@ -8,7 +9,7 @@ import SetupWizard from "./SetupWizard";
 afterEach(() => cleanup());
 
 const status = { state: "needs_setup", config_path: "/c", config_exists: false,
-  music_directory: null, db_path: null, track_count: null, detail: "", checks: [] } as any;
+  music_directory: null, db_path: null, track_count: null, detail: "", checks: [] } as SetupStatus;
 
 describe("SetupWizard", () => {
   it("shows the rail with all steps and starts on Welcome", () => {

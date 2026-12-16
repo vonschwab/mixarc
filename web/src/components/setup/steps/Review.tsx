@@ -84,7 +84,7 @@ export function Review({ draft, goTo }: ReviewProps) {
 
       {conflict && (
         <div role="alert" className="flex flex-col gap-2 rounded border border-warn bg-panel p-3 text-sm">
-          <p className="text-text">A config already exists at this location.</p>
+          <p className="text-text">A config already exists at this location. Updating it keeps your other settings and saves a dated backup beside it.</p>
           <button
             type="button"
             data-testid="wizard-reconfigure"
@@ -92,7 +92,7 @@ export function Review({ draft, goTo }: ReviewProps) {
             onClick={() => submit(true)}
             className={`${btnGhost} self-start`}
           >
-            Overwrite it and continue
+            Update it and continue
           </button>
         </div>
       )}

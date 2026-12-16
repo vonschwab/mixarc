@@ -15,7 +15,8 @@ const LIVE_DOT = "var(--color-accent)";
 
 export function BlacklistPanel() {
   const [data, setData] = useState<BlacklistFetchResponse | null>(null);
-  const [live, setLive] = useState<LiveAlbumEntry[]>([]);
+  const [live, setLive] = useState<LiveAlbumEntry[] | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
@@ -25,16 +26,21 @@ export function BlacklistPanel() {
 
   const refresh = useCallback(async () => {
     setBusy(true);
-    try {
-      const [blacklist, liveAlbums] = await Promise.all([api.getBlacklist(), api.liveAlbums()]);
-      setData(blacklist);
-      setLive(liveAlbums.entries);
+    // The two lists load independently: one failing must not hide the other.
+    const [blacklist, liveAlbums] = await Promise.allSettled([api.getBlacklist(), api.liveAlbums()]);
+    if (blacklist.status === "fulfilled") {
+      setData(blacklist.value);
       setError(null);
-    } catch (e) {
-      setError(friendlyError(e));
-    } finally {
-      setBusy(false);
+    } else {
+      setError(`Couldn't load the blacklist: ${friendlyError(blacklist.reason)}`);
     }
+    if (liveAlbums.status === "fulfilled") {
+      setLive(liveAlbums.value.entries);
+      setLiveError(null);
+    } else {
+      setLiveError(`Couldn't load live albums: ${friendlyError(liveAlbums.reason)}`);
+    }
+    setBusy(false);
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
@@ -122,8 +128,9 @@ export function BlacklistPanel() {
       <div className="flex justify-between text-2xs uppercase tracking-[.08em] text-accent mt-2 mb-1">
         <span>{title}</span><span className="text-faint">{entries.length}</span>
       </div>
+      {liveError && <div className="text-danger text-2xs mb-1">{liveError}</div>}
       {entries.length === 0 ? (
-        <div className="text-faint text-2xs">No albums marked live yet. Use the track table context menu.</div>
+        liveError ? null : <div className="text-faint text-2xs">No albums marked live yet. Use the track table context menu.</div>
       ) : (
         entries.map((e, i) => (
           <div key={`live-${i}`} className="flex items-center gap-1.5 py-0.5 border-b border-hairline">
@@ -174,7 +181,7 @@ export function BlacklistPanel() {
         </>
       ) : null}
 
-      {data && liveSection("Live albums", live)}
+      {(live || liveError) && liveSection("Live albums", live ?? [])}
     </div>
   );
 }

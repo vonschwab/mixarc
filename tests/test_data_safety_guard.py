@@ -13,6 +13,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 _HOOK = (
     pathlib.Path(__file__).resolve().parents[1]
     / ".claude" / "hooks" / "data_safety_guard.py"
@@ -199,3 +201,38 @@ def test_e2e_copy_deny_points_to_safe_tool():
     parsed = json.loads(out)
     assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "copy_db_safe" in parsed["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+# --------------------------- live MuQ data ---------------------------
+
+_MUQ = "data/artifacts/beat3tower_32k/"
+
+
+@pytest.mark.parametrize("command", [
+    f"rm {_MUQ}muq_sidecar.npz",
+    r"Remove-Item data\artifacts\beat3tower_32k\muq_sidecar.npz",
+    f"mv {_MUQ}muq_sidecar.npz /tmp/x",
+    f"echo hi > {_MUQ}muq_sidecar.npz",
+    f"rm {_MUQ}data_matrices_step1_muq_endpoints_10s.npz",
+    "rm data/artifacts/muq_endpoints_10s/endpoints.sqlite3",
+    "rm -rf data/artifacts/muq_endpoints_10s",
+    'Remove-Item -Recurse "data/artifacts/muq_endpoints_10s"',
+])
+def test_destroying_live_muq_data_denied(command):
+    assert _cmd_denied(command) is not None
+
+
+@pytest.mark.parametrize("command", [
+    f"rm {_MUQ}muq_sidecar.bak_20260101.npz",
+    f"rm {_MUQ}muq_sidecar.npz.tmp.npz",
+    f"cp {_MUQ}muq_sidecar.npz /tmp/backup.npz",
+    f"ls {_MUQ}muq_sidecar.npz",
+    "python scripts/analyze_library.py --stages muq",
+])
+def test_muq_backups_reads_and_the_analyze_stage_allowed(command):
+    assert _cmd_denied(command) is None
+
+
+def test_edit_tool_on_muq_sidecar_denied():
+    assert hook.path_denied("C:/x/data/artifacts/beat3tower_32k/muq_sidecar.npz") is not None
+    assert hook.path_denied("C:/x/docs/muq_sidecar.md") is None

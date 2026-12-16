@@ -68,7 +68,8 @@ def main() -> None:
     worker_cmd_env = os.environ.get("PG_WEB_WORKER_CMD", "").strip()
     worker_cmd = shlex.split(worker_cmd_env) if worker_cmd_env else None
     run_server(host=args.host, port=args.port, open_browser=not args.no_browser,
-               worker_cmd=worker_cmd, config_path=None)
+               worker_cmd=worker_cmd, config_path=None,
+               restart_command=[sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ import sqlite3
 import time
 from collections import Counter
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import Callable, List, Optional, Dict
 import logging
 
 # Add parent directory to path
@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from src.logging_utils import ProgressLogger
 from src.config_loader import Config
-from src.multi_source_genre_fetcher import MusicBrainzGenreFetcher
+from src.multi_source_genre_fetcher import MusicBrainzGenreFetcher, MusicBrainzRequestError, lucene_phrase
 from src.genre.normalize_unified import normalize_genre_list
 from src.artist_key_db import ensure_artist_key_schema
 from src.string_utils import normalize_artist_key
@@ -44,6 +44,11 @@ STATUS_UNKNOWN = "unknown"
 STATUS_OK = "ok"
 STATUS_NO_MATCH = "no_match"
 STATUS_FAILED = "failed"
+
+# A pass stops after this many entities in a row whose MusicBrainz requests failed after
+# their own retries: each failing entity can cost over a minute, so an outage would
+# otherwise run for hours. Entities not reached stay untouched for the next run.
+MAX_CONSECUTIVE_REQUEST_FAILURES = 5
 
 
 def ensure_enrichment_status_schema(conn: sqlite3.Connection, logger: logging.Logger) -> None:
@@ -103,6 +108,11 @@ def set_enrichment_status(
         (entity_type, entity_id, status, attempt_count + 1, now, last_error),
     )
     conn.commit()
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Short `Type: message` text for enrichment_status.last_error."""
+    return f"{type(exc).__name__}: {exc}"[:300]
 
 
 class NormalizedGenreUpdater:
@@ -244,73 +254,80 @@ class NormalizedGenreUpdater:
             artist: Artist name
 
         Returns:
-            List of genres if found, None if not found, empty list if marked empty
+            List of genres if found, None if MusicBrainz genuinely has none for the artist
+
+        Raises:
+            MusicBrainzRequestError: a request failed (503, timeout, connection error);
+                the answer is unknown, so the caller must not record "no genres"
         """
-        try:
-            # Step 1: Search for artist to get MBID
-            search_url = "https://musicbrainz.org/ws/2/artist/"
-            params = {
-                'query': f'artist:"{artist}"',
-                'fmt': 'json',
-                'limit': 1
-            }
+        # Step 1: Search for artist to get MBID
+        data = self.musicbrainz.get_json(
+            "https://musicbrainz.org/ws/2/artist/",
+            {'query': f'artist:{lucene_phrase(artist)}', 'fmt': 'json', 'limit': 1},
+        )
+        time.sleep(1.1)  # Rate limit
 
-            response = self.musicbrainz.session.get(search_url, params=params)
-            response.raise_for_status()
-            time.sleep(1.1)  # Rate limit
-
-            data = response.json()
-
-            if not data.get('artists'):
-                logger.debug(f"MusicBrainz: No results for {artist}")
-                return None
-
-            artist_mbid = data['artists'][0]['id']
-
-            # Step 2: Check cache
-            cached_genres = self.genre_cache.get(artist_mbid)
-            if cached_genres is not None:
-                logger.debug(f"Cache hit for {artist} ({artist_mbid})")
-                # Return None for empty cache marker
-                return None if cached_genres == ['__EMPTY__'] else cached_genres
-
-            # Step 3: Fetch from API
-            artist_url = f"https://musicbrainz.org/ws/2/artist/{artist_mbid}"
-            params = {'fmt': 'json', 'inc': 'tags+genres'}
-
-            response = self.musicbrainz.session.get(artist_url, params=params)
-            response.raise_for_status()
-            time.sleep(1.1)
-
-            artist_data = response.json()
-
-            # Extract genres
-            genres = []
-            for genre in artist_data.get('genres', []):
-                if genre.get('name'):
-                    genres.append(genre['name'].lower())
-
-            for tag in artist_data.get('tags', []):
-                if tag.get('name') and tag.get('count', 0) >= 3:
-                    tag_name = tag['name'].lower()
-                    if tag_name not in genres:
-                        genres.append(tag_name)
-
-            genres = genres[:10]  # Limit to top 10
-
-            # Step 4: Store in cache
-            cache_value = genres if genres else ['__EMPTY__']
-            self.genre_cache.set(artist_mbid, cache_value, source="musicbrainz")
-
-            if not genres:
-                return None
-
-            logger.debug(f"API fetch for {artist} ({artist_mbid}): {len(genres)} genres")
-            return genres
-
-        except Exception as e:
-            logger.debug(f"Error fetching genres for {artist}: {e}")
+        if not data.get('artists'):
+            logger.debug(f"MusicBrainz: No results for {artist}")
             return None
+
+        artist_mbid = data['artists'][0]['id']
+
+        # Step 2: Check cache
+        cached_genres = self.genre_cache.get(artist_mbid)
+        if cached_genres is not None:
+            logger.debug(f"Cache hit for {artist} ({artist_mbid})")
+            # Return None for empty cache marker
+            return None if cached_genres == ['__EMPTY__'] else cached_genres
+
+        # Step 3: Fetch from API
+        artist_data = self.musicbrainz.get_json(
+            f"https://musicbrainz.org/ws/2/artist/{artist_mbid}",
+            {'fmt': 'json', 'inc': 'tags+genres'},
+        )
+        time.sleep(1.1)
+
+        # Extract genres
+        genres = []
+        for genre in artist_data.get('genres', []):
+            if genre.get('name'):
+                genres.append(genre['name'].lower())
+
+        for tag in artist_data.get('tags', []):
+            if tag.get('name') and tag.get('count', 0) >= 3:
+                tag_name = tag['name'].lower()
+                if tag_name not in genres:
+                    genres.append(tag_name)
+
+        genres = genres[:10]  # Limit to top 10
+
+        # Step 4: Store in cache
+        cache_value = genres if genres else ['__EMPTY__']
+        self.genre_cache.set(artist_mbid, cache_value, source="musicbrainz")
+
+        if not genres:
+            return None
+
+        logger.debug(f"API fetch for {artist} ({artist_mbid}): {len(genres)} genres")
+        return genres
+
+    def _checkpoint(self, cancellation_check: Optional[Callable[[], None]]) -> None:
+        """Between entities: everything so far is committed; flush the cache and honor cancel."""
+        if cancellation_check is None:
+            return
+        try:
+            cancellation_check()
+        except BaseException:
+            self.genre_cache.save()
+            raise
+
+    @staticmethod
+    def _log_outage(kind: str, stats: Dict[str, int], remaining: int) -> None:
+        logger.warning(
+            "MusicBrainz appears to be unavailable: %d %s in a row failed, so this pass stopped "
+            "with %d %s left untouched; the next Analyze run will pick them up",
+            MAX_CONSECUTIVE_REQUEST_FAILURES, kind, remaining, kind,
+        )
 
     def update_artist_genres(
         self,
@@ -319,8 +336,15 @@ class NormalizedGenreUpdater:
         progress_interval: float = 15.0,
         progress_every: int = 500,
         verbose_each: bool = False,
-    ):
-        """Update artist-level genres with collaboration inheritance fallback"""
+        cancellation_check: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, int]:
+        """Update artist-level genres with collaboration inheritance fallback.
+
+        Returns the run's counters; ``failed`` counts artists whose MusicBrainz requests
+        failed (``rejected`` of them were refused outright and cannot succeed on a retry).
+        Those are recorded as failed (not as "no genres") and retried next run. After
+        ``MAX_CONSECUTIVE_REQUEST_FAILURES`` in a row the pass stops (``aborted``).
+        """
         logger.info("=" * 70)
         logger.info("Updating Artist Genres (with collaboration inheritance)")
         logger.info("=" * 70)
@@ -330,7 +354,7 @@ class NormalizedGenreUpdater:
 
         if total == 0:
             logger.info("No artists need genre updates!")
-            return
+            return {'total': 0, 'musicbrainz': 0, 'inherited': 0, 'empty': 0, 'failed': 0, 'rejected': 0}
 
         logger.info(f"Found {total} artists needing genres from one or more sources")
 
@@ -349,11 +373,14 @@ class NormalizedGenreUpdater:
             'musicbrainz': 0,
             'inherited': 0,
             'empty': 0,
-            'failed': 0
+            'failed': 0,
+            'rejected': 0,
         }
         start_time = time.time()
+        consecutive_failures = 0
 
         for i, artist_data in enumerate(artists, 1):
+            self._checkpoint(cancellation_check)
             artist = artist_data['artist']
             key = artist_data.get("artist_key") or normalize_artist_key(artist or "")
             needs_musicbrainz = bool(artist_data['needs_musicbrainz'])
@@ -382,6 +409,8 @@ class NormalizedGenreUpdater:
                             # It's a collaboration - fetch from constituents
                             inherited_genres = []
                             for constituent in constituents:
+                                # A failing constituent raises MusicBrainzRequestError: the whole
+                                # artist is left failed rather than stored with partial genres.
                                 constituent_genres = self.musicbrainz.fetch_musicbrainz_artist_genres(constituent)
                                 # Take top 5 per artist
                                 inherited_genres.extend(constituent_genres[:5])
@@ -410,11 +439,25 @@ class NormalizedGenreUpdater:
                             logger.debug("  - MusicBrainz: No genres found (marked as checked)")
 
                 time.sleep(1.1)  # Rate limiting for MusicBrainz
+                consecutive_failures = 0
 
+            except MusicBrainzRequestError as e:
+                logger.debug(f"  MusicBrainz request failed for {artist}: {e}")
+                set_enrichment_status(self.conn, "artist", key, STATUS_FAILED, last_error=_describe_error(e))
+                stats['failed'] += 1
+                if e.permanent:
+                    stats['rejected'] += 1
+                else:
+                    consecutive_failures += 1
             except Exception as e:
                 logger.error(f"  Error processing {artist}: {e}")
-                set_enrichment_status(self.conn, "artist", key, STATUS_FAILED, last_error=e.__class__.__name__)
+                set_enrichment_status(self.conn, "artist", key, STATUS_FAILED, last_error=_describe_error(e))
                 stats['failed'] += 1
+
+            if consecutive_failures >= MAX_CONSECUTIVE_REQUEST_FAILURES and i < total:
+                stats['aborted'] = True
+                self._log_outage("artists", stats, total - i)
+                break
 
             # Progress report every 50 artists
             if i % 50 == 0 or i == total:
@@ -439,6 +482,13 @@ class NormalizedGenreUpdater:
         logger.info(f"  Failed: {stats['failed']}")
         logger.info(f"  Cache: {cache_stats['total']} entries ({cache_stats['fresh']} fresh)")
         logger.info("=" * 70)
+        if stats['failed'] and not stats.get('aborted'):
+            logger.warning(
+                "Artist genres: %d of %d artists failed (MusicBrainz request errors or processing "
+                "errors); they were NOT recorded as 'no genres' and will be retried on the next run",
+                stats['failed'], total,
+            )
+        return stats
 
     def update_album_genres(
         self,
@@ -447,8 +497,15 @@ class NormalizedGenreUpdater:
         progress_interval: float = 15.0,
         progress_every: int = 500,
         verbose_each: bool = False,
-    ):
-        """Update album-level genres"""
+        cancellation_check: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, int]:
+        """Update album-level genres.
+
+        Returns the run's counters; ``failed`` counts albums whose MusicBrainz requests
+        failed (``rejected`` of them were refused outright and cannot succeed on a retry).
+        Those are recorded as failed (not as "no genres") and retried next run. After
+        ``MAX_CONSECUTIVE_REQUEST_FAILURES`` in a row the pass stops (``aborted``).
+        """
         logger.info("=" * 70)
         logger.info("Updating Album Genres")
         logger.info("=" * 70)
@@ -458,7 +515,7 @@ class NormalizedGenreUpdater:
 
         if total == 0:
             logger.info("No albums need genre updates!")
-            return
+            return {'total': 0, 'musicbrainz': 0, 'empty': 0, 'failed': 0, 'rejected': 0}
 
         prog = ProgressLogger(
             logger,
@@ -472,10 +529,12 @@ class NormalizedGenreUpdater:
 
         logger.info(f"Found {total} albums needing genres from one or more sources")
 
-        stats = {'total': total, 'musicbrainz': 0, 'empty': 0, 'failed': 0}
+        stats = {'total': total, 'musicbrainz': 0, 'empty': 0, 'failed': 0, 'rejected': 0}
         start_time = time.time()
+        consecutive_failures = 0
 
         for i, album in enumerate(albums, 1):
+            self._checkpoint(cancellation_check)
             needs_musicbrainz = bool(album['needs_musicbrainz'])
             album_id = album["album_id"]
 
@@ -501,11 +560,25 @@ class NormalizedGenreUpdater:
                         logger.debug("  - MusicBrainz: No genres found")
 
                 time.sleep(1.1)  # Rate limiting for MusicBrainz
+                consecutive_failures = 0
 
+            except MusicBrainzRequestError as e:
+                logger.debug(f"  MusicBrainz request failed for {album['artist']} - {album['title']}: {e}")
+                set_enrichment_status(self.conn, "album", album_id, STATUS_FAILED, last_error=_describe_error(e))
+                stats['failed'] += 1
+                if e.permanent:
+                    stats['rejected'] += 1
+                else:
+                    consecutive_failures += 1
             except Exception as e:
                 logger.error(f"  Error processing {album['artist']} - {album['title']}: {e}")
-                set_enrichment_status(self.conn, "album", album_id, STATUS_FAILED, last_error=e.__class__.__name__)
+                set_enrichment_status(self.conn, "album", album_id, STATUS_FAILED, last_error=_describe_error(e))
                 stats['failed'] += 1
+
+            if consecutive_failures >= MAX_CONSECUTIVE_REQUEST_FAILURES and i < total:
+                stats['aborted'] = True
+                self._log_outage("albums", stats, total - i)
+                break
 
             # Progress report every 50 albums
             if i % 50 == 0 or i == total:
@@ -520,6 +593,13 @@ class NormalizedGenreUpdater:
         logger.info(f"Album Genres Complete: {total - stats['failed']}/{total} in {elapsed:.1f}s")
         logger.info(f"  MusicBrainz: {stats['musicbrainz']} | Failed: {stats['failed']}")
         logger.info("=" * 70)
+        if stats['failed'] and not stats.get('aborted'):
+            logger.warning(
+                "Album genres: %d of %d albums failed (MusicBrainz request errors or processing "
+                "errors); they were NOT recorded as 'no genres' and will be retried on the next run",
+                stats['failed'], total,
+            )
+        return stats
 
     def update_track_genres(self, limit: Optional[int] = None):
         """Track-level genre fetching from Last.FM is disabled; purge legacy data."""

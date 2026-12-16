@@ -85,6 +85,66 @@ class TestMakePlaylistLogPath:
 class TestPlaylistLogFile:
     """The playlist_log_file context manager."""
 
+    def test_request_id_replaces_analysis_id_and_is_restored(self, tmp_path):
+        from src.logging_utils import RunIdFilter, set_run_id
+
+        set_run_id("old-analysis")
+        logger = logging.getLogger("test_request_scope")
+        logger.setLevel(logging.INFO)
+        try:
+            with playlist_log_file("artist", "request-one", dir=tmp_path) as first:
+                logger.info("first request")
+                with playlist_log_file("artist", "request-two", dir=tmp_path) as second:
+                    logger.info("second request")
+                logger.info("first restored")
+            text = first.read_text(encoding="utf-8")
+            assert "run_id=request-one" in text
+            assert "second request" not in text
+            assert "run_id=request-two" in second.read_text(encoding="utf-8")
+            record = logging.makeLogRecord({})
+            RunIdFilter().filter(record)
+            assert record.run_id == "old-analysis"
+        finally:
+            set_run_id(None)
+
+    def test_request_id_is_restored_after_exception(self, tmp_path):
+        from src.logging_utils import RunIdFilter, set_run_id
+
+        set_run_id("old-analysis")
+        try:
+            try:
+                with playlist_log_file("artist", "failed-request", dir=tmp_path):
+                    raise ValueError("expected test failure")
+            except ValueError:
+                pass
+            record = logging.makeLogRecord({})
+            RunIdFilter().filter(record)
+            assert record.run_id == "old-analysis"
+        finally:
+            set_run_id(None)
+
+    def test_overlapping_threads_do_not_mix_request_logs(self, tmp_path):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2)
+        logger = logging.getLogger("test_thread_request_scope")
+        logger.setLevel(logging.INFO)
+
+        def request(name):
+            with playlist_log_file("artist", name, dir=tmp_path) as path:
+                barrier.wait(timeout=5)
+                logger.info("only %s", name)
+                barrier.wait(timeout=5)
+            return path.read_text(encoding="utf-8")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(request, "thread-first")
+            second = pool.submit(request, "thread-second")
+            text_a, text_b = first.result(timeout=10), second.result(timeout=10)
+        assert "only thread-first" in text_a and "thread-second" not in text_a
+        assert "only thread-second" in text_b and "thread-first" not in text_b
+
     def test_enabled_attaches_debug_handler_and_writes_debug_record(self, tmp_path):
         root = logging.getLogger()
         before_handlers = set(root.handlers)

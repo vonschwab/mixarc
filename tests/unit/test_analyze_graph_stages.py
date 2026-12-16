@@ -302,7 +302,7 @@ def _published_table_exists(db_path: str) -> bool:
         conn.close()
 
 
-def test_stage_publish_first_run_backs_up_and_publishes(tmp_path, monkeypatch):
+def test_stage_publish_publishes_without_raw_copy(tmp_path, monkeypatch):
     db_path = _metadata_db(tmp_path)
     sidecar = str(tmp_path / "side.db")
     monkeypatch.setattr(al, "ENRICHMENT_DB_PATH", Path(sidecar))
@@ -313,32 +313,11 @@ def test_stage_publish_first_run_backs_up_and_publishes(tmp_path, monkeypatch):
     ctx["conn"].close()
 
     assert result["skipped"] is False
-    assert result["backed_up"] is True
-    # a timestamped backup was created next to metadata.db
-    backups = list(Path(db_path).parent.glob("metadata.db.bak.*"))
-    assert backups, "expected a first-publish backup"
-    # release_effective_genres now exists
+    assert "backed_up" not in result
+    # the run-level atomic backup (not a raw copy of the open DB) is what protects the write
+    assert not list(Path(db_path).parent.glob("metadata.db.bak.*"))
     assert _published_table_exists(db_path)
     assert result["validation_ok"] is True
-
-
-def test_stage_publish_second_run_no_backup(tmp_path, monkeypatch):
-    db_path = _metadata_db(tmp_path)
-    sidecar = str(tmp_path / "side.db")
-    monkeypatch.setattr(al, "ENRICHMENT_DB_PATH", Path(sidecar))
-    SidecarStore(sidecar).initialize()
-
-    ctx1 = _ctx(tmp_path, db_path)
-    al.stage_publish(ctx1)
-    ctx1["conn"].close()  # first publish (backs up)
-    before = set(Path(db_path).parent.glob("metadata.db.bak.*"))
-    ctx2 = _ctx(tmp_path, db_path)
-    result = al.stage_publish(ctx2)
-    ctx2["conn"].close()
-    after = set(Path(db_path).parent.glob("metadata.db.bak.*"))
-
-    assert result["backed_up"] is False
-    assert before == after, "second publish must not create a new backup"
 
 
 def test_stage_publish_dry_run_rolls_back(tmp_path, monkeypatch):

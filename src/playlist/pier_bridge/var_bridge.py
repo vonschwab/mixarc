@@ -7,6 +7,7 @@ INCLUDING the return edge, so a shorter bridge can never hide a bad landing.
 """
 from __future__ import annotations
 
+import math
 from typing import Callable
 
 
@@ -24,13 +25,25 @@ def segment_bottleneck(nodes, edge_score: Callable[[int, int], float]) -> tuple[
 
 def choose_segment_length(nominal: int, lo: int, hi: int,
                           build_and_score: Callable[[int], tuple], *,
-                          good_enough: float, eps: float) -> tuple[int, object, bool]:
+                          good_enough: float, eps: float,
+                          stop_on_no_path: bool = True) -> tuple[int, object, bool]:
     """Choose interior length in [lo, hi] maximizing the segment bottleneck.
 
     Tries the nominal first; if its bottleneck >= good_enough, keeps it (no flex,
     one build). Otherwise builds the other allowed lengths and picks the best
     bottleneck, preferring the length CLOSEST to nominal among those within eps of
     the best (the prefer-N + eps anti-crutch).
+
+    ``stop_on_no_path`` (default ON): walking outward from the nominal, stop a
+    direction at the first length whose build returns no path -- a NON-FINITE
+    bottleneck. Moving further from the nominal only makes the fill harder (more
+    interior slots from the same corridor under the same distinct-track, min_gap
+    and per-artist constraints), and a no-path build is the MOST expensive kind:
+    the corridor widening ladder widens unconditionally to its full attempt budget
+    on hard infeasibility, while a build that finds a weak path can stop early on
+    the improvement gate. This is a heuristic, not a theorem -- the beam is a
+    bounded search, so failure at L is not proof of infeasibility at L. Set the
+    flag False to restore exhaustive probing.
 
     Returns (chosen_length, chosen_path, flexed) where flexed is True iff the
     nominal bottleneck was below good_enough and other lengths were evaluated."""
@@ -39,16 +52,28 @@ def choose_segment_length(nominal: int, lo: int, hi: int,
     if nom_b >= good_enough:
         return nom, nom_path, False
     results = {nom: (nom_b, nom_path)}
-    for l in range(lo, hi + 1):
-        if l not in results:
-            path, b = build_and_score(l)
-            results[l] = (b, path)
+
+    # Walk outward from the nominal in each direction independently, so a failure
+    # while walking down can never suppress candidates above the nominal. Order is
+    # irrelevant to the outcome: selection below is order-independent, and while
+    # build_and_score is not strictly side-effect-free (the builder's closure
+    # appends to a logging-only ledger), its side effect is order-insensitive.
+    if math.isfinite(nom_b) or not stop_on_no_path:
+        for step in (1, -1):
+            length = nom + step
+            while lo <= length <= hi:
+                path, b = build_and_score(length)
+                results[length] = (b, path)
+                if stop_on_no_path and not math.isfinite(b):
+                    break
+                length += step
+
     if len(results) == 1:
-        # Only the nominal length was buildable (lo == hi == nom): no alternative
-        # was evaluated, so no flex actually occurred even though nominal fell short
-        # of good_enough.  Report flexed=False so the caller's flex budget/counter
-        # and the "flexed" log reflect real exploration work — this is what fixes
-        # the (N+1/N) over-count once the flex cap has forced lo==hi==nominal.
+        # Only the nominal length was evaluated -- either lo == hi == nom, or the
+        # nominal itself had no path and every probe was skipped. No alternative
+        # was evaluated, so no flex actually occurred even though nominal fell
+        # short of good_enough. Report flexed=False so the caller's flex
+        # budget/counter and the "flexed" log reflect real exploration work.
         return nom, nom_path, False
     best_b = max(b for b, _ in results.values())
     near = [l for l, (b, _) in results.items() if b >= best_b - eps]

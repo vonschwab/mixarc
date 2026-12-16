@@ -7,8 +7,7 @@ analyze:
     torch_threads: 0   # 0 = all available
     fold_into_artifact: true  # after every artifacts rebuild, fold the MuQ sidecar
                               # back in and set X_sonic_variant=muq. Set false to
-                              # keep the tower rollback active (see
-                              # artifacts.sonic_variant_override below).
+                              # keep the variant the artifact already declares.
   energy:
     distro: "Ubuntu-22.04"        # WSL distro hosting the Essentia venv
     python: "/opt/ess/bin/python" # interpreter inside that distro
@@ -28,7 +27,11 @@ discogs:
 lastfm:
   api_key: ''
   username: ''
+  preflight_timeout_s: 15.0      # total connectivity-check budget, including one transient retry
   history_days: 90
+  history_refresh_budget_s: 5.0    # soft refresh deadline; cache survives failures; 0 = unlimited
+  history_cache_ttl_s: 60.0       # fresh history avoids network refresh; 0 = always check
+  defer_history_refresh: true    # browser generates from an existing cache while updating it
   artist_top_tracks_limit: 50      # how many top tracks to fetch per artist (popularity stage)
   recheck_miss_days: 30            # an album Last.fm has no tags for is skipped for this
                                    # many days, then retried once (tags accrue over time).
@@ -74,11 +77,11 @@ playlists:
   #   discover: Varied textures (weight 0.35, wider pool)
   #   off:      Genre-only mode (ignore sonic features completely)
   #
-  # PACE MODES (rhythm/tempo coherence — orthogonal to sonic_mode and genre_mode):
-  #   strict:   Tight tempo fidelity (rhythm floors 0.55/0.65, BPM max-log 0.30/0.40)
-  #   narrow:   Moderate tempo anchoring (rhythm 0.35/0.45, BPM 0.50/0.60)
-  #   dynamic:  Gentle anchoring — catches double-time, allows natural drift (rhythm 0.20/0.25, BPM 0.75/0.85)
-  #   off:      No pace gate — rhythm still influences via the sonic embedding at 20% weight
+  # PACE MODES (tempo coherence from BPM + onset-rate bands; separate from sonic_mode and genre_mode):
+  #   strict:   Tight tempo fidelity (admission/bridge max log distance 0.30/0.40)
+  #   narrow:   Moderate tempo anchoring (0.50/0.60)
+  #   dynamic:  Gentle anchoring — catches double-time, allows natural drift (0.75/0.85) ← default
+  #   off:      No pace gate
   #
   # EXAMPLES:
   #   genre_mode: dynamic      # Balanced genre + sonic (50/50)
@@ -93,7 +96,7 @@ playlists:
   #   genre_mode: off          # Pure sonic similarity
   #   sonic_mode: dynamic
   #
-  #   genre_mode: dynamic      # Pure genre matching (NEW!)
+  #   genre_mode: dynamic      # Pure genre matching
   #   sonic_mode: off
   #
   # If mode settings are present, they OVERRIDE manual genre_similarity settings below.
@@ -120,13 +123,8 @@ playlists:
     # Post-order filtering/shrinking is forbidden; runs fail loudly on violations.
     lookback_days: 30
     min_playcount_threshold: 0
-  min_duration_minutes: 90
   min_track_duration_seconds: 46
   max_track_duration_seconds: 720
-  max_tracks_per_artist: 3
-  artist_window_size: 8
-  max_artist_per_window: 1
-  min_seed_artist_ratio: 0.125
   pipeline: ds
   cohesion_mode: dynamic
   ds_pipeline:
@@ -153,10 +151,9 @@ playlists:
     random_seed: 0
     enable_logging: true
 
-    # Hybrid embedding configuration (sonic + genre features combined)
+    # Read only by scripts/diagnose_candidate_scores.py. Generation ignores these
+    # (the hybrid embedding's weights come from genre_mode / sonic_mode).
     embedding:
-      sonic_components: 32    # PCA dims for sonic features (8-64)
-      genre_components: 32    # PCA dims for genre features (8-64)
       sonic_weight: 0.60      # Weight for sonic similarity (0.0-1.0)
       genre_weight: 0.40      # Weight for genre similarity (0.0-1.0)
 
@@ -225,14 +222,19 @@ playlists:
       # releases don't become seeds. A live cut is kept only if it's the sole version.
       dedupe_versions: true
       medoid_popularity_weight: 0.0    # within-slot bias toward Last.fm-popular tracks; keep < medoid_energy_weight
+      # Pier selection from the artist's most-popular tracks (CLI + config only).
+      # off  = cluster medoids (default)   on = popularity-weighted   fire = pure hits
+      # NOTE: the browser GUI sends its own per-request checkbox value and does NOT
+      # read this key, so setting it changes CLI runs only. NOTE: popularity_mode:
+      # "oops" forces "fire" regardless of this setting.
+      popular_seeds_mode: "off"
       popular_seeds_weight: 1.0   # ON-mode medoid popularity weight (was 0.5)
       popularity_max_age_days: 30      # refetch an artist's top tracks if the cache entry is older
       # Pier bridgeability veto (artist mode; fire piers exempt). A track can
       # only seat as a pier if it has >= pier_bridgeability_k non-seed-artist
       # library neighbors at calibrated T >= pier_bridgeability_floor_t (same
       # units as tail_dp_floor / repair t_floor). Clusters whose members all
-      # fail contribute no piers; their slots reallocate. Motivating incident:
-      # docs/superpowers/specs/2026-07-03-pier-bridgeability-design.md.
+      # fail contribute no piers; their slots reallocate.
       pier_bridgeability_enabled: true
       pier_bridgeability_floor_t: 0.30
       pier_bridgeability_k: 10
@@ -241,12 +243,10 @@ playlists:
       # is >= this floor. Prevents degenerate/collapsed sonic neighbors (e.g. MuQ maps
       # near-silent audio to one point) from faking bridgeability. Lower = more lenient.
       pier_bridgeability_genre_floor: 0.30
-      # Support-aware pier demotion (Corridor Phase 2 Task 3): a candidate whose
-      # neighborhood WITHIN ITS OWN ARTIST'S CATALOG (not library-wide -- a probe found
-      # library-wide density doesn't separate off-character outlier-EP tracks; see
-      # docs/corridor_baseline/phase2_task3_probe_findings.md) is sparser than typical
-      # gets its medoid score demoted, never vetoed -- pier COUNT never shrinks.
-      # 0.0 strength = inert (today's pre-Task-3 behavior).
+      # Support-aware pier demotion: a candidate whose neighborhood WITHIN ITS OWN
+      # ARTIST'S CATALOG (not library-wide) is sparser than typical gets its medoid
+      # score demoted, never vetoed -- pier COUNT never shrinks.
+      # 0.0 strength = no demotion.
       pier_support_enabled: true
       pier_support_k: 10
       pier_support_demotion_strength: 1.0
@@ -258,7 +258,7 @@ playlists:
       pier_support_terminal_avoidance: true
 
     # ─────────────────────────────────────────────────────────────────────
-    # Multi-artist blend (spec 2026-07-29-multi-artist-blend-design.md)
+    # Multi-artist blend
     # Two or more artist chips -> every pier drawn from the region the named
     # artists share. Inert with a single artist. Soft bias only.
     # ─────────────────────────────────────────────────────────────────────
@@ -284,11 +284,10 @@ playlists:
       low_overlap_threshold: 0.15  # mean pier affinity below this -> report it to the user
 
     # Construction scoring weights
-    # score = alpha*seed_sim + beta*transition_sim + gamma*diversity - penalty
+    # score = alpha*seed_sim + beta*transition_sim - penalty
     scoring:
       alpha: 0.55             # Seed similarity weight (0.0-1.0)
       beta: 0.55              # Transition similarity weight (0.0-1.0)
-      gamma: 0.04             # Artist diversity bonus (0.0-0.2)
       # Alpha schedule: "constant" uses alpha throughout, "arc" varies by position
       alpha_schedule: arc     # "constant" or "arc"
       alpha_start: 0.65       # Alpha at playlist start (if arc)
@@ -300,10 +299,10 @@ playlists:
     constraints:
       min_gap: 6              # Min positions between same artist
       hard_floor: true        # Reject (true) vs penalize (false) below floor
-      # Per-mode transition floors (higher = fewer "teleports")
-      transition_floor_dynamic: 0.35
-      transition_floor_narrow: 0.45
-      # transition_floor: 0.35  # Optional global override for all modes
+      # Calibrated transition score T below which an edge counts as weak: it triggers
+      # corridor widening and the below-floor count in the report. Add
+      # transition_floor_<mode> (dynamic, narrow) to override it per cohesion mode.
+      transition_floor: 0.2
       center_transitions: true # Center X_start/X_end matrices for scoring
       # Artist identity resolution (normalize artist names for better deduplication)
       artist_identity:
@@ -324,6 +323,9 @@ playlists:
 
     # Pier-bridge ordering/scoring (applies to all playlists when pipeline=ds)
     pier_bridge:
+      # Beam width per segment. A segment with no path doubles it until max_beam_width.
+      initial_beam_width: 40
+      max_beam_width: 200
       # Variable bridge length (Lever 2, default ON as of 2026-06-28): each segment
       # flexes its interior length within a soft total band [N-band, N+band] to land
       # more smoothly on the next pier, lifting the worst transition. Costs ~2.5-3x
@@ -332,6 +334,10 @@ playlists:
       # min_edge=only flex a segment whose worst edge is below this; max_flex_segments=
       # deterministic cap on how many segments may flex.
       variable_bridge_length: true
+      # Stop probing longer interior lengths once one returns no path at all.
+      # A no-path build is the most expensive kind, and longer lengths are
+      # strictly harder to fill. Set false to restore exhaustive probing.
+      variable_bridge_stop_on_no_path: true
       # variable_bridge_flex: 2
       # variable_bridge_min_edge: 0.30
       # variable_bridge_max_flex_segments: 3
@@ -351,6 +357,18 @@ playlists:
       # waypoints across every seed-gap so anchors stay evenly spaced (else the trailing
       # anchors bunch). Costs one extra pinned waypoint. Set false to roll back.
       mini_pier_balance_gaps: true
+      # Transition scoring (live default since 2026-12-15). A handoff's T blends
+      # the exact outro->intro match (last 10 s into first 10 s) with
+      # middle-of-track similarity. endpoint_weight is the outro->intro share;
+      # the rest goes to the middle. The outro->intro cosine runs much lower
+      # than the middle cosine, so it has its own sigmoid (center/scale).
+      #   Tuning: raise endpoint_weight (0.35, 0.50) for tighter seams at the
+      #   cost of overall track-to-track fit; 0.0 = middle only.
+      #   Tracks with no intro/outro scan are always scored on the middle.
+      transition_scoring:
+        endpoint_weight: 0.20
+        endpoint_calib_center: 0.20
+        endpoint_calib_scale: 0.10
       # Tail-DP segment endgame (spec 2026-07-02, live default ON): after each
       # segment's beam+var-bridge finalizes, re-open the last min(2, interior)
       # slots and exactly maximize the window min-edge over the segment pool
@@ -360,13 +378,9 @@ playlists:
         enabled: true
         epsilon: 0.02
         floor: 0.3
-        # Relative trigger (Phase 2 Task 2, spec 2026-07-18, live default ON):
-        # effective floor = max(floor, segment_mean_T - relative_epsilon).
-        # 0.0 = legacy absolute-only rollback. See
-        # docs/corridor_baseline/phase2_mechanism_probes.md.
-        # Full legacy disable = relative_epsilon: 0.0 -- floor alone no longer
-        # suffices (a non-zero relative_epsilon still keeps an effective floor
-        # even with floor: 0).
+        # Relative trigger: effective floor = max(floor, segment_mean_T - relative_epsilon).
+        # 0.0 = absolute floor only. A non-zero value keeps an effective floor even
+        # with floor: 0.
         relative_epsilon: 0.25
       # Break-glass edge repair (spec 2026-07-02, live default ON): after tail-DP, if an
       # edge is STILL below t_floor (or centered_cos below centered_cos_floor), try
@@ -379,13 +393,9 @@ playlists:
         enabled: true
         margin: 0.05
         t_floor: 0.3
-        # Relative trigger (Phase 2 Task 2, spec 2026-07-18, live default ON):
-        # effective floor = max(t_floor, playlist_mean_T - relative_epsilon).
-        # 0.0 = legacy absolute-only rollback. See
-        # docs/corridor_baseline/phase2_mechanism_probes.md.
-        # Full legacy disable = relative_epsilon: 0.0 -- t_floor alone no
-        # longer suffices (a non-zero relative_epsilon still keeps an
-        # effective floor even with t_floor: 0).
+        # Relative trigger: effective floor = max(t_floor, playlist_mean_T - relative_epsilon).
+        # 0.0 = absolute floor only. A non-zero value keeps an effective floor even
+        # with t_floor: 0.
         relative_epsilon: 0.25
         variety_guard:
           enabled: false
@@ -398,6 +408,20 @@ playlists:
         enabled: true
         floor: 0.3
         max_deletions: 4
+      # Roam corridors: each segment is scored against a corridor around the
+      # strongest-link path through the sonic nearest-neighbor graph between its piers.
+      # width_sonic is how far a track may stray from that path before it is penalized
+      # (0 = hug it, larger = wider). worst_edge_minimax ranks beam paths by their
+      # weakest edge before total score. enabled:false removes the corridor penalty.
+      roam:
+        enabled: true
+        width_sonic: 1.0
+        worst_edge_minimax: true
+      # Soft penalty on edges whose raw sonic cosine is below the threshold:
+      # strength * (threshold - cosine).
+      local_sonic_edge_penalty_enabled: true
+      local_sonic_edge_penalty_threshold: 0.2
+      local_sonic_edge_penalty_strength: 0.5
       # Tag steering (artist-mode GUI chips; soft lean, never a gate).
       # Per-request tag list arrives via policy override (tag_steering_tags).
       tag_steering_pool_blend: 0.5    # 0=ignore tags, 1=pool centroid is pure target
@@ -413,7 +437,7 @@ playlists:
       tag_steering_sonic_weight: 0.5          # weight of the library-learned sonic-prototype term in pier scoring
       tag_steering_sonic_blend: 0.35          # blend of the centered (tag-specific) sonic affinity into the pool's sonic admission (the binding lever)
       tag_steering_sonic_beam_weight: 0.0     # opt-in beam ranking bonus; OFF by default (weight sweep 2026-07-08 proved it inert-to-harmful — the pool carries the lean)
-      tag_steering_worst_edge_band: 0.0       # worst-edge tolerance so the beam term can trade a bounded sliver of smoothness for on-tag adherence (0=strict minimax, tag term is a never-firing tie-break). Only acts when the beam weight>0. See docs/superpowers/specs/2026-07-08-tag-steering-architecture.md (blocked upstream by segment-pool candidate propagation — kept OFF)
+      tag_steering_worst_edge_band: 0.0       # worst-edge tolerance so the beam term can trade a bounded sliver of smoothness for on-tag adherence (0=strict minimax, tag term is a never-firing tie-break). Only acts when the beam weight>0. Kept OFF.
       # Bridge-side Phase A (stage D, segment_pool_builder.py — spec 2026-07-09): makes
       # on-tag-but-sonically-peripheral tracks reachable as bridges. Steering-gated —
       # all three are no-ops (segment pool byte-identical) unless tag steering resolved
@@ -437,35 +461,35 @@ playlists:
       # ended a Sonic Youth playlist on Built To Spill). Feasibility is K <= P-1 for
       # P artist piers; excess anchors are dropped by selection rank and LOGGED.
       tag_steering_anchor_gap_insertion: true
+      # Seed-mode lean (2026-12-15). In Seed mode the piers are the user's own
+      # tracks, so the tag cannot choose or add piers; these two levers are what
+      # nudge the bridges. Both are soft and steering-gated (byte-identical
+      # unsteered). Tuning: docs/PLAYLIST_ORDERING_TUNING.md Knob 6d.
+      tag_steering_waypoint_top_fraction: 0.25   # generated waypoints are picked from the most tag-like FRACTION of the smooth candidates (smoothness floor unchanged). 1.0 = tag-blind waypoints (rollback); smaller = stronger lean. Acts in every mode that inserts waypoints.
+      tag_steering_seed_beam_weight: 0.5         # Seed mode only: additive beam ranking bonus for tag-like bridge tracks. 0 = off. (Artist mode uses tag_steering_sonic_beam_weight above, still 0.)
+      tag_steering_seed_worst_edge_band: 0.05    # Seed mode only: the most worst-edge quality a segment may give up for that bonus. 0 = the bonus is only a tie-break.
       tag_steering_prototype_min_support: 25  # min library tracks/tag to trust the sonic prototype (else genre-dense only)
       tag_steering_prototype_min_cohesion: 0.15  # min intra-set cohesion; below this the tag is sonically multimodal -> genre-dense only
-      # Total-generation wall-clock budget (seconds). A single shared deadline is
-      # computed once at generation start (before any One-Each retries) and threaded
-      # into all segment loops and relaxation tiers so NO path can collectively exceed
-      # this budget. 60s leaves a comfortable margin under the 90s hard ceiling for
-      # pool-build + Last.fm overhead (killer cell measured 87.8s at 70s, only ~2s
-      # under). Raise if you have a large library and many seeds; lower for tighter
-      # latency guarantees. LIVE DEFAULT 0 = time limit DISABLED (quality-first: the
-      # beam / var-bridge / mini-piers always run to completion, no fallback bail). Set a
-      # positive value (e.g. 60) to re-arm the budget once optimizing for speed.
+      # Total-generation wall-clock budget (seconds): one shared deadline computed at
+      # generation start and applied to every segment loop. 0 = no time limit
+      # (quality-first: beam, variable bridges and mini-piers always run to completion).
+      # Set a positive value (e.g. 60) to cap generation time.
       generation_budget_s: 0
       # Bridge-local gate: require min(sim_to_pier_A, sim_to_pier_B) >= floor
       bridge_floor_strict: 0.10   # Ultra-cohesive (Phase 1)
       bridge_floor_narrow: 0.05   # Relaxed from 0.08 (Phase 3A)
       bridge_floor_dynamic: 0.02  # Relaxed from 0.03 (Phase 3A)
       # Edge scoring weights (bridge harmonic mean vs local transition)
-      weight_bridge_dynamic: 0.6
-      weight_transition_dynamic: 0.4
+      weight_bridge_dynamic: 0.4
+      weight_transition_dynamic: 0.6
       weight_bridge_narrow: 0.7
       weight_transition_narrow: 0.3
       # Small genre tie-breaker (never rescues hard gates)
       genre_tiebreak_weight: 0.05
-      # Genre arc steering (opt-in; default ON here).
-      # When enabled the beam scores genre on the dense PMI-SVD embedding, rejects
-      # edges below genre_arc_floor (absolute fallback), and adds weight_genre * genre_sim
-      # as a renormalized third weight (bridge + transition + genre sum to 1).
-      # genre_arc_floor_percentile / genre_admission_percentile use distribution-relative
-      # floors: Task 8 calibrates the values below.
+      # Genre arc steering (on). The beam routes a genre arc toward the next pier and
+      # adds weight_genre * genre_sim as a renormalized third weight (bridge +
+      # transition + genre sum to 1). genre_arc_floor_percentile and
+      # genre_admission_percentile are distribution-relative floors.
       genre_steering_enabled: true
       # Steering space (default "taxonomy"):
       #   taxonomy — (DEFAULT) route the arc through the SP3a taxonomy graph (twee pop ->
@@ -478,18 +502,19 @@ playlists:
       #              (sidecar vocab mismatch) generation RAISES rather than silently steering
       #              on nothing — rebuild via scripts/build_genre_embedding.py to use it.
       genre_steering_source: taxonomy    # taxonomy | dense
-      # genre_admission_aggregate: centroid | per_seed (default: centroid)
-      #   centroid: one mean-of-seeds centroid for the global admission gate (legacy)
+      # genre_admission_aggregate: centroid | per_seed
+      #   centroid: one mean-of-seeds centroid for the global admission gate
       #   per_seed: union of per-seed neighborhoods — admits tracks near ANY seed, not
-      #             just the average. Fixes starvation for diverse seed sets.
-      genre_admission_aggregate: centroid
-      # segment_pool_genre_weight: 0.0..1.0 (default: 0.0 = pure sonic)
+      #             just the average. Fixes starvation for diverse seed sets. Tag
+      #             steering forces centroid for runs that carry tags.
+      genre_admission_aggregate: per_seed
+      # segment_pool_genre_weight: 0.0..1.0 (0.0 = pure sonic)
       #   Blends genre hmean into segment pool re-ranking (no new hard gate).
-      segment_pool_genre_weight: 0.0
+      segment_pool_genre_weight: 0.25
       dj_route_shape: ladder          # ladder | linear
       weight_genre_strict: 0.30
       weight_genre_narrow: 0.20
-      weight_genre_dynamic: 0.12
+      weight_genre_dynamic: 0.0       # the genre vote is off in dynamic mode; raise (0.12) to turn it on
       weight_genre_discover: 0.06
       genre_arc_floor_strict: 0.50
       genre_arc_floor_narrow: 0.40
@@ -541,7 +566,7 @@ playlists:
       # corridor_width_percentile: 0.95
       genre_arc_floor_percentile_strict: 0.90
       genre_arc_floor_percentile_narrow: 0.85
-      genre_arc_floor_percentile_dynamic: 0.70
+      genre_arc_floor_percentile_dynamic: 0.80
       genre_arc_floor_percentile_discover: 0.50
       # Soft genre whiplash penalty (does NOT gate): if edge_genre < threshold,
       # final_edge_score *= (1 - strength). Per-mode so stricter modes can
@@ -554,7 +579,7 @@ playlists:
       # cannot see. dynamic=0.73 was calibrated on 2026-05-23 (G floor 0.723→0.788,
       # min_T 0.557→0.541). Raise only after confirming min_T and below_floor hold.
       soft_genre_penalty_threshold_strict: 0.82
-      soft_genre_penalty_threshold_narrow: 0.78
+      soft_genre_penalty_threshold_narrow: 0.70
       soft_genre_penalty_threshold_dynamic: 0.73
       soft_genre_penalty_threshold_discover: 0.20
       soft_genre_penalty_threshold_off: 0.20
@@ -563,19 +588,16 @@ playlists:
       soft_genre_penalty_strength_dynamic: 0.15
       soft_genre_penalty_strength_discover: 0.10
       soft_genre_penalty_strength_off: 0.10
-      # Instrumental lean: additive beam+pool demotion = weight * voice_prob when the
-      # "Instrumental" checkbox is on. Steep enough to be decisive without a de-facto
-      # hard gate. Tune via tests/integration/test_gui_fidelity_instrumental.py (Task 13).
-      instrumental_penalty_weight: 0.6
+      # Instrumental lean: when the "Instrumental" checkbox is on, pool and beam scores
+      # are demoted by weight * voice_prob (tracks with no voice data count as the
+      # library mean). Never a hard gate.
+      instrumental_penalty_weight: 1.5
       # Optional genre tie-break band for penalty application (default: off).
       genre:
         tie_break_band: null  # e.g. 0.02 to apply penalty only on close calls
-      # Segment-local candidate pool strategy (recommended).
-      # "segment_scored" builds a per-segment pool by scoring candidates jointly vs BOTH
-      # endpoints (pier A and pier B), rather than unioning neighbor lists.
-      segment_pool_strategy: segment_scored
-      segment_pool_max: 400
-      max_segment_pool_max: 1200
+      # Per-segment candidate cap; a segment with no path doubles it up to the max.
+      segment_pool_max: 800
+      max_segment_pool_max: 2400
 
       # Artist exclusion rules for bridge segment interiors
       # Controls whether pier/seed artists can appear in bridge segments
@@ -592,12 +614,9 @@ playlists:
         monotonic_epsilon: 0.05
         penalty_weight: 0.15
       # Optional: progress arc scoring to shape segment pacing (default OFF).
-      # Calibration recipe (docs/PLAYLIST_ORDERING_TUNING.md Knob 11,
-      # docs/corridor_baseline/phase2_task4_progress_arc_probe.md): the
-      # "audible" weight is cell-dependent (scales with pier-to-pier
-      # distance) -- 0.25 is inconsistent (near-inert on some segments,
-      # already-saturated on others); weight=0.5 is reliably audible if you
-      # want to experiment. No clear win across cells found -- stays OFF.
+      # The audible weight depends on pier-to-pier distance: 0.25 is inconsistent
+      # (near-inert on some segments, saturated on others); 0.5 is reliably audible.
+      # No clear win was found, so it stays off. See docs/PLAYLIST_ORDERING_TUNING.md Knob 11.
       progress_arc:
         enabled: false
         weight: 0.25
@@ -614,21 +633,10 @@ playlists:
           distance_scale: 0.50
           per_step_scale: false
 
-      # Optional: DJ-style genre waypoint guidance (default OFF).
-      #
-      # To enable DJ bridging with full genre-waypoint routing:
-      #   1. Set enabled: true
-      #   2. Set pooling.strategy: dj_union (for S1+S2+S3 union pooling)
-      #   3. Set route_shape: ladder (for genre graph routing)
-      #   4. Ensure genre metadata exists in your library
-      #
-      # Example minimal config for DJ bridging:
-      #   dj_bridging:
-      #     enabled: true
-      #     route_shape: ladder
-      #     pooling:
-      #       strategy: dj_union
-      #
+      # Legacy DJ-style genre waypoint guidance (off). With genre_steering_enabled it is
+      # switched off for the run and only route_shape below still matters (it sets the
+      # steering arc's route shape); the waypoint_* and pooling settings do not act. The
+      # browser GUI sets `enabled` itself. The dj_union pooling strategy is retired.
       dj_bridging:
         enabled: false
         seed_ordering: auto          # auto | fixed
@@ -637,7 +645,7 @@ playlists:
         seed_ordering_weight_bridge: 0.20
         anchors:
           must_include_all: true
-        route_shape: linear          # linear | arc | ladder
+        route_shape: ladder          # linear | arc | ladder; also sets the genre-arc route shape for taxonomy steering (overrides dj_route_shape above)
         waypoint_weight: 0.15
         waypoint_floor: 0.20
         waypoint_penalty: 0.10
@@ -720,11 +728,11 @@ playlists:
         # - Logging Fixes: Genre_sim uses IDF space when enabled
         # - Provenance Tracking: Membership-based overlap accounting (not priority-based)
         #
-        # See docs/dj_bridge_architecture.md for complete documentation.
+        # See docs/DJ_BRIDGE_ARCHITECTURE.md for complete documentation.
         # ==================================================================================
 
         # IMPORTANT: These settings must be nested under pier_bridge.dj_bridging as shown.
-        # The exact nesting is required for config parsing (see pipeline.py lines 1089-1139).
+        # The exact nesting is required for config parsing.
 
         # Vector Mode (Phase 2) - CRITICAL for fixing hub genre collapse
         # - "vector": Direct multi-genre interpolation, preserves full genre signatures (RECOMMENDED)
@@ -949,8 +957,14 @@ playlists:
   # `genre_mode` above, which is the pool-GATING axis. This block configures the
   # "pick a genre, get a playlist" generation mode.
   genre_playlist:
-    # Bridge-pool breadth: minimum hub-damped taxonomy similarity to the chosen
-    # genre. Keyed by cohesion_mode. Higher = tighter.
+    strategy: character  # character learns from audio; related uses taxonomy neighbors
+    character:
+      pool_per_track: 8        # strongest eligible catalog matches per requested track
+      discovery_fraction: 0.25 # maximum outside candidates per requested track
+      artist_weight: 0.20      # preference for artists with published genre releases
+      release_weight: 0.08     # preference for a track's published genre family
+      short_length: 10         # cap for the artist-distinct fallback
+    # Related strategy only. Thresholds are keyed by cohesion_mode.
     similarity_threshold_strict: 0.50
     similarity_threshold_narrow: 0.42
     similarity_threshold_dynamic: 0.35
@@ -979,23 +993,6 @@ playlists:
     # library scale (~0.1s for a 5k-track single cluster, measured).
     seed_candidate_pool_size: 100000
 
-  similarity:
-    min_threshold: 0.5
-    artist_direct_match: 0.9
-    artist_shared_base: 0.4
-    artist_shared_increment: 0.05
-    artist_shared_max: 0.7
-  limits:
-    similar_tracks: 50
-    similar_artists: 30
-    extension_base: 10
-    extension_increment: 20
-  duration_match:
-    enabled: true
-    weight: 0.35
-    window_frac: 0.25
-    falloff: 0.6
-    min_target_seconds: 40
   dedupe:
     title:
       enabled: true
@@ -1003,13 +1000,9 @@ playlists:
       mode: loose
       short_title_min_len: 6
 logging:
-  level: DEBUG
-  file: logs/playlist_generator.log
-  # Per-playlist DEBUG log files (default-on). One file per generation under
-  # `dir`, full DEBUG detail regardless of the console/GUI level, cleaned up
-  # asynchronously after each generation. Rollback: set enabled: false to
-  # restore today's behavior byte-for-byte.
-  # See docs/superpowers/specs/2026-07-02-per-playlist-logging-design.md.
+  # Per-playlist log files. One file per generation under `dir`, full DEBUG detail
+  # regardless of the console/GUI level; files older than retention_days are removed
+  # after each generation. enabled: false writes no per-playlist files.
   playlist_logs:
     enabled: true
     dir: logs/playlists
@@ -1028,12 +1021,9 @@ logging:
 # ─────────────────────────────────────────────────────────────────────────────
 # sonic_variant_override: A/B switch for the sonic similarity space. When set,
 # it WINS over the variant the artifact declares via its X_sonic_variant key.
-# `muq` is the live default (learned MuQ embedding). The MERT/tower CODE paths
-# were removed by SP-B (Tasks 1-8, 2026-07); the artifact's legacy
-# X_sonic_mert*/tower keys remain until the Task 10 rebuild, and the MERT
-# source data is archived in Task 11. This knob remains the seam for a FUTURE
-# sonic variant (e.g. auditioning a new embedding) without re-folding the
-# artifact's other keys — set the override, don't re-bake.
+# `muq` (the learned MuQ embedding) is the only sonic space; leaving this unset
+# already resolves to it. The knob is the seam for a FUTURE sonic variant (for
+# example auditioning a new embedding) without re-folding the artifact's other keys.
 # The named variant's X_sonic_<variant> key must exist in the artifact —
 # otherwise generation fails at startup (a configured knob that cannot act is
 # an error, never a silent no-op). Leave commented for normal use.

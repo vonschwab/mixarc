@@ -2,10 +2,13 @@
 
 TestClient faithfully drives the FAKE worker stub (the Windows real-worker
 trap only applies to the real subprocess — see the web-gui skill)."""
+import pytest
 from fastapi.testclient import TestClient
 
 from src.playlist_web.app import create_app
 from tests.fixtures.fake_worker import FAKE_WORKER_CMD as FAKE
+
+pytestmark = pytest.mark.fake_worker
 
 
 def test_edit_genres_passes_through_resolved():

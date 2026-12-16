@@ -7,10 +7,9 @@ and [[project_foundation_similarity_research]].
 
 What this writes (ADDED keys — the MERT/tower variants are left intact for rollback):
 - X_sonic_muq                 whole-track MuQ (center_l2 of the sidecar embedding)
-- X_sonic_muq_start/_mid/_end  per-clip MuQ — replicated from the whole-track vector
-  (the 1-window scan stored ONE middle-10s embedding per track; no real segments yet,
-  so the beam's cos(end_A, start_B) reduces to cos(whole_A, whole_B). A future 3-window
-  scan can populate real segments.)
+- X_sonic_muq_start/_mid/_end  copies of the middle-10s embedding for legacy loaders.
+  The current runtime takes measured intros and outros from the artifact's optional
+  _muq_endpoints_10s.npz companion, independently of the whole-track fold.
 - muq_transform_mean          the fitted centering mean (provenance)
 - muq_model                   the HF model id the embeddings came from
 - X_sonic_variant -> 'muq', X_sonic_pre_scaled -> True
@@ -37,6 +36,8 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+
+from src.features.sonic_centering import apply_center_l2
 
 # Absolute real-checkout path so the fold targets the LIVE artifact regardless of cwd
 # (the worktree's data/ is not symlinked here). Matches embed_muq_full.py.
@@ -76,16 +77,6 @@ def align(sidecar_tids: np.ndarray, emb: np.ndarray, artifact_tids: np.ndarray):
             whole[i] = emb[j]
             valid[i] = True
     return whole, valid
-
-
-def apply_center_l2(X: np.ndarray, mu: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Mean-center then L2-normalize rows; re-zero invalid rows."""
-    Xc = X.astype(np.float64) - mu
-    norms = np.linalg.norm(Xc, axis=1, keepdims=True)
-    norms = np.where(norms < 1e-12, 1.0, norms)
-    out = (Xc / norms).astype(np.float32)
-    out[~valid] = 0.0
-    return out
 
 
 def fold_muq(
@@ -147,7 +138,7 @@ def fold_muq(
 
     out = dict(arrays)
     out["X_sonic_muq"] = X_muq
-    out["X_sonic_muq_start"] = X_muq  # no real segments yet — replicate the whole-track vector
+    out["X_sonic_muq_start"] = X_muq  # legacy fallback without the endpoint companion
     out["X_sonic_muq_mid"] = X_muq
     out["X_sonic_muq_end"] = X_muq
     out["muq_transform_mean"] = mu.astype(np.float32)

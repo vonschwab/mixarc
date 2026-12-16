@@ -14,6 +14,14 @@ The first run opens a setup wizard: pick your music folder, optionally connect L
 Plex, choose a genre backend, and MixArc analyzes your library and starts building playlists. It's a
 local, single-user app — your library never leaves your machine.
 
+Use **Restart** in the browser header to restart MixArc. Your current
+playlist reopens in the same tab when MixArc is ready.
+
+Use **Quit** next to it to stop MixArc completely: the server, its worker and the launcher all exit, and
+nothing starts it again until you open MixArc from its shortcut. Quit is the way to pick up a changed
+environment variable (for example `MIXARC_MIXCLOUD_ACCESS_TOKEN`); Restart keeps the old environment.
+Quit is offered only in a tab opened on the host computer, and waits for running work to finish.
+
 ## What it does
 
 Point it at a folder of music and a seed (an artist, a genre, or a set of tracks in the GUI). It
@@ -58,6 +66,13 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   the original hand-built towers on trusted soundalike triplets. There's no runtime variant switch
   anymore; the old rhythm/timbre/harmony towers and MERT were removed from the codebase (archived,
   not deleted) once MuQ replaced them outright.
+- **Intro and outro scoring.** With a completed MuQ intro/outro scan installed, each transition is
+  scored 20% on how the outgoing track's last 10 seconds match the incoming track's first 10
+  seconds and 80% on whole-track similarity. Tracks without a scan are scored on the whole track.
+  Every generation reports how many of its transitions were scored on the outro-to-intro match
+  (a warning appears when many fell back), and `python tools/doctor.py` checks how much of the
+  library has been scanned. Choosing the order of your seeds and placing tag anchors use
+  whole-track similarity only.
 - **Pier-bridge beam search with collapse prevention.** Seeds become fixed piers; a constrained
   beam search fills each segment between them. Two levers keep long bridges from sagging into a
   generic local average instead of representing the seeds' character: an **anti-center** scoring
@@ -85,6 +100,12 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   Jointly-credited records get seated as their own pier when they exist. The second and later
   artist chips share the same name autocomplete as the primary artist field, so a name typed in
   the wrong form doesn't silently fail to resolve.
+- **One Each and Instrumental.** The **One Each** checkbox allows at most one track per artist in
+  the whole playlist; seed artists count toward it. The **Instrumental** checkbox leans the
+  tracks added between your seeds away from vocals. It is a preference, not a filter: in a
+  measurement over 11 seed sets, 45% of added tracks had a voice probability above 0.5 with the
+  checkbox off and 28% with it on, and with mostly sung seeds about half still had vocals. Tracks
+  with no voice analysis count as the library average.
 - **Pace as tempo + rhythmic density.** Pace is gated independently of the sonic embedding, using
   BPM and onset-rate log-distance bands plus a soft rhythm penalty — so it keeps working the same
   way regardless of what the sonic embedding is doing, and survives beatless/ambient seeds where
@@ -97,7 +118,7 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   / "(Sandy) Alex G") merges into one identity everywhere, while a **sibling** link (one person,
   distinct projects — "Smog" / "Bill Callahan", "Mount Eerie" / "The Microphones") keeps each
   project independent but never places them within `min_gap` of each other. Curated in the GUI's
-  "Artist Links" tab, stored in a git-tracked `data/artist_aliases.yaml`; empty file = no effect,
+  "Artist Links" tab, stored in a local `data/artist_aliases.yaml` (not under version control); empty file = no effect,
   no database or artifact rebuild.
 - **Multisource genre enrichment.** `scripts/analyze_library.py` runs the full pipeline —
   MusicBrainz/Discogs/Last.fm collection, Claude-based album-grain genre adjudication, publish —
@@ -105,6 +126,87 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   Claude subscription, no separate API billing.
 - **Browser GUI.** Generate playlists, run library analysis/enrichment, review and adjudicate
   genres, and edit the taxonomy graph — all from a local web app. No desktop GUI dependency.
+
+### Radio Mode
+
+Choose a **Radio channel** in the generation controls before you click **Generate**.
+Use **Archives** next to the dropdown to create channels, set a channel's programming
+rules, browse past episodes, and import older tracklists. Each channel keeps its own
+history and applies two rules before MixArc selects seeds or bridge tracks:
+
+- **Artist rotation** (on, previous 1 episode): every artist in the channel's most recent
+  finalized episode rests. Artists from two or more episodes ago are eligible again.
+  Aliases and collaborations resolve to the same artist identities the rest of MixArc uses.
+- **Track cooldown** (on, 90 days): a track that aired on the channel stays out until the
+  cooldown has passed.
+
+Both rules, and the number of episodes or days, are set per channel. They are separate from
+each other, from Artist gap and One Each (which work inside one playlist), and from
+the Last.fm Freshness controls: radio rules still apply with Freshness off. A line under
+the channel selector shows what is in force, for example
+`Bummer Camp — Episode 002 · Artist rotation: previous 1 episode · 26 artists excluded`.
+
+A seed you pick yourself is never removed or swapped. If it conflicts with a rule, MixArc
+names the conflict and the earlier episode. With **Allow explicit seed overrides** on (the
+default), the seed is kept and recorded as an override; other tracks by that artist stay
+excluded. With it off, generation stops and asks you to replace the seed. If the rules
+leave too few candidates, generation reports the conflict; it does not relax the rules.
+
+Only finalized episodes count. Generating a playlist, however many times, adds nothing to
+a channel's history. An episode is finalized when you **Mark as aired** (or import a past
+tracklist), and the history stores the tracklist as it aired, including your edits.
+Finalizing the same tracklist twice is refused. In **Archives** you can open an episode's
+tracklist, correct its air date, or **Remove from history** an episode that was finalized
+by mistake or never published; its exported files are kept.
+
+For a past episode, enter its air date and paste the tracklist in `Artist - Song - HH:MM:SS`
+format. A tab between artist and title also works. After an upload is available to listeners,
+select its actual air date and **Mark as aired**. You can also confirm a pending upload from
+**Archives**. Drafts leave the channel's rules untouched.
+Pending uploads still prevent an accidental second upload with the same tracks.
+
+Open **Radio Mode** in the playlist’s export controls. MixArc checks the current order for
+Mixcloud’s Featured Artist Rules and identifies tracks that need attention. Its all-listener
+check allows up to three tracks per credited artist and three per release. Keep a 30-second
+break from the release between groups if you play three tracks from it. The show must run
+longer than 15 minutes. A runtime around 90 minutes is a programming choice.
+
+The dialog follows the playlist on screen. After a show is rendered it stays in the dialog
+while that same playlist is loaded, so you can upload it or confirm its air date. Load or
+generate a different playlist and Radio Mode opens a new export for it; if the earlier show
+is not finalized yet, **Go to it** brings it back.
+
+Install `ffmpeg` and `ffprobe` on the MixArc host. **Render locally** joins the full tracks
+in their current order. Each completed render creates a permanent episode folder under
+its channel in `exports/radio/` in your MixArc home. It contains the show audio, ordered
+`playlist.m3u8`, timestamped `tracklist.txt`, and `episode.json`. The manifest records
+the channel and track IDs, credits, and publication state. Exports without a selected
+channel go under `_unassigned`. On restart, MixArc can rebuild episode history from the
+saved manifests. Back up `data/radio_history.db` alongside the channel folders to preserve
+channel settings and older history without manifests.
+
+Choose lossless FLAC or 320 kbps MP3. MixArc uses existing track
+ReplayGain and peak tags when available, measures loudness and peaks when needed, and
+applies gain while rendering with peak headroom. Source files are opened read-only.
+
+For **Render and upload**, create a **Read and write** personal access token in the
+[Mixcloud developer dashboard](https://www.mixcloud.com/developers/) and set it as
+`MIXARC_MIXCLOUD_ACCESS_TOKEN` in the environment that launches MixArc. The export
+defaults to anyone with the link. You can open the existing **TIDAL** export with the
+approved order while it is still the current playlist. If Mixcloud cannot confirm an
+upload, inspect your shows and drafts before starting a new export. Use accurate
+credits and lawfully released recordings, and keep song titles in the tracklist.
+[Mixcloud terms](https://www.mixcloud.com/terms/)
+
+**Tags and cover art.** Mixcloud takes up to five tags per show. The channel name is always
+sent as the first tag, so every episode of a channel can be found by it. The dialog lists the
+most common genres across the show's tracks (from your library's published genres) with the
+number of tracks that carry each; the most common ones are selected to fill the remaining
+tags, and you can change the selection. **Cover art** takes a JPEG or PNG up to 10 MB. The
+tags and a copy of the image (`cover.jpg` or `cover.png`) are saved in the episode folder
+and its `episode.json`. For a show rendered locally you can still change both before
+**Upload to Mixcloud**. MixArc sends them only at upload: it does not edit a show that is
+already on Mixcloud.
 
 ## What's new
 
@@ -164,6 +266,21 @@ python main_app.py --genre "shoegaze" --tracks 30
 python tools/serve_web.py
 ```
 
+On Windows, run `powershell.exe -NoProfile -File tools\make_shortcut.ps1` from the checkout
+to add **MixArc** to the Start menu. If you use a custom Python environment, activate it
+first or pass its `python.exe` path with `-PythonExe`. Search for **MixArc**, right-click
+it, and choose **Pin to taskbar**. Clicking the icon starts the local server if needed
+and opens MixArc in your default browser.
+
+For phone access on a private network, set `MIXARC_LAN_ADDRESS` to the PC's private
+IPv4 address and `MIXARC_LAN_PASSWORD` to a dedicated password in the environment
+that starts MixArc. Open the LAN address on your phone and sign in as `mixarc` with
+that password. The same server keeps its desktop address at `127.0.0.1` for local
+use. With an explicit non-loopback `--host`, MixArc refuses to start unless
+`MIXARC_LAN_PASSWORD` is set, and then applies the password to all browser requests. Use
+HTTPS on a shared network. The environment variables are listed in
+[docs/CONFIG.md](docs/CONFIG.md) under "Environment variables".
+
 See [docs/GOLDEN_COMMANDS.md](docs/GOLDEN_COMMANDS.md) for the full command reference and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it all fits together.
 
@@ -172,6 +289,14 @@ See [docs/GOLDEN_COMMANDS.md](docs/GOLDEN_COMMANDS.md) for the full command refe
 Four independent axes control cohesion vs. discovery. Each can be set in the GUI or via CLI
 flags. `cohesion_mode` drives the beam search itself; the other three shape what's allowed into
 the candidate pool before the beam ever runs.
+
+### Playlists from a named genre (`--genre`)
+
+**Sonic character** learns what distinguishes the named genre from nearby styles in your library.
+It favors artists with releases in the genre and admits only strong sound matches from outside
+that group. The playlist can be shorter when the library has too few eligible artists.
+Choose **Related genres** in the browser or pass `--genre-strategy related` to use the
+taxonomy-neighbor pool.
 
 ### Cohesion mode (`--cohesion-mode`)
 Overall beam tightness — how strictly the bridge search holds to a coherent path.
@@ -246,6 +371,18 @@ transition and a genre arc routed across the taxonomy graph. Multi-track seed li
 all of them in sequence. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full pier-bridge
 walkthrough.
 
+**Seed locks.** With two or more seeds, each seed row has **First** and **Last** buttons. A
+seed set to First opens the playlist and one set to Last closes it; the other seeds are placed
+where they flow best. MixArc says so when a lock cannot be honored (for example, two seeds asked
+for the same slot).
+
+**Genre lean.** In Seeds mode, **genre lean** lists the genres of your staged seeds, most common
+first, with the number of seeds that carry each. Pick up to three to nudge the tracks between your
+seeds toward them: ambient for an ambient show whose seeds are also tagged spiritual jazz, say. It
+is a lean, not a filter. Your seeds stay exactly as chosen, tracks that fit the sound can still
+appear without carrying the tag, and transitions are held to the same standard as an unsteered
+playlist. The selection resets when a chosen genre is no longer among the seeds.
+
 ## Project structure
 
 ```
@@ -261,7 +398,7 @@ walkthrough.
 │   │   ├── tag_steering.py      # Artist-mode soft genre lean
 │   │   ├── genre_idf.py         # IDF computation for genre weighting
 │   │   └── mode_presets.py      # Cohesion/genre/sonic/pace mode presets
-│   ├── analyze/                 # MuQ extraction runner + resumable shard build
+│   ├── analyze/                 # MuQ extraction runner + intro/outro scan
 │   ├── features/                # Audio feature extraction + artifact resolution
 │   ├── genre/                   # Genre authority, taxonomy graph adapter, granularity
 │   ├── ai_genre_enrichment/     # Multisource enrichment (collection + adjudication)

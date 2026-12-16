@@ -148,3 +148,14 @@ def test_parse_artist_identity_config_keeps_defaults_for_empty_lists():
     defaults = ArtistIdentityConfig()
     parsed = parse_artist_identity_config({"enabled": True, "split_delimiters": []})
     assert parsed.split_delimiters == defaults.split_delimiters
+
+
+def test_overall_artist_count_matches_structured_metrics(caplog):
+    from src.playlist.reporter import print_playlist_report
+
+    with caplog.at_level(logging.INFO):
+        print_playlist_report(
+            tracks=_tracks("Peach Kelli Pop", "peach kelli pop"),
+            last_ds_report={"metrics": {"distinct_artists": 1}},
+        )
+    assert "Unique artists: 1" in caplog.text

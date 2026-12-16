@@ -61,6 +61,11 @@ jobs:
         # integration tests need a real artifact + DB; not wired for CI.
         run: |
           pytest --ignore=tests/integration -ra --cov=src --cov-report=term --cov-report=xml
+      - name: Web API tests against the fake worker
+        # Integration tests marked `fake_worker` drive create_app() with
+        # tests/fixtures/fake_worker.py and need no library, artifact or real
+        # config. (The rest of tests/integration needs live data and stays local.)
+        run: pytest tests/integration -m fake_worker -ra
       - name: Upload coverage XML
         if: always()
         uses: actions/upload-artifact@v4
@@ -68,6 +73,29 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           if-no-files-found: warn
+
+  frontend:
+    name: Frontend (eslint + tsc + vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend deps
+        run: npm ci
+      - name: ESLint
+        run: npm run lint
+      - name: Type-check
+        run: npx tsc -b --noEmit
+      - name: Unit tests (vitest)
+        run: npm test
 
   build:
     name: Build wheel (packaging smoke)

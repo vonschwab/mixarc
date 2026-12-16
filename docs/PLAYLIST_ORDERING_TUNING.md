@@ -70,7 +70,7 @@ rhythm/timbre/harmony towers and the MERT/tower-variant switch entirely — soni
 runs on one contrastive **MuQ** embedding (`OpenMuQ/MuQ-MuLan-large`, 512-d, `center_l2`
 post-processed). `tower_weights` and `transition_weights` are gone from `config.example.yaml`,
 and the runtime call site hardcodes the diagnostic field to `None`
-(`src/playlist/pipeline/core.py:1242`, kept only for downstream consumers that still read the
+(`src/playlist/pipeline/core.py`, kept only for downstream consumers that still read the
 key). There's no rhythm/timbre/harmony split left to reweight, so the beam and the reporter score
 plain cosine in the same MuQ space by construction — not because two config blocks happen to
 match. If an old `config.yaml` still sets `tower_weights` / `transition_weights`, they're inert
@@ -101,8 +101,8 @@ reseat walkthrough. This section is the knob-by-knob tuning reference.
 `None`) is the plain global override — set it to force one width regardless of `sonic_mode`, the
 same "tuning escape hatch" pattern as every other per-mode knob in this codebase. Left `None` (the
 default), the active `sonic_mode` resolves a width via the per-mode fields below
-(`src/playlist/pier_bridge/config.py:415-419`, `resolve_corridor_width_percentile` in
-`corridor.py:293`):
+(`src/playlist/pier_bridge/config.py`, `resolve_corridor_width_percentile` in
+`corridor.py`):
 
 | Config key | Default | `sonic_mode` | Effect of raising it |
 |---|---|---|---|
@@ -161,20 +161,24 @@ corridor path, expect the same: either build a fixture with enough rows for perc
 meaningful, or override `corridor_width_percentile=0.0` explicitly rather than relying on a
 per-mode default.
 
-**Retired keys.** Corridor's Task 8 flip retired 24 warning conditions (`pooling`,
+**Retired keys** (the full current set is in [`CONFIG.md`](CONFIG.md) "Retired keys"). Corridor's Task 8 flip retired 24 warning conditions (`pooling`,
 `collapse_segment_pool_by_artist`, the 14-key legacy `infeasible_handling.*` relaxation ladder, the
 6-key `dj_bridging.pooling.*` KNN-union family + its `strategy: dj_union` value, and Artist mode's
 `per_cluster_candidate_pool_size`/`pool_balance_mode`) — every one now fires a loud startup warning
-via `_warn_retired_keys` rather than silently no-op-ing. Full list + rationale per key:
-`docs/CONFIG.md` (struck-through rows) and `.superpowers/sdd/p1-task-8-report.md` §4; don't
-re-derive it from scratch, it's already enumerated there.
+via `_warn_retired_keys` rather than silently no-op-ing. Later retirements follow the same
+pattern: `pier_bridge.segment_pool_strategy` (the selector between the deleted pool builders),
+`scoring.gamma` (the artist-diversity levels; **One Each**, **Artist gap** and
+`max_artist_fraction` are the live diversity controls, and the GUI's Spread selector and
+Diversity dropdown are gone), `multi_artist.alternation_bonus`, and the legacy `playlists.*`
+blocks. The authoritative list is the `_RETIRED_*` tables in `src/playlist_gui/worker.py`; the
+per-key rationale is also in `docs/CONFIG.md`.
 
 ---
 
 ## Pier quality: support-aware demotion + arc-aware terminal ordering (Phase 2 Task 3, 2026-07)
 
 Artist-mode medoid pier selection (`docs/TECHNICAL_PLAYLIST_GENERATION_FLOW.md` §3.1/3.3). Two
-mechanisms, both gated on `ArtistStyleConfig` fields (`src/playlist/artist_style.py:124–136`):
+mechanisms, both gated on `ArtistStyleConfig` fields (`src/playlist/artist_style.py`):
 
 ```yaml
 playlists:
@@ -205,7 +209,7 @@ different cause.
 `support_by_index` is checked against both terminal seats (opening/closing position); if seated
 there, every alternate `order_clusters(start=...)` walk over the same pier set is tried until one
 seats it in the interior instead (`reorder_avoiding_low_support_terminal`,
-`artist_style.py:1184`). Pure tie-break — never invents a topology, never fails, no-op with `<3`
+`artist_style.py`). Pure tie-break — never invents a topology, never fails, no-op with `<3`
 piers or when the sonic layout genuinely has no alternate walk. **Known trade-off (Alex G/open,
 disclosed in `.superpowers/sdd/p2-task-3-report.md`):** moving the true worst pier off a terminal
 seat can force an OTHER, better-but-imperfect pier into that seat instead — its realized terminal
@@ -269,7 +273,8 @@ playlists:
       local_sonic_edge_penalty_scale: 2.0
 ```
 
-Dataclass default: `enabled: False`, `mode: legacy`. Not set in `config.example.yaml`.
+Dataclass default: `enabled: False`, `mode: legacy`. `config.example.yaml` ships it on in `legacy`
+mode (`threshold: 0.2`, `strength: 0.5`); `scaled` mode and `scale` are not set there.
 
 **Tuning:**
 - `threshold: 0.15` flags edges with raw sonic cosine below 0.15 (sonically anti-correlated or
@@ -306,6 +311,103 @@ rather than changing what the beam optimizes for, and is the shipped default lev
 symptom.
 
 ---
+
+## Knob 3b: Transition scoring (`pier_bridge.transition_scoring`)
+
+Every handoff's `T` blends two signals, each passed through its own sigmoid:
+
+- **outro -> intro**: cosine between the last 10 s of the outgoing track and the first 10 s of the
+  incoming one (the MuQ endpoint scan). Realistic candidates sit around 0.25, so this term uses
+  the endpoint sigmoid (`endpoint_calib_center` 0.20, `endpoint_calib_scale` 0.10).
+- **middle of track**: cosine between the whole-track vectors (the middle and whole vectors are the
+  same matrix in the MuQ artifact). Realistic candidates sit around 0.56; this term keeps the
+  per-variant sigmoid (0.594 / 0.092).
+
+`T = endpoint_weight * sigma_endpoint(outro->intro) + (1 - endpoint_weight) * sigma_middle(middle)`
+
+```yaml
+playlists:
+  ds_pipeline:
+    pier_bridge:
+      transition_scoring:
+        endpoint_weight: 0.20        # live default since 2026-12-15
+        endpoint_calib_center: 0.20
+        endpoint_calib_scale: 0.10
+```
+
+**Why 0.20.** The rollout scored the endpoint term at 70% on the *middle* sigmoid. That made it
+near-zero for ~60% of candidates, pulled the playlist mean `T` from ~0.85 to ~0.58, and left the
+relative tail-DP / repair triggers stuck on their 0.30 absolute floor. Blind listening
+(2026-12-15): 34 handoff clips showed the endpoint cosine does track seam quality, but the blind
+whole-playlist comparison ranked the 70% order clearly worst and the middle-only order best.
+Evidence and scripts: `test-results/muq-weight-study/`.
+
+**Tuning recipe.**
+
+| Symptom | Change |
+|---|---|
+| Seams feel abrupt (outro and next intro don't match) | raise `endpoint_weight` to 0.35, then 0.50 |
+| Neighbouring songs feel unrelated as whole songs | lower `endpoint_weight` (0.0 = middle only) |
+| Roll back to the rollout scoring | `endpoint_weight: 0.70`, `endpoint_calib_center: 0.594`, `endpoint_calib_scale: 0.092` |
+
+Seed ordering and tag-anchor placement are not affected by this knob: they compare piers by
+whole-track cosine only, because piers are never adjacent in the playlist.
+
+Check the `Transition scoring:` INFO line at the top of a generation log to confirm what is in
+effect. Tracks with no intro/outro scan keep their whole-track vector in both slots; any handoff
+touching one is scored on the middle only (`endpoint_scored: false` in the edge record), and the
+log reports how many tracks that applies to. Each generation also logs
+`Transition scoring: N of M handoffs scored on outro->intro`, stores the count in
+`playlist.endpoint_scoring` of the playlist stats, and attaches a listener-facing warning when at
+least 10% of its handoffs fell back or the scan file is unusable. `python tools/doctor.py` reports
+the library's scan coverage (`muq_endpoints`: pass at 99% scanned or more, warn from 90% to 99% or
+when no scan exists, fail below 90% or when the file is unusable). Invalid or unknown keys raise at
+generation start.
+
+## Seed locks (seeds mode)
+
+In seeds mode each seed can be pinned with the **First** or **Last** button (request field
+`seed_positions`: `{seed track id: position}`, `0` first, `-1` last; code in
+`pier_bridge/seed_locks.py` and `pier_bridge/seeds.py`). Locked seeds hold their slot among the
+ordered seeds; the unlocked seeds are placed for the best flow under the same objective as an
+unlocked run (whole-track similarity, sum of pair scores, or the weakest link when roam corridors
+are on). Bridge tracks, mini-pier waypoints and tag anchors only ever sit between seeds, so a seed
+locked first is track 1 and a seed locked last is the final track. A lock that cannot be honored
+is dropped with a WARNING in the log and a notice in the playlist's warnings; a lock the finished
+playlist fails to honor is logged as an error and shown the same way. There is no config key; [`CONFIG.md`](CONFIG.md) lists the request fields.
+
+## Knob 3c: Instrumental lean (`pier_bridge.instrumental_penalty_weight`)
+
+The GUI's **Instrumental** checkbox sets `pier_bridge.instrumental_enabled`. With it on, each
+candidate's stored voice probability (the isolated instrumental sidecar) is multiplied by
+`instrumental_penalty_weight` (shipped 1.5) and subtracted from its score, in the candidate pool and
+in the beam. It is a preference, not a filter: with mostly sung seeds about half the added tracks
+still carry vocals. Measured over 11 seed sets of 30 tracks, the share of added tracks with a voice
+probability above 0.5 was 45% with the checkbox off and 28% at 1.5, with transitions about the same
+on average.
+
+Genre mode's short playlist (used when a genre has too few artists for a normal one) skips the pool
+and the beam, so it applies the same penalty when it picks each artist's track and ranks the artists.
+
+A track with no stored voice probability counts as the library mean, so it is neither favored nor
+punished. If the checkbox is on but cannot act (weight 0, or no voice data at all), the log carries
+a WARNING and the run's receipt says Instrumental was not applied. The probabilities are weakest on
+processed or quiet vocals and on tracks titled "(Instrumental)".
+
+## Same-artist gap and the long-track penalty
+
+**Artist gap** (`ds_pipeline.constraints.min_gap`, set by the GUI's Artist gap control). The beam enforces `min_gap`
+between positions of the same artist identity. Backward, it carries the last `min_gap` tracks of
+the playlist built so far into the next segment. Forward, an upcoming pier or mini-pier waypoint
+whose position lies within `min_gap` of the segment's **last interior slot** (the interior track
+closest to it) bans that pier's artist from the segment's interior. The distance is measured from
+that last slot, not from the segment's start pier.
+
+**Long-track penalty** (`candidate_pool.duration_penalty_enabled`, `duration_penalty_weight`
+0.60, `duration_cutoff_multiplier` 2.5). Candidates longer than the seeds' median duration are
+demoted in the pool and in the beam, and anything above the cutoff multiple is excluded. It acts in
+every run, including runs that exclude tracks (recency, radio rotation, blacklist): the bundle
+slice keeps track durations.
 
 ## Knob 4: The weak-edge recovery cascade (edge repair · tail-DP · edge-delete)
 
@@ -368,10 +470,11 @@ know about that intent) — the true "fully legacy, anti-alignment-only" rollbac
   edge (e.g. a rough pier on-ramp at T ≈ 0.46) gets no fixer attention. If your worst edges cluster
   in this band, the deliberate levers are raising the floors or making them percentile-relative to
   the run — a policy choice, not a bug.
-- **Edge-repair vs reporter T can disagree.** Edge-repair has been seen flagging edges the final
-  reporter scores as healthy (T ≈ 0.66–0.79 against a 0.30 floor). Until that's root-caused, don't
-  retune the floors against reporter numbers, and treat a `WARNING: T-mismatch edge` as a reason to
-  distrust that run's quality metrics.
+- **Check score agreement before tuning.** The 2026-11-01 Steinbrink investigation reproduced
+  generation centering over a filtered bundle while reporting centered the full artifact
+  (one repaired edge scored 0.205 versus 0.199). Both paths now retain the full artifact's
+  centering reference and use the effective segment weights. A `WARNING: T-mismatch edge`
+  still requires investigation; other historical mismatch cases have not all been replayed.
 - **90 s ceiling can be breached** on large multi-seed runs (e.g. 10-seed / 50-track), since the
   shipped `generation_budget_s: 0` disables the time cap and the cascade adds work (see Knob 10).
 
@@ -406,7 +509,7 @@ moving target inside the pier-bridge beam.
 | `strict` | 0.30 / 0.40 | 0.30 / 0.40 | 0.50 | Tight tempo fidelity — slow/meditative seeds |
 | `narrow` | 0.50 / 0.60 | 0.50 / 0.60 | 0.40 | Moderate anchoring |
 | `dynamic` | 0.75 / 0.85 | 0.75 / 0.85 | 0.30 | Gentle — catches double-time, allows drift (default) |
-| `off` | ∞ / ∞ | ∞ / ∞ | 0.0 | No pace gate — rhythm still influences via the sonic embedding |
+| `off` | ∞ / ∞ | ∞ / ∞ | 0.0 | No pace gate — tempo and onset rate are not considered |
 
 Bands are **soft penalties, not hard gates** (`bpm_bridge_soft_penalty_strength` /
 `onset_bridge_soft_penalty_strength` > 0) — a hard gate on an outlier pier (e.g. a near-silent
@@ -437,7 +540,7 @@ makes segments infeasible, drop to `narrow` or `dynamic`.
 table above, plus `bpm_trust_min_onset_rate`, the soft-penalty strengths, the energy-arc fields, and
 `pace_rescue_k_energy`, previously could NOT be overridden from `config.yaml` — `resolve_pace_mode`
 was called with no `overrides` param, a dead outlet regardless of what the config said. Fixed via
-`_resolve_pace_overrides` (`src/playlist/pipeline/core.py:246`; see
+`_resolve_pace_overrides` (`src/playlist/pipeline/core.py`; see
 `docs/TECHNICAL_PLAYLIST_GENERATION_FLOW.md` §4.4 for the mechanism). To override one field for the
 active `pace_mode` without redefining the whole preset:
 
@@ -480,7 +583,7 @@ for one run) to activate those per-mode values.
 | Mode      | threshold | strength | Role                                    |
 |-----------|-----------|----------|------------------------------------------|
 | strict    | 0.82      | 0.40     | Hard enforcement of local continuity     |
-| narrow    | 0.78      | 0.30     | Suppress single-track detours            |
+| narrow    | 0.70      | 0.30     | Suppress single-track detours            |
 | dynamic   | 0.73      | 0.15     | Light continuity nudge                   |
 | discover  | 0.20      | 0.10     | Safety net only — allow variety          |
 | off       | 0.20      | 0.10     | Safety net only — allow variety          |
@@ -528,7 +631,7 @@ filtering out everything else.
 forgets. The artist-mode generate screen shows up to 3 chips drawn from the seed artist's *own*
 published genres (`GET /api/genres/for_artist` → `src/genre/authority.py::resolved_genres_for_artist`
 — excludes `inferred_family` hub genres, top-12 by weight). Selected chips travel as
-`steering_tags` on the request → `policy.derive_runtime_config` (`src/playlist_gui/policy.py:325-334`,
+`steering_tags` on the request → `policy.derive_runtime_config` (`src/playlist_gui/policy.py`,
 capped at 3, **web-only** like the other policy-owned knobs — there's no CLI flag) →
 `playlists.ds_pipeline.pier_bridge.tag_steering_tags` override.
 
@@ -548,13 +651,13 @@ playlists:
 
 - **Pool lever** (`tag_steering_pool_blend`, shipped `0.5`): blends the tag target into the
   dense genre-admission centroid used for candidate-pool admission
-  (`candidate_pool.py:922-933`) — `(1-blend) * seed_centroid + blend * tag_target`, re-normalized.
+  (`candidate_pool.py`) — `(1-blend) * seed_centroid + blend * tag_target`, re-normalized.
   Selecting tags **forces `genre_admission_aggregate=centroid`** even if the config asked for
-  `per_seed` (`candidate_pool.py:882-884`, logged), since the blend only makes sense against a
+  `per_seed` (`candidate_pool.py`, logged), since the blend only makes sense against a
   single centroid.
 - **Pier lever** (`tag_steering_pier_weight`, shipped `0.3`): adds an on-tag affinity bonus to
-  each candidate's medoid score during artist-style pier clustering (`artist_style.py:923-939`,
-  wired from config as `medoid_tag_weight` at `playlist_generator.py:1759-1761`). This lever is
+  each candidate's medoid score during artist-style pier clustering (`artist_style.py`,
+  wired from config as `medoid_tag_weight` at `playlist_generator.py`). This lever is
   active in the shipped template — `artist_style.enabled` ships `true` in `config.example.yaml`,
   so the medoid-clustering code path it lives in runs by default for style-aware artist
   playlists.
@@ -568,9 +671,9 @@ playlists:
   Same for tags that don't map to the vocabulary (per-tag WARNING) or that all map but net to a
   zero-norm target.
 
-**Status:** pool + pier levers are shipped and live behind the GUI chips (`config.example.yaml`
-lines ~292-295). A designed-but-not-built third lever — a beam-stage (per-edge) tag bonus — does
-not exist yet; don't look for a `tag_steering_beam_weight` key. Tests:
+**Status:** pool + pier levers are shipped and live behind the GUI chips (`tag_steering_pool_blend`,
+`tag_steering_pier_weight` in `config.example.yaml`). The beam-stage (per-edge) tag bonus exists as `tag_steering_sonic_beam_weight`,
+off in artist mode; Seed mode runs its own gentle default (Knob 6d). Tests:
 `test_tag_steering*`, `test_authority_artist_genres`.
 
 ---
@@ -655,6 +758,57 @@ two related failure modes — cross-seed convergence and within-bridge sag — a
 target it, in the order you should reach for them. See `ARCHITECTURE.md` §"Anti-sag scoring
 (collapse prevention)" for the map and `DESIGN_RATIONALE.md` for the evidence (including the
 density-floor approach that was tried and abandoned).
+
+## Knob 6d: Seed-mode genre lean
+
+**What it is.** In Seed mode the **genre lean** popover lists the staged seeds' genres, most
+common first (`POST /api/genres/for_tracks`), and up to three can be chosen. The seeds are the
+user's own tracks, so unlike artist mode the tag cannot pick or add piers. Bridges follow the
+genre arc between their two piers, which means that with tag-blind piers the bridges only turn
+toward the tag where both ends already carry it. Two soft levers do the nudging:
+
+```yaml
+playlists:
+  ds_pipeline:
+    pier_bridge:
+      tag_steering_waypoint_top_fraction: 0.25
+      tag_steering_seed_beam_weight: 0.5
+      tag_steering_seed_worst_edge_band: 0.05
+```
+
+1. **Waypoint lean** (`tag_steering_waypoint_top_fraction`). A generated waypoint (Knob 9) is
+   normally the least-central candidate among those smooth enough to sit between its two piers.
+   When steering, that pick is made among only the most tag-like fraction of the same smooth
+   candidates, ranked by the combined tag affinity (genre-dense + centered sonic prototype). The
+   smoothness floor does not move, it ranks rather than tests membership (a track that fits the
+   tag's sound can win without carrying it), and it is relative to what actually sits between the
+   two piers. `1.0` = tag-blind waypoints.
+2. **Beam nudge** (`tag_steering_seed_beam_weight` / `tag_steering_seed_worst_edge_band`). The
+   existing beam tag term, on at a gentle weight in Seed mode only. It is what leans the bridges
+   when the seeds are dense enough that no waypoint is inserted. The band bounds how much of a
+   segment's worst edge the bonus may cost.
+
+**Why it is a nudge.** Genre tags are album-level and fuzzy: tagged bands have off-genre songs
+and untagged bands have songs that fit. Neither lever filters or caps anything; unsteered runs are
+byte-identical.
+
+**Measured (2026-12-15, one each + strong gap, read from the generation logs).** Five mixed indie
+seeds / 30 tracks leaning *slowcore*: bridges carrying the tag 6 of 26 → 12 of 25, raw sonic worst
+edge 0.660 → 0.639. Six ambient seeds / 20 tracks leaning *ambient* (no waypoints inserted): 12 of
+14 → 13 of 14, the one spiritual-jazz bridge replaced by an ambient one, worst edge 0.673 → 0.717.
+Two playlists, not a sweep.
+
+**How to tune.** Too weak: lower `tag_steering_waypoint_top_fraction` (0.1 gave 16 of 25 on the
+slowcore case) before raising the beam weight. Too strong: raise the fraction toward 1.0, or set
+the beam weight to 0. Read the `Tag steering waypoints:` and `Tag steering beam term:` log lines
+to see which lever acted; a run with `waypoints=0` is leaning on the beam nudge alone.
+
+**Genre list.** The chips come from `authority.genre_track_counts`, which reads the genres a
+release is *named* with (`authority.named_genre_clause`): the observed layers plus umbrella genres
+such as "ambient" that publish files under `inferred_family`. Hub families ("rock", "electronic")
+are left out.
+
+---
 
 ### Knob 7: Variable bridge length
 
@@ -758,15 +912,14 @@ with how many segments actually split. It composes with Knob 8 rather than repla
 center still scores every candidate; mini-piers just adds structure the scoring alone can't
 enforce.
 
-### Roam corridors — live-only, advanced
+### Roam corridors
 
 Roam corridors (on-manifold kNN geodesic routing + minimax worst-edge ordering,
-`playlists.ds_pipeline.pier_bridge.roam.*`) are a real, tested lever that is **live in the local
-`config.yaml` but not in `config.example.yaml`** — genuinely advanced/opt-in, outside the
-validated default bundle. Copy the relevant block from `config.yaml`'s comments if you want to try
-it, and expect to tune `roam.width_sonic` / `genre_pair_floor` per library. (Edge repair, which an
-earlier version of this note lumped in here, is part of the weak-edge recovery cascade in Knob 4
-above — its absence from `config.example` is a template gap to fix, not an intentional exclusion.)
+`playlists.ds_pipeline.pier_bridge.roam.*`) ship on in `config.example.yaml` (`enabled: true`,
+`width_sonic: 1.0`, `worst_edge_minimax: true`). `width_sonic` is how far a track may stray from
+the strongest-link path between a segment's piers before it is penalized (0 hugs the path, larger
+is wider); expect to tune it per library. `enabled: false` removes the
+corridor penalty. Edge repair belongs to the weak-edge recovery cascade in Knob 4 above.
 
 ---
 
@@ -1131,11 +1284,11 @@ Two gotchas worth restating here (full detail in `ARCHITECTURE.md`):
 - **Only the web GUI goes through the policy layer** (`src/playlist_gui/policy.py`). The CLI
   sets mode strings directly. A test/harness that bypasses policy will see modes as inert — the
   `playlist-testing` skill's harness routes through policy for exactly this reason.
-- **Beam width is global, not per-mode**: `initial_beam_width` / `max_beam_width` (shipped
-  default 20/100; `config.example.yaml` doesn't override the dataclass), doubling toward the cap
-  on infeasibility, regardless of `cohesion_mode`. Raising both (e.g. to 40/200) widens the
-  search at a roughly linear cost in generation time — a reasonable knob to reach for if
-  infeasibility retries are common on your library, independent of any mode setting.
+- **Beam width is global, not per-mode**: `initial_beam_width` / `max_beam_width` (dataclass
+  default 20/100; `config.example.yaml` ships 40/200), doubling toward the cap on infeasibility,
+  regardless of `cohesion_mode`. Widening both searches more at a roughly linear cost in
+  generation time — a reasonable knob to reach for if infeasibility retries are common on your
+  library, independent of any mode setting.
 
 ---
 

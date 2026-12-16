@@ -3,23 +3,36 @@ Last.FM API Client - Fetches listening history and user data
 """
 import requests
 from typing import List, Dict, Any, Optional
-from datetime import datetime, timedelta
 import logging
+import math
 import time
 import sqlite3
 import json
+from contextvars import ContextVar
+from contextlib import closing
+from pathlib import Path
 from .rate_limiter import RateLimiter
 from src.config_loader import resolve_database_path
+from src.cancellation import raise_if_cancelled
+from src.lastfm_history import (
+    fetch_recent_window, keep_history_resume, merge_recent_tracks,
+    parse_recent_page, refresh_history_in_background, take_history_resume,
+)
 
 logger = logging.getLogger(__name__)
+_history_deadline: ContextVar[Optional[float]] = ContextVar("lastfm_history_deadline", default=None)
 
 
 class LastFMClient:
     """Client for interacting with Last.FM API"""
 
-    BASE_URL = "http://ws.audioscrobbler.com/2.0/"
+    BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 
-    def __init__(self, api_key: str, username: str, db_path: Optional[str] = None):
+    def __init__(
+        self, api_key: str, username: str, db_path: Optional[str] = None,
+        *, history_refresh_budget_s: float = 5.0, history_cache_ttl_s: float = 60.0,
+        history_cache_path: Optional[str] = None, defer_history_refresh: bool = False,
+    ):
         """
         Initialize Last.FM client
 
@@ -33,12 +46,29 @@ class LastFMClient:
         self.api_key = api_key
         self.username = username
         self.db_path = db_path or resolve_database_path(None)
+        self.history_cache_path = history_cache_path or self.db_path
+        self.defer_history_refresh = defer_history_refresh
         self.session = requests.Session()
+        self.history_refresh_budget_s = float(history_refresh_budget_s)
+        self.history_cache_ttl_s = float(history_cache_ttl_s)
 
         # Rate limiter for Last.FM API (5 requests per second max per Last.FM ToS)
         self.rate_limiter = RateLimiter(calls_per_second=5.0)
 
         logger.info(f"Initialized Last.FM client for user: {username}")
+
+    def _history_budget_expired(self) -> bool:
+        deadline = _history_deadline.get()
+        return deadline is not None and time.monotonic() >= deadline
+
+    def _retry_wait(self, seconds: float) -> bool:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            raise_if_cancelled()
+            if self._history_budget_expired():
+                return False
+            time.sleep(min(0.1, max(0.0, until - time.monotonic())))
+        return not self._history_budget_expired()
 
     def _make_request(self, method: str, params: Dict[str, Any]) -> Optional[Dict]:
         """
@@ -64,9 +94,21 @@ class LastFMClient:
         initial_delay = 1.0
 
         for attempt in range(max_retries):
+            raise_if_cancelled()
+            if self._history_budget_expired():
+                return None
             self.rate_limiter.wait()  # Enforce rate limit
             try:
-                response = self.session.get(self.BASE_URL, params=request_params, timeout=10)
+                deadline = _history_deadline.get()
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return None
+                timeout = 10 if remaining is None else min(10, max(0.001, remaining / 2))
+                response = self.session.get(self.BASE_URL, params=request_params, timeout=timeout)
+                raise_if_cancelled()
+                if 400 <= response.status_code < 500 and response.status_code != 429:
+                    logger.error("Last.FM API returned HTTP %d; not retrying a permanent request error", response.status_code)
+                    return None
 
                 # Special handling for 500+ errors
                 if response.status_code >= 500:
@@ -76,7 +118,8 @@ class LastFMClient:
                             f"Last.FM returned {response.status_code} (attempt {attempt + 1}/{max_retries}), "
                             f"retrying in {delay:.1f}s for page {params.get('page', 'N/A')}"
                         )
-                        time.sleep(delay)
+                        if not self._retry_wait(delay):
+                            return None
                         continue
                     else:
                         logger.error(f"Last.FM API returned {response.status_code} after {max_retries} retries (page {params.get('page', 'N/A')})")
@@ -85,11 +128,12 @@ class LastFMClient:
                 response.raise_for_status()
                 return response.json()
 
-            except requests.exceptions.Timeout as e:
+            except requests.exceptions.Timeout:
                 if attempt < max_retries - 1:
                     delay = initial_delay * (2 ** attempt)
                     logger.warning(f"Last.FM request timeout (attempt {attempt + 1}/{max_retries}), retrying in {delay:.1f}s")
-                    time.sleep(delay)
+                    if not self._retry_wait(delay):
+                        return None
                     continue
                 else:
                     logger.error(f"Last.FM request timeout after {max_retries} retries")
@@ -98,272 +142,159 @@ class LastFMClient:
             except requests.exceptions.RequestException as e:
                 if attempt < max_retries - 1:
                     delay = initial_delay * (2 ** attempt)
-                    logger.warning(f"Last.FM API request failed (attempt {attempt + 1}/{max_retries}), retrying in {delay:.1f}s: {e}")
-                    time.sleep(delay)
+                    logger.warning("Last.FM API request failed (%s, attempt %d/%d); retrying in %.1fs", type(e).__name__, attempt + 1, max_retries, delay)
+                    if not self._retry_wait(delay):
+                        return None
                     continue
                 else:
-                    logger.error(f"Last.FM API request failed after {max_retries} retries: {e}")
+                    logger.error("Last.FM API request failed after %d retries (%s)", max_retries, type(e).__name__)
                     return None
 
         return None
 
     def _load_cache(self, days: int) -> Optional[List[Dict[str, Any]]]:
-        """Load cached recent tracks if within the requested window."""
+        """Prefer the history sidecar, with read-only fallback to the legacy cache."""
+        for path in dict.fromkeys((self.history_cache_path, self.db_path)):
+            tracks = self._load_cache_from(path, days)
+            if tracks is not None:
+                return tracks
+        return None
+
+    def _load_cache_from(self, path: str, days: int) -> Optional[List[Dict[str, Any]]]:
         try:
-            conn = sqlite3.connect(self.db_path)
-            cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS lastfm_cache (
-                    username TEXT PRIMARY KEY,
-                    fetched_at INTEGER,
-                    days INTEGER,
-                    payload TEXT
-                )
-                """
-            )
-            cur.execute(
-                "SELECT fetched_at, days, payload FROM lastfm_cache WHERE username=?",
-                (self.username,),
-            )
-            row = cur.fetchone()
-            conn.close()
+            uri = Path(path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                row = conn.execute(
+                    "SELECT fetched_at, days, payload FROM lastfm_cache WHERE username=?",
+                    (self.username,),
+                ).fetchone()
             if not row:
                 return None
             fetched_at, cached_days, payload = row
-            # Use cache if it covers at least the requested window and is not older than that window
             age_seconds = time.time() - fetched_at
             if cached_days >= days and age_seconds <= days * 86400:
-                logger.info("Last.FM cache hit for %s (age=%.1f days, cached_days=%d)", self.username, age_seconds/86400, cached_days)
-                return json.loads(payload)
+                tracks = json.loads(payload)
+                if not isinstance(tracks, list) or any(
+                    not isinstance(t, dict) or int(t.get("timestamp", 0)) <= 0 for t in tracks
+                ):
+                    return None
+                self._cache_fetched_at = int(fetched_at)
+                logger.info("Last.FM cache hit (age=%.1f days, cached_days=%d)", age_seconds / 86400, cached_days)
+                return tracks
             return None
         except Exception:
+            logger.debug("Last.FM history cache unavailable", exc_info=True)
             return None
 
-    def _save_cache(self, days: int, tracks: List[Dict[str, Any]]) -> None:
-        """Persist recent tracks cache."""
+    def _save_cache(self, days: int, tracks: List[Dict[str, Any]], *, fetched_at: Optional[int] = None) -> None:
+        """Persist only a complete history window, retaining the legacy table format."""
         try:
-            conn = sqlite3.connect(self.db_path)
-            cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS lastfm_cache (
-                    username TEXT PRIMARY KEY,
-                    fetched_at INTEGER,
-                    days INTEGER,
-                    payload TEXT
-                )
-                """
-            )
-            cur.execute(
-                "REPLACE INTO lastfm_cache (username, fetched_at, days, payload) VALUES (?, ?, ?, ?)",
-                (self.username, int(time.time()), days, json.dumps(tracks)),
-            )
-            conn.commit()
-            conn.close()
+            with closing(sqlite3.connect(self.history_cache_path)) as conn:
+                with conn:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS lastfm_cache ("
+                        "username TEXT PRIMARY KEY, fetched_at INTEGER, days INTEGER, payload TEXT)"
+                    )
+                    conn.execute(
+                        "REPLACE INTO lastfm_cache (username, fetched_at, days, payload) VALUES (?, ?, ?, ?)",
+                        (self.username, int(time.time()) if fetched_at is None else int(fetched_at), days, json.dumps(tracks)),
+                    )
         except Exception:
             logger.debug("Failed to save Last.FM cache", exc_info=True)
 
-    def get_recent_tracks(self, days: int = 90, limit: int = 200, use_cache: bool = True) -> List[Dict[str, Any]]:
+    def get_recent_tracks(
+        self, days: int = 90, limit: int = 200, use_cache: bool = True,
+        *, refresh_budget_s: Optional[float] = None, cache_ttl_s: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read a bounded history window, retaining the checkpoint on partial fetches.
+
+        A fresh cache avoids network I/O. A stale cache gets a bounded refresh;
+        zero refresh budget explicitly selects the legacy unlimited policy.
+        ``history_status`` records freshness separately from playlist invariants.
         """
-        Get recent listening history (with parallel page fetching)
-
-        Args:
-            days: Number of days to look back
-            limit: Maximum tracks per page (Last.FM max is 200)
-
-        Returns:
-            List of track dictionaries with artist, title, album, timestamp
-        """
-        def _dedupe_and_sort(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-            seen = set()
-            unique = []
-            for t in tracks:
-                key = (
-                    (t.get('artist') or '').strip().lower(),
-                    (t.get('title') or '').strip().lower(),
-                    (t.get('album') or '').strip().lower(),
-                    t.get('timestamp') or 0,
+        if days <= 0 or not 1 <= limit <= 200:
+            raise ValueError("Last.FM history requires days > 0 and limit between 1 and 200")
+        refresh_budget_s = self.history_refresh_budget_s if refresh_budget_s is None else float(refresh_budget_s)
+        cache_ttl_s = self.history_cache_ttl_s if cache_ttl_s is None else float(cache_ttl_s)
+        if not math.isfinite(refresh_budget_s) or not math.isfinite(cache_ttl_s):
+            raise ValueError("Last.FM history budget and cache TTL must be finite")
+        raise_if_cancelled()
+        window_end = int(time.time())
+        window_start = window_end - int(days * 86400)
+        self._cache_fetched_at = 0
+        cached_raw = self._load_cache(days) if use_cache else None
+        cached = merge_recent_tracks(cached_raw or [], window_start, window_end)
+        fetched_at = self._cache_fetched_at if cached_raw is not None else 0
+        if use_cache and fetched_at and 0 <= window_end - fetched_at < max(0, cache_ttl_s):
+            self.history_status = {"source": "cache", "complete": True, "stale": False}
+            logger.info("Last.FM history: using fresh cache (%d tracks)", len(cached))
+            return cached
+        if use_cache and cached_raw is not None and self.defer_history_refresh:
+            def refresh() -> None:
+                client = LastFMClient(
+                    self.api_key, self.username, db_path=self.db_path,
+                    history_cache_path=self.history_cache_path,
+                    history_refresh_budget_s=refresh_budget_s, history_cache_ttl_s=cache_ttl_s,
                 )
-                if key in seen:
-                    continue
-                seen.add(key)
-                unique.append(t)
-            unique.sort(key=lambda x: x.get('timestamp', 0), reverse=True)
-            return unique
+                with client.session:
+                    client.get_recent_tracks(days=days, limit=limit)
 
-        def _fetch(from_timestamp: int) -> List[Dict[str, Any]]:
-            logger.info("Fetching Last.FM history since %s (days=%d)", datetime.utcfromtimestamp(from_timestamp).isoformat(), days)
-
-            # Fetch first page to get total page count
-            logger.debug("Fetching page 1/1")
-            first_page_data = self._make_request('user.getrecenttracks', {
-                'from': from_timestamp,
-                'limit': limit,
-                'page': 1,
-                'extended': 1
-            })
-
-            if not first_page_data or 'recenttracks' not in first_page_data:
-                logger.warning("No recent tracks data returned")
-                return []
-
-            tracks_data = first_page_data['recenttracks']
-            total_pages = int(tracks_data.get('@attr', {}).get('totalPages', 1))
-            logger.info(f"Total pages to fetch: {total_pages}")
-
-            # Parse first page
-            all_tracks = []
-            tracks = tracks_data.get('track', [])
-            if not isinstance(tracks, list):
-                tracks = [tracks]
-
-            for track in tracks:
-                if '@attr' in track and track['@attr'].get('nowplaying') == 'true':
-                    continue
-                parsed_track = self._parse_track(track)
-                if parsed_track:
-                    all_tracks.append(parsed_track)
-
-            # If only one page, return early
-            if total_pages == 1:
-                logger.info(f"Fetched {len(all_tracks)} tracks from Last.FM")
-                return all_tracks
-
-            # Fetch remaining pages sequentially (1 worker instead of parallel)
-            # This reduces rate limiting issues and is more reliable
-            remaining_pages = list(range(2, total_pages + 1))
-            failed_pages = []
-
-            logger.info(f"Fetching {len(remaining_pages)} remaining pages sequentially...")
-
-            for idx, page in enumerate(remaining_pages, 1):
-                try:
-                    page_tracks = self._fetch_page(from_timestamp, limit, page)
-                    if page_tracks:
-                        all_tracks.extend(page_tracks)
-                        if idx % 5 == 0 or idx == len(remaining_pages):  # Log progress every 5 pages
-                            logger.info(f"Progress: {idx + 1}/{total_pages} pages fetched ({len(all_tracks)} tracks so far)")
-                    else:
-                        # Empty result, might be a failed request
-                        logger.warning(f"Page {page} returned no data (will retry later)")
-                        failed_pages.append(page)
-                except Exception as e:
-                    logger.warning(f"Failed to fetch page {page}: {e} (will retry later)")
-                    failed_pages.append(page)
-
-            # Retry failed pages with longer delays
-            if failed_pages:
-                logger.info(f"Retrying {len(failed_pages)} failed pages with extended delays...")
-                successful_retries = 0
-                for i, page in enumerate(failed_pages, 1):
-                    try:
-                        # Longer delay for retries (5-10 seconds between attempts)
-                        time.sleep(5 + (i % 5))  # Variable delay: 5-10 seconds
-                        page_tracks = self._fetch_page(from_timestamp, limit, page)
-                        if page_tracks:
-                            all_tracks.extend(page_tracks)
-                            successful_retries += 1
-                            logger.info(f"Retry {i}/{len(failed_pages)}: Successfully fetched page {page} ({len(page_tracks)} tracks)")
-                        else:
-                            logger.warning(f"Retry {i}/{len(failed_pages)}: Page {page} still returned no data (skipping)")
-                    except Exception as e:
-                        logger.warning(f"Retry {i}/{len(failed_pages)}: Failed to fetch page {page}: {e} (skipping)")
-
-                logger.info(f"Retry complete: {successful_retries}/{len(failed_pages)} pages recovered")
-
-            # Sort by timestamp (newest first)
-            all_tracks.sort(key=lambda x: x.get('timestamp', 0), reverse=True)
-
-            # Log completion with statistics
-            expected_min = (total_pages - 1) * limit  # Approximate expected minimum
-            logger.info(f"Fetched {len(all_tracks)} total tracks from Last.FM ({len(all_tracks) / max(expected_min, 1) * 100:.1f}% of expected)")
-            return all_tracks
-
-        # Try cache first
-        cached_tracks = None
-        if use_cache:
-            cached_tracks = self._load_cache(days)
-            if cached_tracks is not None:
-                logger.info(
-                    "Last.FM cache hit for %s (days=%d, tracks=%d); checking for new scrobbles",
-                    self.username,
-                    days,
-                    len(cached_tracks),
-                )
-
-        if cached_tracks:
-            latest_ts = max((t.get('timestamp') or 0) for t in cached_tracks)
-            if latest_ts <= 0:
-                cached_tracks = None  # fallback to full fetch
-            else:
-                # Fetch only new scrobbles since latest cached, with 1-hour overlap
-                delta_from = max(0, latest_ts - 3600)
-                new_tracks = _fetch(delta_from)
-                if new_tracks:
-                    merged = _dedupe_and_sort(new_tracks + cached_tracks)
-                    if use_cache:
-                        self._save_cache(days, merged)
-                        logger.info(
-                            "Saved merged Last.FM history to cache for %s (days=%d, tracks=%d)",
-                            self.username,
-                            days,
-                            len(merged),
-                        )
-                    return merged
-                # No new tracks; return cached
-                logger.info("No new Last.FM scrobbles found; using cached history")
-                return _dedupe_and_sort(cached_tracks)
-
-        # No usable cache; fetch full window
-        window_start = int((datetime.now() - timedelta(days=days)).timestamp())
-        fresh_tracks = _fetch(window_start)
-        if use_cache:
-            self._save_cache(days, fresh_tracks)
-            logger.info(
-                "Saved Last.FM history to cache for %s (days=%d, tracks=%d)",
-                self.username,
-                days,
-                len(fresh_tracks),
+            refresh_history_in_background(
+                (self.history_cache_path, self.username), refresh
             )
-        return fresh_tracks
+            self.history_status = {"source": "cache_refreshing", "complete": False, "stale": True}
+            logger.info("Last.FM history refresh queued; using %d cached tracks", len(cached))
+            return cached
+        from_timestamp = window_start
+        if cached:
+            checkpoint = max(int(cached[0]["timestamp"]), fetched_at)
+            from_timestamp = max(window_start, min(window_end, checkpoint) - 3600)
+        deadline = None if refresh_budget_s <= 0 else time.monotonic() + refresh_budget_s
+        resume_key = (str(self.history_cache_path), self.username, days, limit, fetched_at,
+                      int(cached[0]["timestamp"]) if cached else 0)
+        resume = take_history_resume(resume_key) if use_cache else None
+        # A foreground refresh with no cache TTL or budget must cover the current window.
+        earliest_resume_end = window_end if cache_ttl_s <= 0 and deadline is None else window_start
+        if resume is not None and resume.end < earliest_resume_end:
+            resume = None
+        coverage_end = resume.end if resume is not None else window_end
+        token = _history_deadline.set(deadline)
+        try:
+            fresh, complete, pending = fetch_recent_window(self, from_timestamp, window_end, limit, resume=resume)
+        finally:
+            _history_deadline.reset(token)
+        if use_cache and pending is not None:
+            pending.tracks = [dict(t) for t in pending.tracks]
+            keep_history_resume(resume_key, pending)
+        merged = merge_recent_tracks(fresh + cached, window_start, window_end)
+        self.history_status = {
+            "source": "refresh" if complete else ("cache_partial" if cached else "partial"),
+            "complete": complete, "stale": not complete or window_end - coverage_end > max(0, cache_ttl_s),
+        }
+        if complete:
+            if use_cache:
+                self._save_cache(days, merged, fetched_at=coverage_end)
+            logger.info("Last.FM history refresh complete: %d tracks", len(merged))
+            if self.history_status["stale"]:
+                logger.warning("Last.FM history backfill completed through %d; a later refresh will catch up", coverage_end)
+        else:
+            logger.warning(
+                "Last.FM recency history incomplete or refresh budget exhausted; "
+                "using %d available tracks, preserving previous cache checkpoint",
+                len(merged),
+            )
+        return merged
 
-    def _fetch_page(self, from_timestamp: int, limit: int, page: int) -> List[Dict[str, Any]]:
-        """
-        Fetch a single page of recent tracks (for parallel execution)
-
-        Args:
-            from_timestamp: Unix timestamp to fetch from
-            limit: Tracks per page
-            page: Page number to fetch
-
-        Returns:
-            List of parsed tracks from this page
-        """
-        data = self._make_request('user.getrecenttracks', {
-            'from': from_timestamp,
-            'limit': limit,
-            'page': page,
-            'extended': 1
-        })
-
-        if not data or 'recenttracks' not in data:
-            return []
-
-        tracks_data = data['recenttracks']
-        tracks = tracks_data.get('track', [])
-        if not isinstance(tracks, list):
-            tracks = [tracks]
-
-        parsed_tracks = []
-        for track in tracks:
-            if '@attr' in track and track['@attr'].get('nowplaying') == 'true':
-                continue
-            parsed_track = self._parse_track(track)
-            if parsed_track:
-                parsed_tracks.append(parsed_track)
-
-        return parsed_tracks
+    def _fetch_page(
+        self, from_timestamp: int, limit: int, page: int,
+        *, to_timestamp: Optional[int] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        params = {"from": from_timestamp, "limit": limit, "page": page, "extended": 1}
+        if to_timestamp is not None:
+            params["to"] = to_timestamp
+        data = self._make_request('user.getrecenttracks', params)
+        parsed = parse_recent_page(data, self._parse_track)
+        return None if parsed is None else parsed[0]
 
     def _parse_track(self, track_data: Dict) -> Optional[Dict[str, Any]]:
         """

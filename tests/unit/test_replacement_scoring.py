@@ -154,3 +154,34 @@ def test_empty_pool_returns_empty():
         top_k=10,
     )
     assert result == []
+
+
+def _scored_slot(monkeypatch, edges):
+    """A slot between tracks 0 and 1 (current = 2) whose candidates have fixed (in, out) scores."""
+    from src.playlist import replacement
+
+    ctx = _ctx()
+    monkeypatch.setattr(
+        replacement, "_transition_quality",
+        lambda _ctx, *, prev_idx, cand_idx, next_idx: edges.get(int(cand_idx), (0.0, 0.0)),
+    )
+    return ctx, dict(prev_idx=0, next_idx=1, current_idx=2, playlist_indices=[0, 2, 1], mode="best")
+
+
+def test_best_mode_also_offers_the_smoothest_weaker_handoff(monkeypatch):
+    """Ranked by average alone, a one-sided track (0.25 / 0.95) buries a balanced one."""
+    edges = {4: (0.25, 0.95), 6: (0.25, 0.93), 8: (0.25, 0.91), 10: (0.46, 0.45)}
+    ctx, slot = _scored_slot(monkeypatch, edges)
+    result = find_replacement_candidates(ctx=ctx, top_k=2, **slot)
+    assert [c["index"] for c in result] == [4, 10]
+
+
+def test_is_allowed_filters_every_mode_and_backfills(monkeypatch):
+    from dataclasses import replace
+
+    edges = {4: (0.9, 0.9), 6: (0.8, 0.8), 8: (0.7, 0.7), 10: (0.6, 0.6)}
+    ctx, slot = _scored_slot(monkeypatch, edges)
+    ctx = replace(ctx, is_allowed=lambda idx: idx != 4)
+    for mode in SUPPORTED_MODES:
+        result = find_replacement_candidates(ctx=ctx, top_k=3, **{**slot, "mode": mode})
+        assert {c["index"] for c in result} == {6, 8, 10}, mode

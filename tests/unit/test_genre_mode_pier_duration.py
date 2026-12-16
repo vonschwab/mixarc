@@ -1,7 +1,6 @@
 """Genre-mode piers are algorithm-selected, so they must obey the configured
 duration window. User-supplied seeds (artist/seeds mode) remain exempt."""
 import numpy as np
-import pytest
 
 from src.playlist.genre_mode import filter_member_indices_by_duration
 

@@ -41,6 +41,7 @@ import tempfile
 import threading
 import traceback
 from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -182,7 +183,7 @@ _stdout_lock = threading.Lock()
 
 @dataclass
 class _LastGenerationCache:
-    """In-memory snapshot of the most recent generated playlist."""
+    """Inputs needed to score replacements for a generation."""
 
     playlist_id: Optional[str] = None
     db_path: Optional[str] = None
@@ -200,11 +201,18 @@ class _LastGenerationCache:
     candidate_pool_indices: Optional[np.ndarray] = None
     idf_weights: Optional[np.ndarray] = None
     transition_metric_context: Any = None
+    transition_options: Optional[dict[str, Any]] = None
+    track_id_to_index: Optional[dict[str, int]] = None
+    artifact_bundle: Any = None
     transition_floor: float = 0.20
     playlist_track_ids: Optional[List[str]] = None
+    # artist_cap / min_gap / artist_identity_cfg this generation ran with.
+    artist_rules: Optional[dict[str, Any]] = None
 
 
 _LAST_GENERATION_CACHE = _LastGenerationCache()
+_REPLACEMENT_JOBS: OrderedDict[str, _LastGenerationCache] = OrderedDict()
+_REPLACEMENT_CONTEXT: Optional[tuple[_LastGenerationCache, Any]] = None
 
 
 def set_cancellation_token(token: Optional[CancellationToken]) -> None:
@@ -410,8 +418,11 @@ def setup_worker_logging():
     # Add our NDJSON handler
     handler = WorkerLogHandler()
     handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(message)s"))
+    from src.logging_utils import CredentialRedactingFormatter, quiet_http_logging
+
+    handler.setFormatter(CredentialRedactingFormatter("%(message)s"))
     root.addHandler(handler)
+    quiet_http_logging()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -537,23 +548,59 @@ _RETIRED_MULTI_ARTIST_KEYS = {
     "alternation_bonus": "order_with_alternation forces the maximum achievable alternation now (forced-interleaving rewrite, 2026-07-30); alternation is a hard constraint, not a scored bonus, so there is no weight left to tune",
 }
 
+# Settings whose last reader was deleted (or that never had one): the legacy
+# pre-DS engine, the similarity/limits/dynamic_mode/duration_match blocks of
+# the old similar-tracks path, the diversity "gamma" levels, the hybrid
+# embedding's PCA sizes, the segment-pool strategy selector, and logging.level
+# / logging.file (replaced by --log-level / --log-file and playlist_logs).
+_RETIRED_PLAYLISTS_KEYS = {
+    "max_tracks_per_artist": "read only by the legacy pre-DS engine (deleted); the per-artist cap is ceil(length * max_artist_fraction) plus min_gap and the beam's artist rules",
+    "artist_window_size": "read only by the legacy pre-DS engine (deleted); min_gap and the beam's artist rules replace it",
+    "max_artist_per_window": "read only by the legacy pre-DS engine (deleted); min_gap and the beam's artist rules replace it",
+    "min_seed_artist_ratio": "never had a reader; seed-artist presence comes from the Artist presence control",
+    "min_duration_minutes": "never had a reader; min_track_duration_seconds / max_track_duration_seconds are the live duration filters",
+    "similar_per_seed": "read only by the legacy pre-DS engine (deleted)",
+    "dynamic_mode": "read only by the legacy pre-DS engine (deleted); the sonic/genre/pace mode axes replace it",
+    "similarity": "the old similar-tracks scoring settings have no reader",
+    "limits": "the old similar-tracks / playlist-extension limits have no reader",
+    "similar_artists": "similar-artist boosts were disabled when Last.fm genre data was removed; the key is not read",
+    "duration_match": "only the uncalled find_similar_tracks path read it; candidate_pool.duration_penalty_* and the beam's duration penalty are the live duration logic",
+}
+_RETIRED_SCORING_KEYS = {
+    "gamma": "the artist-diversity bonus had no consumer once construct_playlist was removed; the One Each checkbox, Artist gap and max_artist_fraction are the live diversity controls",
+}
+_RETIRED_EMBEDDING_KEYS = {
+    "sonic_components": "the hybrid embedding's PCA size is fixed at 32 in embedding_setup; this key is not read",
+    "genre_components": "the hybrid embedding's PCA size is fixed at 32 in embedding_setup; this key is not read",
+}
+_RETIRED_PIER_BRIDGE_SEGMENT_POOL_KEYS = {
+    "segment_pool_strategy": "the legacy segment-pool builders it selected between were deleted; corridor pooling is the only strategy",
+}
+_RETIRED_LOGGING_KEYS = {
+    "level": "not read; use --log-level / the LOG_LEVEL env var, or logging.playlist_logs.level for per-playlist logs",
+    "file": "not read; use --log-file, or logging.playlist_logs.dir for per-playlist logs",
+}
+
 _WARNED_RETIRED_KEYS: set[str] = set()  # per-process dedup (final-review finding, corridor Phase 0)
 
 
 def _warn_retired_section(
-    section: Dict[str, Any], prefix: str, retired: Dict[str, str], found: list[str]
+    section: Dict[str, Any], prefix: str, retired: Dict[str, str], found: list[str],
+    root: str = "playlists.ds_pipeline",
 ) -> None:
     """Check one flat config dict against one retired-key/rationale map,
     warning loudly (once per process, per qualified key) and appending every
-    match to ``found``. Shared by every family _warn_retired_keys checks."""
+    match to ``found``. Shared by every family _warn_retired_keys checks.
+    ``root`` is the config path the section's ``prefix`` is relative to."""
     for key, rationale in retired.items():
         if key in section:
             qualified = f"{prefix}.{key}"
             found.append(qualified)
             if qualified not in _WARNED_RETIRED_KEYS:
+                full = f"{root}.{qualified}" if root else qualified
                 logging.getLogger(__name__).warning(
-                    "Config key 'playlists.ds_pipeline.%s' is RETIRED (%s). "
-                    "Remove it from config.yaml.", qualified, rationale)
+                    "Config key '%s' is RETIRED (%s). "
+                    "Remove it from config.yaml.", full, rationale)
                 _WARNED_RETIRED_KEYS.add(qualified)
 
 
@@ -619,6 +666,18 @@ def _warn_retired_keys(config: Dict[str, Any]) -> list[str]:
 
     multi_artist = ds_pipeline.get("multi_artist") or {}
     _warn_retired_section(multi_artist, "multi_artist", _RETIRED_MULTI_ARTIST_KEYS, found)
+
+    _warn_retired_section(ds_pipeline.get("scoring") or {}, "scoring", _RETIRED_SCORING_KEYS, found)
+    _warn_retired_section(ds_pipeline.get("embedding") or {}, "embedding", _RETIRED_EMBEDDING_KEYS, found)
+    _warn_retired_section(
+        pier_bridge, "pier_bridge", _RETIRED_PIER_BRIDGE_SEGMENT_POOL_KEYS, found,
+    )
+    _warn_retired_section(
+        config.get("playlists") or {}, "playlists", _RETIRED_PLAYLISTS_KEYS, found, root="",
+    )
+    _warn_retired_section(
+        config.get("logging") or {}, "logging", _RETIRED_LOGGING_KEYS, found, root="",
+    )
 
     return found
 
@@ -865,6 +924,14 @@ def _replacement_pool_indices_from_report(
     playlist_stats = ds_report.get("playlist_stats") or {}
     pool_stats = playlist_stats.get("candidate_pool") or ds_report.get("candidate_pool") or {}
     admitted_track_ids = pool_stats.get("seed_sonic_sim_track_ids") or {}
+    scope = ds_report.get("replacement_track_ids")
+    if isinstance(scope, list):
+        admitted = set(admitted_track_ids).intersection(scope)
+        ids = [tid for tid in scope if not admitted or tid in admitted]
+        return np.array(
+            [bundle.track_id_to_index[tid] for tid in ids if tid in bundle.track_id_to_index],
+            dtype=int,
+        )
     if isinstance(admitted_track_ids, dict) and admitted_track_ids:
         indices = [
             int(bundle.track_id_to_index[str(track_id)])
@@ -879,11 +946,26 @@ def _replacement_pool_indices_from_report(
     )
 
 
+def _artist_rules_from_config(config: Any) -> dict[str, Any]:
+    """The run's artist cap, gap and identity rules, for replacement suggestions."""
+    from src.playlist.artist_identity_resolver import parse_artist_identity_config
+    from src.playlist.constraint_report import _dig
+    from src.playlist.pier_bridge.artist_cap import resolve_artist_cap
+
+    ds = _dig(getattr(config, "config", config) or {}, "playlists", "ds_pipeline", default={})
+    return {
+        "artist_cap": resolve_artist_cap(_dig(ds, "pier_bridge", "max_non_seed_tracks_per_artist")),
+        "min_gap": int(_dig(ds, "constraints", "min_gap", default=0)),
+        "artist_identity_cfg": parse_artist_identity_config(_dig(ds, "constraints", "artist_identity")),
+    }
+
+
 def _populate_last_generation_cache(
     *,
     generator: Any,
     playlist_result: dict[str, Any],
     db_path: str,
+    job_id: Optional[str] = None,
 ) -> None:
     """Capture read-only generation artifacts needed for replacement scoring."""
     _reset_last_generation_cache()
@@ -896,7 +978,7 @@ def _populate_last_generation_cache(
 
     from src.features.artifacts import load_artifact_bundle
     from src.playlist.bpm_loader import load_bpm_arrays
-    from src.playlist.transition_metrics import build_transition_metric_context, resolve_transition_calib
+    from src.playlist.transition_metrics import build_transition_metric_context, transition_scoring_kwargs
 
     bundle = load_artifact_bundle(artifact_path)
     playlist_track_ids = [
@@ -927,6 +1009,11 @@ def _populate_last_generation_cache(
         ds_report=ds_report,
         playlist_indices=playlist_indices,
     )
+    radio_excluded = getattr(generator, "radio_excluded_track_ids", ())
+    if radio_excluded:
+        candidate_pool_indices = np.array(
+            [i for i in candidate_pool_indices if str(bundle.track_ids[i]) not in radio_excluded], dtype=int,
+        )
 
     playlist_stats = (ds_report.get("playlist_stats") or {}).get("playlist") or {}
     transition_floor = playlist_stats.get("transition_floor") or ds_report.get("transition_floor") or 0.20
@@ -935,21 +1022,25 @@ def _populate_last_generation_cache(
     # rescale saturates — resolve from bundle.sonic_variant (authoritative mert/muq),
     # exactly as the beam does (pier_bridge_builder.py:490); build_transition_metric_context
     # otherwise defaults to muq's 0.594/0.092 and every replacement-scored edge collapses to ~1.0.
-    _cal_c, _cal_s, _cal_g = resolve_transition_calib(getattr(bundle, "sonic_variant", None))
-    transition_metric_context = build_transition_metric_context(
+    # transition_scoring_kwargs also restores the generation's weights and its
+    # end->start sigmoid, so a replacement is scored like the playlist was built.
+    scoring = transition_scoring_kwargs(
+        getattr(bundle, "sonic_variant", None),
+        weights=playlist_stats.get("transition_weights") or ds_report.get("transition_weights"),
+        endpoint_calib=playlist_stats.get("transition_endpoint_calib") or ds_report.get("transition_endpoint_calib"),
+    )
+    centered = playlist_stats.get("transition_centered")
+    if centered is None:
+        centered = ds_report.get("transition_centered", False)
+    transition_options = dict(
         X_sonic=bundle.X_sonic,
         X_start=bundle.X_sonic_start,
         X_mid=bundle.X_sonic_mid,
         X_end=bundle.X_sonic_end,
-        X_genre=bundle.X_genre_smoothed,
-        center_transitions=bool(
-            playlist_stats.get("transition_centered")
-            or ds_report.get("transition_centered")
-        ),
+        sonic_centering=getattr(bundle, "sonic_centering", None),
+        center_transitions=bool(centered),
         transition_gamma=playlist_stats.get("transition_gamma") or ds_report.get("transition_gamma"),
-        calib_center=_cal_c,
-        calib_scale=_cal_s,
-        calib_gain=_cal_g,
+        **scoring,
     )
 
     cache = _LAST_GENERATION_CACHE
@@ -967,9 +1058,48 @@ def _populate_last_generation_cache(
     cache.perceptual_bpm = perceptual_bpm
     cache.tempo_stability = tempo_stability
     cache.candidate_pool_indices = candidate_pool_indices
-    cache.transition_metric_context = transition_metric_context
+    cache.track_id_to_index = bundle.track_id_to_index
+    cache.artifact_bundle = bundle
+    cache.transition_options = transition_options
     cache.transition_floor = float(transition_floor)
     cache.playlist_track_ids = playlist_track_ids
+    cache.artist_rules = _artist_rules_from_config(getattr(generator, "config", None))
+    if job_id:
+        from src.playlist.identity_keys import identity_keys_for_index
+
+        for track in playlist_result.get("tracks", []):
+            index = bundle.track_id_to_index.get(str(track.get("rating_key")))
+            if index is not None:
+                track["artist_key"] = identity_keys_for_index(bundle, index).artist_key
+                # Per-track BPM lets the browser refresh Pace after a replacement.
+                bpm = float(perceptual_bpm[index]) if perceptual_bpm is not None else float("nan")
+                track["bpm"] = bpm if np.isfinite(bpm) else None
+        # Keep only one artifact's raw arrays and one prepared scoring context
+        # referenced by the web history. Older jobs share the artifact arrays.
+        if _REPLACEMENT_JOBS and next(reversed(_REPLACEMENT_JOBS.values())).X_sonic is not cache.X_sonic:
+            _clear_replacement_jobs()
+        _REPLACEMENT_JOBS[job_id] = cache
+        while len(_REPLACEMENT_JOBS) > 50:
+            _REPLACEMENT_JOBS.popitem(last=False)
+    else:
+        cache.transition_metric_context = build_transition_metric_context(**transition_options)
+
+
+def _clear_replacement_jobs() -> None:
+    global _REPLACEMENT_CONTEXT
+    _REPLACEMENT_JOBS.clear()
+    _REPLACEMENT_CONTEXT = None
+
+
+def _replacement_transition_context(cache: _LastGenerationCache) -> Any:
+    global _REPLACEMENT_CONTEXT
+    if cache.transition_metric_context is not None or cache.transition_options is None:
+        return cache.transition_metric_context
+    if _REPLACEMENT_CONTEXT is None or _REPLACEMENT_CONTEXT[0] is not cache:
+        from src.playlist.transition_metrics import build_transition_metric_context
+
+        _REPLACEMENT_CONTEXT = (cache, build_transition_metric_context(**cache.transition_options))
+    return _REPLACEMENT_CONTEXT[1]
 
 
 def _top_genres_for_index(cache: _LastGenerationCache, idx: int, limit: int = 3) -> list[str]:
@@ -1024,8 +1154,11 @@ def _fetch_replacement_display_rows(track_ids: list[str], db_path: Optional[str]
     return rows
 
 
-def _enrich_replacement_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    cache = _LAST_GENERATION_CACHE
+def _enrich_replacement_candidates(
+    candidates: list[dict[str, Any]], cache: _LastGenerationCache
+) -> list[dict[str, Any]]:
+    from src.playlist.identity_keys import identity_keys_for_index
+
     track_ids = [str(candidate.get("track_id")) for candidate in candidates]
     display_rows = _fetch_replacement_display_rows(track_ids, cache.db_path)
     enriched: list[dict[str, Any]] = []
@@ -1044,6 +1177,8 @@ def _enrich_replacement_candidates(candidates: list[dict[str, Any]]) -> list[dic
                 "genres": _top_genres_for_index(cache, int(entry["index"]), limit=12),  # full curated set (was 3 — truncated enriched genres out of the column)
             }
         )
+        if cache.artifact_bundle is not None:
+            entry["artist_key"] = identity_keys_for_index(cache.artifact_bundle, entry["index"]).artist_key
         enriched.append(entry)
     return enriched
 
@@ -1055,7 +1190,13 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
         mode = str(cmd_data.get("mode", "best"))
         top_k = int(cmd_data.get("top_k", 10))
 
-        cache = _LAST_GENERATION_CACHE
+        source_job_id = cmd_data.get("source_job_id")
+        cache = _REPLACEMENT_JOBS.get(source_job_id) if source_job_id else _LAST_GENERATION_CACHE
+        if cache is None:
+            detail = "Replacement is unavailable for this playlist. Re-run it to find new candidates."
+            emit_error(detail)
+            emit_done("find_replacement_suggestions", False, detail)
+            return
         required = [
             cache.playlist_track_ids,
             cache.track_ids,
@@ -1070,7 +1211,21 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
             emit_done("find_replacement_suggestions", False, "No playlist in cache")
             return
 
-        playlist_track_ids = list(cache.playlist_track_ids or [])
+        original_track_ids = cache.playlist_track_ids or []
+        playlist_track_ids = cmd_data.get("playlist_track_ids")
+        if playlist_track_ids is None:
+            playlist_track_ids = original_track_ids
+        if (
+            len(playlist_track_ids) != len(original_track_ids)
+            or not playlist_track_ids
+            or playlist_track_ids[0] != original_track_ids[0]
+            or playlist_track_ids[-1] != original_track_ids[-1]
+            or len(set(playlist_track_ids)) != len(playlist_track_ids)
+        ):
+            detail = "The displayed playlist no longer matches its generation."
+            emit_error(detail)
+            emit_done("find_replacement_suggestions", False, detail)
+            return
         if position < 0 or position >= len(playlist_track_ids):
             emit_error(f"position {position} out of range 0..{len(playlist_track_ids) - 1}")
             emit_done("find_replacement_suggestions", False, "Position out of range")
@@ -1080,7 +1235,9 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
             emit_done("find_replacement_suggestions", False, "Cannot replace pier track")
             return
 
-        id_to_index = {str(tid): idx for idx, tid in enumerate(cache.track_ids.tolist())}
+        id_to_index = cache.track_id_to_index
+        if id_to_index is None:
+            id_to_index = {str(tid): idx for idx, tid in enumerate(cache.track_ids.tolist())}
         try:
             playlist_indices = [id_to_index[str(tid)] for tid in playlist_track_ids]
         except KeyError as exc:
@@ -1088,11 +1245,13 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
             emit_done("find_replacement_suggestions", False, "Playlist/cache mismatch")
             return
 
+        from src.playlist.repair.edge_repair import replacement_rule_checker
         from src.playlist.replacement import ReplacementContext, find_replacement_candidates
 
         current_idx = playlist_indices[position]
         prev_idx = playlist_indices[position - 1]
         next_idx = playlist_indices[position + 1]
+        metric_context = _replacement_transition_context(cache)
         ctx = ReplacementContext(
             X_sonic=cache.X_sonic,
             X_full=cache.X_full,
@@ -1106,8 +1265,15 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
             artist_keys=cache.artist_keys,
             candidate_pool_indices=cache.candidate_pool_indices,
             idf_weights=cache.idf_weights,
-            transition_metric_context=cache.transition_metric_context,
+            transition_metric_context=metric_context,
             transition_floor=cache.transition_floor,
+            is_allowed=replacement_rule_checker(
+                bundle=cache.artifact_bundle,
+                playlist_indices=playlist_indices,
+                position=position,
+                metric_context=metric_context,
+                **cache.artist_rules,
+            ) if cache.artifact_bundle is not None and cache.artist_rules else None,
         )
         candidates = find_replacement_candidates(
             prev_idx=prev_idx,
@@ -1124,7 +1290,7 @@ def handle_find_replacement_suggestions(cmd_data: Dict[str, Any]) -> None:
             {
                 "position": position,
                 "mode": mode,
-                "candidates": _enrich_replacement_candidates(candidates),
+                "candidates": _enrich_replacement_candidates(candidates, cache),
                 "current_track_id": str(cache.track_ids[current_idx]),
                 "prev_track_id": str(cache.track_ids[prev_idx]),
                 "next_track_id": str(cache.track_ids[next_idx]),
@@ -1237,6 +1403,9 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
     track_count = request.tracks
     include_collaborations = request.include_collaborations
     exclude_seed_tracks_from_recency = request.exclude_seed_tracks_from_recency
+    # Set once a Radio channel's programming rules are resolved; read by the
+    # failure paths below so a dead end names the rules that were in force.
+    radio_programming = None
 
     # Cooperative cancellation for the generation core (registered before the
     # dispatch below). Imported ahead of the `try` so the `except
@@ -1350,14 +1519,10 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                     return self.config.get('lastfm', {}).get('history_days', 90)
 
                 @property
-                def min_duration_minutes(self) -> int:
-                    return self.config.get('playlists', {}).get('min_duration_minutes', 90)
-
-                @property
                 def min_track_duration_seconds(self) -> int:
-                    # Was hardcoded to 90 (a stray copy of min_duration_minutes's
-                    # default just above -- a different key, playlist length in
-                    # minutes, not track length in seconds). Reconciled to the
+                    # Was hardcoded to 90 (a stray copy of the retired
+                    # min_duration_minutes default -- a different key, playlist
+                    # length in minutes, not track length in seconds). Reconciled to the
                     # single shared fallback (coordinator review 2026-07-30,
                     # duration-gate-report.md) so this GUI-worker config shim
                     # can't silently disagree with the CLI Config class or the
@@ -1381,38 +1546,6 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                 @property
                 def recently_played_min_playcount(self) -> int:
                     return self.config.get('playlists', {}).get('recently_played_filter', {}).get('min_playcount_threshold', 0)
-
-                @property
-                def max_tracks_per_artist(self) -> int:
-                    return self.config.get('playlists', {}).get('max_tracks_per_artist', 3)
-
-                @property
-                def artist_window_size(self) -> int:
-                    return self.config.get('playlists', {}).get('artist_window_size', 8)
-
-                @property
-                def max_artist_per_window(self) -> int:
-                    return self.config.get('playlists', {}).get('max_artist_per_window', 1)
-
-                @property
-                def min_seed_artist_ratio(self) -> float:
-                    return self.config.get('playlists', {}).get('min_seed_artist_ratio', 0.125)
-
-                @property
-                def dynamic_sonic_ratio(self) -> float:
-                    return self.config.get('playlists', {}).get('dynamic_mode', {}).get('sonic_ratio', 0.6)
-
-                @property
-                def dynamic_genre_ratio(self) -> float:
-                    return self.config.get('playlists', {}).get('dynamic_mode', {}).get('genre_ratio', 0.4)
-
-                @property
-                def similarity_min_threshold(self) -> float:
-                    return self.config.get('playlists', {}).get('similarity', {}).get('min_threshold', 0.5)
-
-                @property
-                def limit_similar_tracks(self) -> int:
-                    return self.config.get('playlists', {}).get('limits', {}).get('similar_tracks', 50)
 
                 @property
                 def title_dedupe_enabled(self) -> bool:
@@ -1451,10 +1584,18 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
             lastfm = None
             if merged_config.lastfm_api_key and merged_config.lastfm_username:
                 try:
+                    lastfm_db_path = resolve_database_path(config)
+                    web_job = bool(cmd_data.get("job_id"))
                     lastfm = LastFMClient(
                         api_key=merged_config.lastfm_api_key,
                         username=merged_config.lastfm_username,
-                        db_path=resolve_database_path(config)
+                        db_path=lastfm_db_path,
+                        history_cache_path=(
+                            str(Path(lastfm_db_path).with_suffix(".lastfm_history.db")) if web_job else None
+                        ),
+                        defer_history_refresh=web_job and bool(config.get("lastfm", {}).get("defer_history_refresh", True)),
+                        history_refresh_budget_s=config.get("lastfm", {}).get("history_refresh_budget_s", 5.0),
+                        history_cache_ttl_s=config.get("lastfm", {}).get("history_cache_ttl_s", 60.0),
                     )
                 except Exception:
                     pass
@@ -1470,6 +1611,57 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                 track_matcher=matcher,
                 metadata_client=metadata
             )
+            radio_channel = cmd_data.get("radio_channel")
+            if radio_channel:
+                # Channel programming rules (artist rotation across episodes + track
+                # cooldown), resolved from FINALIZED episodes only. This run reads
+                # the archive and never writes to it: a candidate is not history.
+                from src.radio_history import RadioArchive
+                from src.radio_programming import build_programming
+
+                archive = RadioArchive(Path(cmd_data["radio_history_path"]))
+                _seed_artists = (
+                    [name for name in [artist, *(getattr(request, "artists", None) or [])] if name]
+                    if mode == "artist" else []
+                )
+                try:
+                    radio_programming = build_programming(
+                        archive, radio_channel["id"], Path(library.db_path),
+                        seed_track_ids=seed_track_ids or (), seed_artists=_seed_artists,
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    raise ValueError("MixArc could not check the selected Radio channel’s archive.") from exc
+                # One hard pre-order exclusion set: nothing downstream (pools,
+                # corridor widening, variable bridges, mini-piers, tail-DP, edge
+                # repair, Last.fm fallbacks) can pick a track that is not in the universe.
+                generator.radio_excluded_track_ids = radio_programming.excluded_track_ids
+                generator.radio_programming = radio_programming
+
+            # Effective hard constraints for THIS run, configured vs active.
+            # Goes to the Python logger (so it lands in the per-playlist log,
+            # which emit_log lines do not) and to the GUI log panel.
+            from src.playlist.constraint_report import describe_effective_constraints
+
+            for _constraint_line in describe_effective_constraints(
+                config,
+                mode=str(mode),
+                lastfm_available=lastfm is not None,
+                skip_recent_seeds=bool(exclude_seed_tracks_from_recency),
+                radio_channel_name=(radio_channel or {}).get("name"),
+                radio_excluded_count=len(getattr(generator, "radio_excluded_track_ids", None) or ()),
+                radio_programming_lines=radio_programming.describe() if radio_programming else (),
+                seed_locks=(
+                    {
+                        dict(zip(seed_track_ids or [], seed_tracks or [])).get(sid, sid): pos
+                        for sid, pos in request.seed_positions.items()
+                    }
+                    if mode == "seeds" else None
+                ),
+            ):
+                logging.getLogger("src.playlist.constraint_report").info(
+                    "Effective constraints | %s", _constraint_line
+                )
+                emit_log("INFO", f"Constraint | {_constraint_line}")
 
             # Resolve cohesion_mode — drives pier-bridge beam tuning.
             # genre_mode/sonic_mode/pace_mode are independent axes that affect
@@ -1532,6 +1724,7 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                     cohesion_mode_override=cohesion_mode,
                     seed_track_ids=seed_track_ids,
                     popularity_mode=request.popularity_mode,
+                    seed_positions=request.seed_positions or None,
                 )
             elif mode == "artist" and seed_tracks:
                 # Legacy seeds mode (old UI sent mode="artist" with seed_tracks)
@@ -1551,6 +1744,7 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                     dynamic=(cohesion_mode == "dynamic"),
                     cohesion_mode_override=cohesion_mode,
                     seed_epoch=request.seed_epoch,
+                    genre_strategy=request.genre_strategy,
                 )
             elif mode == "history":
                 # Config/history-driven mode, matching the CLI batch-generation flow.
@@ -1674,13 +1868,28 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                 # deliberately bent to stay feasible. A relaxation is the system
                 # working; a degraded result is the system breaking a guarantee.
                 _invariant_warnings = [str(w) for w in (playlist_data.get("warnings") or [])]
+                # Radio rules, re-checked on the tracklist that is actually returned.
+                # An approved seed override is reported as such; anything else that
+                # overlaps the restricted episodes is a broken guarantee -> degraded.
+                _radio_review = radio_programming.review(formatted_tracks) if radio_programming else None
+                if _radio_review is not None:
+                    _invariant_warnings.extend(_radio_review.warnings)
                 playlist_result = {
                     "name": playlist_data.get('title', 'Generated Playlist'),
                     "tracks": formatted_tracks,
                     "track_count": len(formatted_tracks),
                     "warnings": _invariant_warnings,
                     "degraded": bool(playlist_data.get("degraded") or _invariant_warnings),
+                    "history_status": getattr(lastfm, "history_status", None),
                 }
+                if radio_channel:
+                    playlist_result["radio_channel"] = radio_channel
+                if radio_programming is not None and _radio_review is not None:
+                    playlist_result["radio_programming"] = {
+                        **radio_programming.summary(),
+                        "seed_track_ids": [str(key) for key in (seed_track_ids or [])],
+                        "review": _radio_review.as_dict(),
+                    }
                 if _invariant_warnings:
                     for _w in _invariant_warnings:
                         emit_log("WARNING", f"Playlist degraded — {_w}")
@@ -1722,6 +1931,7 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                         generator=generator,
                         playlist_result=playlist_result,
                         db_path=resolve_database_path(config),
+                        job_id=cmd_data.get("job_id"),
                     )
                 except Exception as exc:
                     emit_log("WARNING", f"Replacement cache unavailable for this playlist: {exc}")
@@ -1730,8 +1940,11 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                 emit_progress("complete", 100, 100, "Done")
                 emit_done("generate_playlist", True, f"Generated {len(formatted_tracks)} tracks")
             else:
-                emit_error("No playlist generated")
-                emit_done("generate_playlist", False, "No playlist generated")
+                _detail = "No playlist generated"
+                if radio_programming is not None and radio_programming.conflict_diagnostic():
+                    _detail = f"{_detail}. {radio_programming.conflict_diagnostic()}"
+                emit_error(_detail)
+                emit_done("generate_playlist", False, _detail)
 
         except OperationCancelled:
             # Raised by the generation core's cancellation checkpoints (BaseException
@@ -1743,8 +1956,14 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
             emit_done("generate_playlist", False, "Cancelled by user", cancelled=True)
         except Exception as e:
             tb = traceback.format_exc()
-            emit_error(str(e), tb)
-            emit_done("generate_playlist", False, str(e))
+            _detail = str(e)
+            # Radio rules are hard: when a run dead-ends they are named, not relaxed.
+            _hint = radio_programming.conflict_diagnostic() if radio_programming is not None else ""
+            if _hint:
+                _detail = f"{_detail} {_hint}"
+                logging.getLogger("src.radio_programming").error("Generation failed | %s", _hint)
+            emit_error(_detail, tb)
+            emit_done("generate_playlist", False, _detail)
         finally:
             # Never leave the process-global hook set across requests.
             set_cancellation_hook(None)
@@ -2009,6 +2228,8 @@ def handle_build_artifacts(cmd_data: Dict[str, Any]) -> None:
         try:
             from src.features.artifacts import load_artifact_bundle
             load_artifact_bundle.cache_clear()
+            _clear_replacement_jobs()
+            _reset_last_generation_cache()
             emit_log("INFO", "Cleared artifact bundle cache; new artifact is live for this session")
         except Exception as exc:  # pragma: no cover - defensive
             emit_log("WARNING", f"Could not clear artifact bundle cache (restart GUI to pick up rebuild): {exc}")
@@ -2803,6 +3024,8 @@ def handle_refresh_genre_artifact(cmd_data: Dict[str, Any]) -> None:
         try:
             from src.features.artifacts import load_artifact_bundle
             load_artifact_bundle.cache_clear()
+            _clear_replacement_jobs()
+            _reset_last_generation_cache()
             emit_log("INFO", "Cleared artifact bundle cache; refreshed genres are live for this session")
         except Exception as exc:  # pragma: no cover - defensive
             emit_log("WARNING", f"Could not clear artifact bundle cache (restart GUI to pick up refresh): {exc}")
@@ -2872,13 +3095,13 @@ def handle_publish_decided(cmd_data: Dict[str, Any]) -> None:
         # file can capture a torn WAL state, which is the root cause of the 2026-07
         # idx_tracks_file_path corruption that silently propagated into every .bak. The
         # helper also integrity-checks the snapshot; a not-clean result means metadata.db
-        # itself is corrupt, so surface it loudly instead of backing up a bad DB in silence.
+        # itself is corrupt, so the job fails here instead of publishing into a bad DB.
         backup_res = backup_database(metadata_db_path, bak)
-        if backup_res.integrity_ok is False:
-            emit_progress(
-                "publish_decided", 0, 2,
-                f"WARNING: metadata.db failed integrity_check ({backup_res.integrity_detail}). "
-                "Backup saved, but the source DB needs REINDEX/repair.",
+        if not backup_res.integrity_ok:
+            raise RuntimeError(
+                f"metadata.db failed integrity_check ({backup_res.integrity_detail}); "
+                f"nothing was published. The snapshot is at {bak}; "
+                "the source DB needs REINDEX/repair."
             )
         check_cancelled()
         emit_progress("publish_decided", 1, 2, "publishing")

@@ -84,3 +84,35 @@ def test_steering_shifts_playlist_affinity_and_logs(bundle, caplog):
         f"steered affinity {aff_steered:.3f} < baseline {aff_base:.3f} — "
         "read the gate tally + pool lines before concluding the lever is weak"
     )
+
+
+def test_seed_mode_steering_nudges_inside_the_bridges_and_stays_inert_unsteered(bundle, caplog):
+    """Seed mode: the piers are the user's own tracks, so the tag cannot choose
+    them. The levers that lean the bridges there are the waypoint lean and a
+    gentle, bounded beam nudge -- both must FIRE on a steered seeds run (log
+    evidence, per the playlist-testing skill) and neither may appear on an
+    unsteered one."""
+    seeds, tag = _seeds_and_tag(bundle)
+
+    with caplog.at_level(logging.INFO):
+        generate_like_gui(seeds=seeds, length=15, random_seed=0)
+    unsteered = [r.message for r in caplog.records]
+    assert not any("Tag steering" in m for m in unsteered)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        generate_like_gui(seeds=seeds, length=15, random_seed=0, steering_tags=[tag])
+    steered = [r.message for r in caplog.records]
+    assert any("Tag steering beam term: weight=0.50 worst_edge_band=0.050" in m for m in steered)
+    assert any("Tag steering waypoints: top_fraction=0.25" in m for m in steered)
+
+    # Rollback levers act: weight 0 turns the beam nudge off, fraction 1.0 the lean.
+    caplog.clear()
+    off = {"playlists": {"ds_pipeline": {"pier_bridge": {
+        "tag_steering_seed_beam_weight": 0.0, "tag_steering_waypoint_top_fraction": 1.0}}}}
+    with caplog.at_level(logging.INFO):
+        generate_like_gui(seeds=seeds, length=15, random_seed=0, steering_tags=[tag],
+                          config_overrides=off)
+    rolled_back = [r.message for r in caplog.records]
+    assert not any("Tag steering beam term" in m for m in rolled_back)
+    assert any("Tag steering waypoints: top_fraction=1.00 (off)" in m for m in rolled_back)

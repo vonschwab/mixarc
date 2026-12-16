@@ -1,8 +1,11 @@
-"""Drive the WSL-only Essentia energy extractor from the Windows pipeline.
+"""Drive the WSL-only Essentia extractors (energy and voice) from the Windows pipeline.
 
 The Windows runtime never imports essentia; this module shells out to
-`wsl.exe ... /opt/ess/bin/python scripts/extract_energy_sidecar.py`.
-Energy is a standalone pace-axis sidecar under <artifact>/energy/.
+`wsl.exe ... /opt/ess/bin/python scripts/extract_energy_sidecar.py` (or
+`extract_instrumental_sidecar.py`). Each writes its own standalone sidecar:
+energy (the pace axis) under <artifact>/energy/, voice probability (the
+Instrumental checkbox) under <artifact>/instrumental/. Both use the same
+environment, configured under `analyze.energy`.
 """
 from __future__ import annotations
 
@@ -59,8 +62,8 @@ def energy_paths(out_dir: Path) -> tuple[Path, Path, Path]:
     )
 
 
-def pending_energy(out_dir: Path) -> tuple[int, int]:
-    artifact_npz, ckpt, _ = energy_paths(out_dir)
+def _pending_tracks(artifact_npz: Path, ckpt: Path) -> tuple[int, int]:
+    """(artifact tracks with no checkpoint record, artifact tracks)."""
     if not artifact_npz.exists():
         return (0, 0)
     with np.load(artifact_npz, allow_pickle=True) as z:
@@ -80,6 +83,18 @@ def pending_energy(out_dir: Path) -> tuple[int, int]:
     return (pending, len(track_ids))
 
 
+def pending_energy(out_dir: Path) -> tuple[int, int]:
+    artifact_npz, ckpt, _ = energy_paths(out_dir)
+    return _pending_tracks(artifact_npz, ckpt)
+
+
+def pending_voice(out_dir: Path) -> tuple[int, int]:
+    out_dir = Path(out_dir)
+    return _pending_tracks(
+        out_dir / "data_matrices_step1.npz", out_dir / "instrumental" / "checkpoint.jsonl"
+    )
+
+
 def preflight_wsl(cfg: EnergyConfig, *, runner: Callable = subprocess.run) -> None:
     """Raise RuntimeError if the WSL distro, venv, or models are unreachable."""
     probe = (
@@ -94,7 +109,7 @@ def preflight_wsl(cfg: EnergyConfig, *, runner: Callable = subprocess.run) -> No
         res = runner(cmd, capture_output=True, text=True, timeout=60)
     except FileNotFoundError as exc:
         raise RuntimeError(
-            "WSL not available (wsl.exe not found). The energy stage needs WSL2 + "
+            "WSL not available (wsl.exe not found). The energy and voice stages need WSL2 + "
             "the Essentia venv at /opt/ess. See project_energy_feature_exploration."
         ) from exc
     except Exception as exc:  # noqa: BLE001
@@ -111,22 +126,29 @@ _RESULT_RE = re.compile(
     r"ok=(\d+)\s+missing=(\d+)\s+error=(\d+)\s+total=(\d+)"
 )
 _SIDECAR_RE = re.compile(r"^wrote\s+(\S+):")
+_PROCESSED_RE = re.compile(r"^scan pass done:\s+(\d+)\s+tracks\b")
 
 
-def run_energy_scan(
+def _run_wsl_extractor(
     cfg: EnergyConfig,
     *,
+    script: str,
+    label: str,
     repo_root: Path,
     force: bool,
     logger,
     cancellation_check: Optional[Callable[[], None]] = None,
     popen: Callable = subprocess.Popen,
 ) -> dict:
-    """Run the WSL extractor, stream progress to logger, return parsed counts."""
+    """Run a WSL extractor, stream progress to logger, return parsed counts.
+
+    Cancellation is checked once per output line, so an extractor has to print
+    progress regularly to be cancellable.
+    """
     wsl_repo = win_path_to_wsl(str(repo_root))
     inner = (
         f"cd {shlex.quote(wsl_repo)} && {shlex.quote(cfg.python)} "
-        f"scripts/extract_energy_sidecar.py --workers {int(cfg.workers)}"
+        f"{script} --workers {int(cfg.workers)}"
     )
     if force:
         inner += " --force"
@@ -147,7 +169,10 @@ def run_energy_scan(
             line = raw.rstrip()
             if not line:
                 continue
-            logger.info("energy: %s", line)
+            logger.info("%s: %s", label, line)
+            scanned = _PROCESSED_RE.match(line)
+            if scanned:
+                result["processed"] = int(scanned.group(1))
             m = _RESULT_RE.search(line)
             if m:
                 result["ok"], result["missing"], result["error"], result["total"] = (
@@ -168,5 +193,20 @@ def run_energy_scan(
                 pass
         raise
     if rc != 0:
-        raise RuntimeError(f"energy extractor exited with code {rc}")
+        raise RuntimeError(f"{label} extractor exited with code {rc}")
     return result
+
+
+def run_energy_scan(cfg: EnergyConfig, **kwargs) -> dict:
+    """Scan arousal/valence/danceability. Keywords as for `_run_wsl_extractor`."""
+    return _run_wsl_extractor(
+        cfg, script="scripts/extract_energy_sidecar.py", label="energy", **kwargs)
+
+
+def run_voice_scan(cfg: EnergyConfig, **kwargs) -> dict:
+    """Scan voice probability. Keywords as for `_run_wsl_extractor`.
+
+    Launched as a module: the script imports its helpers from the `scripts` package.
+    """
+    return _run_wsl_extractor(
+        cfg, script="-m scripts.extract_instrumental_sidecar", label="voice", **kwargs)

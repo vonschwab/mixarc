@@ -4,11 +4,13 @@ Provides the same interface as LibraryClient but queries metadata.db instead
 """
 import sqlite3
 import logging
+import time
 from typing import TYPE_CHECKING, List, Dict, Any, Optional
 from .artist_key_db import ensure_artist_key_schema
 from .blacklist_db import ensure_blacklist_schema
 from .similarity_calculator import SimilarityCalculator
 from .string_utils import normalize_artist_key
+from .library_snapshot import get_library_snapshot
 
 if TYPE_CHECKING:
     from .ai_genre_enrichment.genre_resolver import EnrichedGenreResolver
@@ -61,6 +63,10 @@ class LocalLibraryClient:
         Returns:
             List of track dictionaries
         """
+        return get_library_snapshot(self.db_path, self._load_all_tracks)
+
+    def _load_all_tracks(self) -> List[Dict[str, Any]]:
+        started_at = time.perf_counter()
         cursor = self.conn.cursor()
 
         cursor.execute("""
@@ -94,7 +100,7 @@ class LocalLibraryClient:
             }
             tracks.append(track)
 
-        logger.info(f"Retrieved {len(tracks)} tracks from local library")
+        logger.info("Retrieved %d tracks from local library in %.3fs", len(tracks), time.perf_counter() - started_at)
         return tracks
 
     def get_track_by_key(self, rating_key: str) -> Optional[Dict[str, Any]]:

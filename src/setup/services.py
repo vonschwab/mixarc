@@ -21,32 +21,28 @@ Semantics (mirrors `src/setup/checks.py` / SP-1's `CheckResult` contract):
 (catches its own exceptions, e.g. musicbrainz) or is invoked through a
 wrapper here that turns any exception into a `fail` CheckResult.
 
-Every probe also runs under a hard ~5s wall-clock budget (`_run_with_timeout`,
-below), not just the ones that happen to make a raw `requests.get` call.
-`LastFMClient.get_user_info()` in particular has no timeout/retry-count seam
-of its own to reuse -- its `_make_request` retries up to 5x with exponential
-backoff on top of a 10s per-attempt timeout, i.e. 65+ seconds worst case --
-so the bound is enforced generically at the probe-dispatch level instead,
-in a background thread. A later pre-flight task wires these into
-`analyze_library.py` and assumes each call returns in ~5s; this is what
-makes that assumption true regardless of which client is misbehaving.
+Every probe also runs under a wall-clock budget (`_run_with_timeout`, below).
+Most probes get five seconds. Last.fm gets a configurable fifteen seconds
+and up to two bounded HTTP attempts, without the full client's long retry loop.
 
 Service clients are imported lazily, inside each probe, so a missing
 optional dependency (e.g. no `claude_agent_sdk` installed) can never break
-`import src.setup.services` itself. `LastFMClient` is additionally exposed
-as a module-level name (defaulting to `None`, resolved on first real use)
-so tests can `monkeypatch.setattr(services, "LastFMClient", FakeClient)`
-without needing the real client/its dependency chain importable.
+`import src.setup.services` itself.
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
 import threading
+import time
 from typing import Any
 
 import requests
 
 from src.setup.result import CheckResult
+
+logger = logging.getLogger(__name__)
 
 SERVICES: tuple[str, ...] = (
     "lastfm",
@@ -65,10 +61,7 @@ _TIMEOUT_SECONDS = 5
 # `monkeypatch.setattr(services, "_PROBE_TIMEOUT_SECONDS", ...)` to shrink it.
 _PROBE_TIMEOUT_SECONDS = 5.0
 
-# Test seam: left None here (no eager import), resolved lazily in
-# _probe_lastfm on first real use. Tests monkeypatch this attribute
-# directly; production code falls back to the real `src.lastfm_client`.
-LastFMClient = None
+_LASTFM_PROBE_TIMEOUT_SECONDS = 15.0
 
 _FIX_HINTS: dict[str, str] = {
     "lastfm": "check lastfm.api_key / username",
@@ -111,20 +104,17 @@ def _user_agent() -> str:
     return f"mixarc/{v} (+https://github.com/vonschwab/mixarc)"
 
 
-def _run_with_timeout(service: str, fn: Any) -> CheckResult:
-    """Run a probe callable with a hard ~5s wall-clock budget.
+def _run_with_timeout(service: str, fn: Any, *, timeout_s: float | None = None) -> CheckResult:
+    """Bound the entire probe, including unexpected hangs such as DNS resolution.
 
-    Some clients (Last.fm's in particular) retry internally well past what
-    any single `requests` `timeout=` kwarg bounds -- up to 65+ seconds in
-    the worst case. Rather than let one slow/hung service stall an entire
-    pre-flight sweep, this returns a `fail` result once the budget elapses
-    instead of waiting on the client. The orphaned daemon thread cannot be
-    force-killed and is simply abandoned; it will not block process exit.
+    The daemon thread cannot be force-killed; individual network probes must
+    also bound their requests and retries. It will not block process exit.
 
     This is also the single place every probe's exceptions are caught, so
     `test_connection` never raises regardless of which probe is dispatched
     (mirrors the old per-call `try/except` this replaces, generically).
     """
+    budget = _PROBE_TIMEOUT_SECONDS if timeout_s is None else timeout_s
     result: list[CheckResult] = []
 
     def _target() -> None:
@@ -141,10 +131,10 @@ def _run_with_timeout(service: str, fn: Any) -> CheckResult:
 
     t = threading.Thread(target=_target, daemon=True)
     t.start()
-    t.join(_PROBE_TIMEOUT_SECONDS)
+    t.join(budget)
     if t.is_alive() or not result:
         return CheckResult(
-            service, "fail", f"{service} timed out after {_PROBE_TIMEOUT_SECONDS:.0f}s",
+            service, "fail", f"{service} timed out after {budget:g}s",
             fix_hint="service slow or unreachable; check network/credentials",
         )
     return result[0]
@@ -194,7 +184,23 @@ def test_connection(service: str, config: Any) -> CheckResult:
     early = _not_configured_result(service, config)
     if early is not None:
         return early
-    return _run_with_timeout(service, lambda: probe(config))
+    budget = None
+    if service == "lastfm":
+        try:
+            budget = _lastfm_probe_budget(config)
+        except (TypeError, ValueError, OverflowError):
+            return CheckResult(
+                "lastfm", "fail", "invalid lastfm.preflight_timeout_s",
+                fix_hint="set lastfm.preflight_timeout_s to a positive, finite number of seconds",
+            )
+    return _run_with_timeout(service, lambda: probe(config), timeout_s=budget)
+
+
+def _lastfm_probe_budget(config: Any) -> float:
+    budget = float(_cfg(config, "lastfm", "preflight_timeout_s", _LASTFM_PROBE_TIMEOUT_SECONDS))
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("lastfm.preflight_timeout_s must be positive and finite")
+    return budget
 
 
 def _probe_lastfm(config: Any) -> CheckResult:
@@ -203,19 +209,56 @@ def _probe_lastfm(config: Any) -> CheckResult:
         return CheckResult("lastfm", "pass", "not configured — optional")
     api_key, username = creds
 
-    client_cls = LastFMClient
-    if client_cls is None:
-        from src.lastfm_client import LastFMClient as client_cls  # lazy: optional dep chain
-
-    client = client_cls(api_key, username)
-    info = client.get_user_info()
-    if not info:
-        return CheckResult(
-            "lastfm", "fail", "lastfm unreachable: get_user_info() returned no data",
-            fix_hint=_FIX_HINTS["lastfm"],
-        )
-    who = info.get("username") if isinstance(info, dict) else None
-    return CheckResult("lastfm", "pass", f"connected as {who or username}")
+    budget = _lastfm_probe_budget(config)
+    deadline = time.monotonic() + budget
+    detail = "request timed out"
+    # Reserve time for a second attempt; requests' scalar timeout applies
+    # separately to connect and read, so divide the available time by two.
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        timeout = remaining / (2 * (2 - attempt))
+        try:
+            with requests.get(
+                "https://ws.audioscrobbler.com/2.0/",
+                params={"method": "user.getinfo", "api_key": api_key,
+                        "user": username, "format": "json"},
+                timeout=timeout,
+            ) as response:
+                status = response.status_code
+                if status == 429 or status == 408 or status >= 500:
+                    detail = f"HTTP {status}"
+                elif status != 200:
+                    return CheckResult(
+                        "lastfm", "fail", f"lastfm user-info request failed: HTTP {status}",
+                        fix_hint=_FIX_HINTS["lastfm"],
+                    )
+                else:
+                    data = response.json()
+                    info = data.get("user") if isinstance(data, dict) else None
+                    if not isinstance(info, dict) or not info.get("name"):
+                        return CheckResult(
+                            "lastfm", "fail", "lastfm user-info request rejected or returned invalid data",
+                            fix_hint=_FIX_HINTS["lastfm"],
+                        )
+                    suffix = " (after retry)" if attempt else ""
+                    return CheckResult("lastfm", "pass", f"connected as {info['name']}{suffix}")
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # Exception strings can contain the complete URL, including the API key.
+            detail = type(exc).__name__
+        except (requests.RequestException, ValueError):
+            return CheckResult(
+                "lastfm", "fail", "lastfm user-info request failed or returned invalid JSON",
+                fix_hint="check Last.fm service availability and lastfm.api_key / username",
+            )
+        if attempt == 0 and deadline - time.monotonic() > 0.2:
+            logger.warning("Last.fm pre-flight temporary failure (%s); retrying once within %gs budget", detail, budget)
+            time.sleep(0.2)
+    return CheckResult(
+        "lastfm", "fail", f"lastfm unreachable after bounded retries (budget {budget:g}s): {detail}",
+        fix_hint="Last.fm is slow or unreachable; retry later or increase lastfm.preflight_timeout_s",
+    )
 
 
 def _probe_discogs(config: Any) -> CheckResult:

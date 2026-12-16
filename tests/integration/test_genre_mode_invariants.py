@@ -72,6 +72,11 @@ def test_algorithm_selected_piers_obey_the_duration_window():
 def test_reggae_reports_its_artist_gap_breach_instead_of_hiding_it():
     """Reggae deterministically trips artist spacing, and the run must SAY so.
 
+    Pinned to the ``related`` strategy: the invariant validator runs on the
+    bridge-built playlist. The default ``character`` strategy answers a thin genre
+    with a short artist-distinct playlist (see the next test), which cannot breach
+    spacing and so never exercises the validator.
+
     The breach itself is not fixed in Pass 1 — its real cause is pier choice
     starving a segment pool onto a single artist, repaired in Pass 3. What Pass 1
     guarantees is that the run stops reporting success in silence.
@@ -79,7 +84,7 @@ def test_reggae_reports_its_artist_gap_breach_instead_of_hiding_it():
     INVERT THIS TEST once Pass 3 lands: the expectation becomes `degraded is False`.
     """
     gen = _genre_generator()
-    result = gen.create_playlist_for_genre("reggae", track_count=30)
+    result = gen.create_playlist_for_genre("reggae", track_count=30, genre_strategy="related")
     assert result is not None, "reggae failed to generate"
 
     assert result["degraded"] is True, (
@@ -91,6 +96,92 @@ def test_reggae_reports_its_artist_gap_breach_instead_of_hiding_it():
     assert "positions=" in gap[0] and "configured_min_gap=" in gap[0], (
         f"warning must name the positions and the configured gap to be actionable: {gap[0]}"
     )
+
+
+def test_thin_genre_short_playlist_is_artist_distinct_and_flagged():
+    """Under the default ``character`` strategy a thin genre gets a short playlist.
+
+    The shortfall must be recorded where the receipt reads it (``short_playlist`` and
+    ``requested``), the playlist must respect the configured cap, and, because the
+    short path takes one track per artist, it cannot breach artist spacing.
+    """
+    from src.playlist.genre_character import CharacterSettings
+
+    gen = _genre_generator()
+    gp_cfg = (gen.config.config.get("playlists", {}) or {}).get("genre_playlist", {}) or {}
+    cap = CharacterSettings.from_config(gp_cfg.get("character") or {}).short_length
+
+    result = gen.create_playlist_for_genre("reggae", track_count=30)
+    assert result is not None, "reggae failed to generate"
+
+    tracks = result["tracks"]
+    assert 0 < len(tracks) <= cap
+    character = result["ds_report"]["playlist_stats"]["playlist"]["genre_character"]
+    assert character["short_playlist"] is True and character["requested"] == 30
+    artists = [t.get("artist") for t in tracks]
+    assert len(set(artists)) == len(artists), "short playlist repeats an artist"
+    assert not [w for w in result["warnings"] if w.startswith("artist_gap_violation")]
+
+
+_BREACH_WARNINGS = [
+    "artist_gap_violation: artist=X positions=[3, 4] min_gap=3",
+    "artist_cap_violation: artist=X count=9 cap=6",
+]
+
+
+def _breaching_bridge(monkeypatch, breaching_calls: int) -> list[int]:
+    """Make the first ``breaching_calls`` bridge builds report spacing and cap breaches.
+
+    The validator's own verdict is replaced with a breach on the same channel it
+    uses (``_last_invariant_warnings``); the real bridge still runs. Returns a list
+    that grows by one per bridge build.
+    """
+    calls: list[int] = []
+    original = PlaylistGenerator._maybe_generate_ds_playlist
+
+    def build(self, *args, **kwargs):
+        tracks = original(self, *args, **kwargs)
+        calls.append(1)
+        if len(calls) <= breaching_calls:
+            self._last_invariant_warnings = list(self._last_invariant_warnings) + _BREACH_WARNINGS
+        return tracks
+
+    monkeypatch.setattr(PlaylistGenerator, "_maybe_generate_ds_playlist", build)
+    return calls
+
+
+def test_default_strategy_never_delivers_a_breaching_bridge_playlist(monkeypatch):
+    """The default ``character`` strategy has no way to deliver a playlist that broke
+    artist spacing or the artist cap, so there is nothing to put in ``warnings``.
+
+    It accepts a bridge build only when the validator found no breach. Otherwise it
+    retries with other anchors and, when every attempt breaches, answers with the
+    short one-track-per-artist playlist. That path skips the post-order validator
+    (its candidates are already recency, title and live-album filtered, and one
+    artist identity per track makes a spacing or cap breach impossible), and the
+    owner is told through the receipt's short-playlist note.
+    """
+    calls = _breaching_bridge(monkeypatch, breaching_calls=99)
+    result = _genre_generator().create_playlist_for_genre("jangle pop", track_count=30)
+    assert result is not None, "jangle pop failed to generate"
+
+    assert len(calls) >= 2, "the character path stopped retrying a breaching bridge"
+    assert not [w for w in result["warnings"] if w.startswith(("artist_gap_violation", "artist_cap_violation"))]
+    artists = [t.get("artist") for t in result["tracks"]]
+    assert len(set(artists)) == len(artists), "fell back to a playlist that repeats an artist"
+    character = result["ds_report"]["playlist_stats"]["playlist"]["genre_character"]
+    assert character["short_playlist"] is True and character["requested"] == 30
+
+
+def test_default_strategy_retries_a_breaching_bridge_with_other_anchors(monkeypatch):
+    calls = _breaching_bridge(monkeypatch, breaching_calls=1)
+    result = _genre_generator().create_playlist_for_genre("jangle pop", track_count=30)
+    assert result is not None, "jangle pop failed to generate"
+
+    assert len(calls) == 2, f"expected one rejected build and one accepted retry, saw {len(calls)}"
+    assert not [w for w in result["warnings"] if w.startswith(("artist_gap_violation", "artist_cap_violation"))]
+    character = result["ds_report"]["playlist_stats"]["playlist"]["genre_character"]
+    assert character["short_playlist"] is False
 
 
 def test_a_clean_genre_is_not_flagged_degraded():

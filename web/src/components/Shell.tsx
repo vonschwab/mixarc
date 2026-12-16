@@ -1,4 +1,4 @@
-import { Group, Panel, Separator } from "react-resizable-panels";
+import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { useState, type ReactNode } from "react";
 import { useMediaQuery } from "../lib/useMediaQuery";
 
@@ -14,26 +14,38 @@ interface ShellProps {
   center: ReactNode;
   right: ReactNode;
   logs: ReactNode;
+  player?: ReactNode;
 }
+
+type Region = "playlist" | "jobs" | "diag" | "logs";
 
 export function Shell(props: ShellProps) {
   // Single viewport breakpoint: drag-resizable panes only make sense with a pointer
   // and real width. Below it we render a touch-friendly single-column shell.
   const isDesktop = useMediaQuery("(min-width: 1024px)");
+  const [region, setRegion] = useState<Region>("playlist");
+  const regions = { playlist: props.center, jobs: props.jobs, diag: props.right, logs: props.logs };
   return (
     <div className="h-screen supports-[height:100dvh]:h-dvh flex flex-col bg-bg text-text">
-      <header className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-panel border-b border-border">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2 bg-panel border-b border-border lg:px-4 lg:py-2.5">
         {props.topBar}
       </header>
-      {isDesktop ? <DesktopBody {...props} /> : <MobileBody {...props} />}
+      {isDesktop ? <DesktopBody {...props} /> : (
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden bg-bg">{regions[region]}</div>
+      )}
+      {props.player}
+      {!isDesktop && <MobileTabs region={region} onChange={setRegion} />}
     </div>
   );
 }
 
 function DesktopBody(props: ShellProps) {
+  const logPane = usePanelRef();
+  const [logsOpen, setLogsOpen] = useState(false);
   return (
-    <Group orientation="vertical" className="flex-1" id="pg-vert">
-      <Panel defaultSize={78} minSize={40}>
+    <>
+    <Group orientation="vertical" className="flex-1 min-h-0" id="pg-vert">
+      <Panel defaultSize={100} minSize={40}>
         <Group orientation="horizontal" id="pg-horiz">
           <Panel
             defaultSize={16}
@@ -58,29 +70,38 @@ function DesktopBody(props: ShellProps) {
           </Panel>
         </Group>
       </Panel>
-      <Separator className={handleH} />
+      <Separator className={logsOpen ? handleH : "hidden"} disabled={!logsOpen} />
       <Panel
-        defaultSize={22}
+        id="desktop-logs"
+        panelRef={logPane}
+        defaultSize={0}
         minSize={8}
         collapsible
+        onResize={(size) => setLogsOpen(size.asPercentage > 0)}
         className="bg-well border-t border-border"
       >
-        {props.logs}
+        {logsOpen && props.logs}
       </Panel>
     </Group>
+    <div className="shrink-0 border-t border-border bg-panel px-3">
+      <button
+        type="button"
+        aria-controls="desktop-logs"
+        aria-expanded={logsOpen}
+        className="min-h-6 pointer-coarse:min-h-11 text-xs text-muted hover:text-text"
+        onClick={() => {
+          if (logsOpen) logPane.current?.collapse();
+          else logPane.current?.resize("22%");
+        }}
+      >
+        {logsOpen ? "Hide logs" : "Show logs"}
+      </button>
+    </div>
+    </>
   );
 }
 
-type Region = "playlist" | "jobs" | "diag" | "logs";
-
-function MobileBody(props: ShellProps) {
-  const [region, setRegion] = useState<Region>("playlist");
-  const active =
-    region === "playlist" ? props.center
-    : region === "jobs" ? props.jobs
-    : region === "diag" ? props.right
-    : props.logs;
-
+function MobileTabs({ region, onChange }: { region: Region; onChange: (region: Region) => void }) {
   const tabs: Array<{ id: Region; label: string }> = [
     { id: "playlist", label: "Playlist" },
     { id: "jobs", label: "Jobs" },
@@ -89,28 +110,25 @@ function MobileBody(props: ShellProps) {
   ];
 
   return (
-    <>
-      <div className="flex-1 min-h-0 overflow-hidden bg-bg">{active}</div>
-      {/* viewport-fit=cover: pb keeps the tabs clear of the home indicator. */}
-      <nav
-        data-testid="mobile-tabbar"
-        className="flex shrink-0 border-t border-border bg-panel pb-[env(safe-area-inset-bottom)]"
-      >
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            data-testid={`tab-mobile-${t.id}`}
-            onClick={() => setRegion(t.id)}
-            aria-current={region === t.id}
-            className={[
-              "flex-1 py-3 min-h-11 text-xs font-medium transition-colors",
-              region === t.id ? "text-accent" : "text-faint hover:text-muted",
-            ].join(" ")}
-          >
-            {t.label}
-          </button>
-        ))}
-      </nav>
-    </>
+    <nav
+      data-testid="mobile-tabbar"
+      className="flex shrink-0 border-t border-border bg-panel pb-[env(safe-area-inset-bottom)]"
+    >
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          data-testid={`tab-mobile-${t.id}`}
+          onClick={() => onChange(t.id)}
+          aria-current={region === t.id}
+          className={[
+            "flex-1 py-3 min-h-11 text-xs font-medium transition-colors",
+            region === t.id ? "text-accent" : "text-faint hover:text-muted",
+          ].join(" ")}
+        >
+          {t.label}
+        </button>
+      ))}
+    </nav>
   );
 }

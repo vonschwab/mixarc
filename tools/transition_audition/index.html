@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#171617">
+  <title>MixArc · Blind listening test</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>MixArc</div>
+      <span id="round-label" class="topbar-label">Listening test</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="intro">
+      <h1>Blind transition test</h1>
+      <p>Listen to the end of one track and the beginning of the next. Rate how naturally the two fit together.</p>
+    </div>
+    <p id="startup" role="status">Loading your listening test…</p>
+
+    <div id="workspace" class="workspace" hidden>
+      <section class="card deck" aria-labelledby="pair-title">
+        <div class="deck-heading">
+          <h2 id="pair-title" tabindex="-1">Transition <span id="pair-number"></span></h2>
+          <span id="save-status" class="status" role="status"></span>
+        </div>
+        <div class="player">
+          <div class="track-zones" aria-hidden="true">
+            <div class="zone zone-a"><span class="zone-letter">A</span><span>Outgoing track <small id="outgoing-length"></small></span></div>
+            <div class="zone zone-b"><span class="zone-letter">B</span><span>Incoming track <small id="incoming-length"></small></span></div>
+          </div>
+          <div class="timeline">
+            <label class="sr-only" for="seek">Playback position</label>
+            <input id="seek" type="range" min="0" max="20" step="0.05" value="0" disabled>
+            <span id="handoff-marker" class="handoff-marker" aria-hidden="true"></span>
+          </div>
+          <div class="time-row" aria-hidden="true"><span id="elapsed">0:00</span><span>Handoff</span><span id="duration">0:20</span></div>
+          <div class="transport">
+            <button id="play" type="button" class="play-button" disabled><span class="play-icon" aria-hidden="true"></span><span id="play-label">Play transition</span></button>
+            <button id="replay" type="button" class="quiet-button" disabled>Replay handoff</button>
+          </div>
+          <p id="audio-status" class="audio-status" role="status"></p>
+          <button id="retry" type="button" class="quiet-button" hidden>Retry audio</button>
+          <audio id="audio" preload="auto"></audio>
+        </div>
+
+        <fieldset class="ratings">
+          <legend>How did the handoff sound?</legend>
+          <div class="rating-row" id="rating-row">
+            <button type="button" data-score="1" aria-pressed="false"><strong>1</strong><span>Jarring</span></button>
+            <button type="button" data-score="2" aria-pressed="false"><strong>2</strong><span>Rough</span></button>
+            <button type="button" data-score="3" aria-pressed="false"><strong>3</strong><span>Okay</span></button>
+            <button type="button" data-score="4" aria-pressed="false"><strong>4</strong><span>Smooth</span></button>
+            <button type="button" data-score="5" aria-pressed="false"><strong>5</strong><span>Seamless</span></button>
+          </div>
+        </fieldset>
+
+        <details id="flag-panel" class="flag-panel" hidden>
+          <summary>Flag silence or speech</summary>
+          <p>Flag the pair if silence or spoken audio dominates the handoff.</p>
+          <div class="flag-buttons">
+            <button type="button" class="quiet-button" data-flag="silence" aria-pressed="false">Mostly silence</button>
+            <button type="button" class="quiet-button" data-flag="speech" aria-pressed="false">Talking or skit</button>
+          </div>
+        </details>
+
+        <div class="deck-footer">
+          <button id="previous" type="button" class="secondary-button">Previous</button>
+          <button id="next" type="button" class="secondary-button next-button">Next transition</button>
+        </div>
+      </section>
+
+      <aside class="card progress-card" aria-labelledby="progress-title">
+        <h2 id="progress-title">Your progress</h2>
+        <p id="progress-text" class="progress-text"></p>
+        <progress id="progress" value="0" max="12" aria-labelledby="progress-title"></progress>
+        <div id="pair-grid" class="pair-grid" aria-label="Choose a transition"></div>
+        <p class="progress-note">Responses save on this computer.</p>
+        <button id="review" type="button" class="secondary-button review-button" hidden>Review ratings</button>
+      </aside>
+    </div>
+
+    <section id="summary" class="card summary" aria-labelledby="summary-title" hidden>
+      <h2 id="summary-title" tabindex="-1">Your responses are saved</h2>
+      <p>Copy your responses to share in the MixArc conversation.</p>
+      <ol id="summary-scores" class="summary-scores"></ol>
+      <div class="summary-actions">
+        <button id="copy" type="button" class="play-button">Copy ratings</button>
+        <button id="edit" type="button" class="secondary-button">Back to transitions</button>
+        <span id="copy-status" class="status" role="status"></span>
+      </div>
+      <label id="copy-fallback" class="copy-fallback" hidden>Ratings to copy<textarea id="copy-text" rows="2" readonly></textarea></label>
+    </section>
+  </main>
+</body>
+</html>

@@ -104,7 +104,6 @@ def test_ds_pipeline_can_generate_with_layered_graph_source(tmp_path):
         initial_beam_width=4,
         max_beam_width=4,
         max_expansion_attempts=1,
-        segment_pool_strategy="segment_scored",
         segment_pool_max=8,
         max_segment_pool_max=8,
         progress_enabled=False,

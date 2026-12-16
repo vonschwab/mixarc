@@ -4,7 +4,7 @@ Orientation map of the system as it runs today. This is the **layer-1 map** — 
 are and how they fit. Two companions go deeper:
 
 - [`TECHNICAL_PLAYLIST_GENERATION_FLOW.md`](TECHNICAL_PLAYLIST_GENERATION_FLOW.md) — the
-  code-level walkthrough of a single generation (`file:line` through every phase).
+  code-level walkthrough of a single generation, phase by phase, by file and function name.
 - [`DESIGN_RATIONALE.md`](DESIGN_RATIONALE.md) — **why** the system is shaped this way: the
   experiments, the results, and what was tried and rejected. This doc states *what is*; that doc
   records *why*. Where a choice here looks arbitrary, the rationale doc has the evidence.
@@ -15,8 +15,7 @@ are and how they fit. Two companions go deeper:
 > (2) **`config.example.yaml`** is the *shipped* template — the validated stack turned **on**
 > (this is what a new install copies). (3) **`config.yaml`** (gitignored) is the *live* config on
 > one machine. This doc describes the **shipped** behavior and names the key so you can see the
-> rollback. A few validated levers are on in the live config but not yet in the shipped template
-> — those divergences are called out where they matter.
+> rollback. Where a machine's live config differs from the template, the doc says so.
 
 ---
 
@@ -31,7 +30,7 @@ are and how they fit. Two companions go deeper:
 │                                  DB feats  MuQ      Claude      apply     release_effective_genres            │
 │                                  (energy) embeds   (Sonnet)    (no-LLM)   (metadata.db — the genre AUTHORITY) │
 │                                                                                                               │
-│         → genre-sim → artifacts → energy → popularity → genre-embedding → verify                              │
+│         → genre-sim → artifacts → energy → voice → popularity → genre-embedding → verify                      │
 │                          │                                                    │                               │
 │                          ▼  (auto-folds the MuQ sidecar into the artifact)    ▼                               │
 │              data_matrices_step1.npz  ──►  X_sonic_muq (512-d) + genre + energy matrices                      │
@@ -55,7 +54,7 @@ enrich offline and never gate a generation):
 
 - **Offline** does all the heavy, networked, irreversible work **once**: filesystem scan, genre
   fetch + Claude adjudication, audio embedding, artifact build. It writes the irreplaceable
-  stores (`metadata.db`, the MuQ shards/sidecar).
+  stores (`metadata.db`, the MuQ sidecar).
 - **Runtime** is warm and fast: load the prebuilt artifact, build a candidate pool, beam-search
   bridges, recover weak edges, export. No network, no writes to the irreplaceable stores.
 
@@ -73,13 +72,14 @@ current stage list is in [`GOLDEN_COMMANDS.md`](GOLDEN_COMMANDS.md); the load-be
 | `scan` | Filesystem scan (incremental; `--force` = full) + orphan cleanup. |
 | `genres` / `discogs` / `lastfm` | Fetch artist/release genres + top tags from MusicBrainz / Discogs / Last.fm into the enrichment sidecar (deterministic, no LLM). |
 | `sonic` | Per-track DB audio features (BPM, onset rate, etc. — used by the pace axis; the tower sonic space itself was removed, see below). |
-| `muq` | Extracts the **MuQ** sonic embedding into resumable shards → `muq_sidecar.npz` (`src/analyze/muq_runner.py`). |
+| `muq` | Extracts the **MuQ** sonic embedding into one `muq_sidecar.npz` (`src/analyze/muq_runner.py`; incremental, saved atomically every 500 tracks, previous file kept as `.bak_<stamp>`), then scans each track's first and last 10 s into the intro/outro companion (`src/analyze/muq_endpoint_scan.py`; checkpointed, resumable). |
 | `adjudicate` | **Album-grain Claude (Sonnet) genre adjudication** — the production genre path. |
 | `apply` | Deterministic (no-LLM) materialize of adjudications; escalations → human review queue. |
 | `publish` | Writes `release_effective_genres` — **the genre authority**. |
 | `genre-sim` | Builds the genre similarity matrix (graph-based). |
 | `artifacts` | Builds `data_matrices_step1.npz`, then **auto-folds** the MuQ sidecar into it (`fold_muq`). |
 | `energy` | Essentia arousal/valence/danceability sidecar (WSL-only; the pace/energy axis). |
+| `voice` | Essentia voice-probability sidecar (WSL-only; the Instrumental checkbox). |
 | `popularity` | Last.fm top-tracks popularity sidecar (for popular-seeds / bangers). |
 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (used by genre steering + tag-steering). |
 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, and **`X_sonic_variant` must equal the configured variant or it errors loudly**. |
@@ -114,9 +114,9 @@ a startup error, never a silent fallback.
 |----------|-----|
 | Model | `OpenMuQ/MuQ-MuLan-large` (contrastive audio-text) |
 | Dim | 512 |
-| Clip | middle 10s @ 24 kHz |
+| Clip | middle 10 s @ 24 kHz (whole-track vector); first and last 10 s @ 24 kHz (intro and outro vectors, companion file) |
 | Post-processing | **`center_l2`** — mean-center over the library, then L2-normalize (*not* whitened; whitening was tested and hurt MuQ, which is already well-conditioned) |
-| Build | `muq` stage → `src/analyze/muq_runner.py` → `muq_sidecar.npz` → `fold_muq_into_artifact.py` (auto-folded by the `artifacts` stage) |
+| Build | `muq` stage → `src/analyze/muq_runner.py` → `muq_sidecar.npz` → `fold_muq_into_artifact.py` (auto-folded by the `artifacts` stage). Intro/outro: `src/analyze/muq_endpoint_scan.py` → `data_matrices_step1_muq_endpoints_10s.npz` next to the artifact |
 
 > **Why MuQ, and why a contrastive model.** The hand-built towers were perceptually coarse (the
 > dominant timbre tower rated Metallica ≈ Yeah Yeah Yeahs). A learned acoustic model (MERT) beat
@@ -126,12 +126,23 @@ a startup error, never a silent fallback.
 > outright, and the towers/MERT code was deleted. The full towers → MERT → MuQ arc is in
 > [`DESIGN_RATIONALE.md`](DESIGN_RATIONALE.md).
 
-**Transitions.** Edge quality is a calibrated logistic of the cosine (`pier_bridge/vec.py`),
-single-sourced so the beam scorer and the post-hoc reporter never diverge; calibration is keyed
-to the variant (`TRANSITION_CALIB_BY_VARIANT` — `muq` centered at 0.594). It replaced a linear
-`(x+1)/2` rescale that crushed the good-vs-bad edge gap from 72% to 8%. Because the space is a
-single contrastive embedding, there is no rhythm/timbre/harmony reweighting — the old
-`transition_weights` / `tower_weights` knobs were removed with the towers.
+**Transitions.** Edge quality `T` is the sum of two calibrated logistics of centered cosines:
+**20%** the outro → intro cosine (the outgoing track's last 10 s against the incoming track's first
+10 s) on its own sigmoid (`ENDPOINT_TRANSITION_CALIB_BY_VARIANT`, `muq` centered at 0.20, scale
+0.10), and **80%** the whole-track cosine on the per-variant sigmoid (`TRANSITION_CALIB_BY_VARIANT`,
+`muq` centered at 0.594, scale 0.092). The two sigmoids differ because the outro → intro cosine
+sits in a much lower band than the whole-track cosine. Both live in
+`src/playlist/transition_metrics.py` and `pier_bridge/vec.py`, single-sourced so the beam scorer,
+the repair passes and the post-hoc reporter never diverge. The split is tunable at
+`pier_bridge.transition_scoring` ([`PLAYLIST_ORDERING_TUNING.md`](PLAYLIST_ORDERING_TUNING.md)
+Knob 3b). A track without an intro/outro scan falls back to its whole-track vector, so any handoff
+touching it is scored on the whole track only. Each generation reports how many handoffs were
+scored on outro → intro, and `tools/doctor.py` checks how much of the library has been scanned.
+Seed ordering and tag-anchor placement compare piers by whole-track cosine only: piers are never
+adjacent in the playlist, so one pier's intro or outro says nothing about a handoff. The logistic
+replaced a linear `(x+1)/2` rescale that crushed the good-vs-bad edge gap from 72% to 8%. Because
+the space is a single contrastive embedding, there is no rhythm/timbre/harmony reweighting — the
+old `transition_weights` / `tower_weights` knobs were removed with the towers.
 
 ---
 
@@ -143,8 +154,8 @@ Genres are a **graph on a real taxonomy**, not free-text tags.
   stage, read **only** through `src/genre/authority.py`. Every genre consumer goes through that
   facade — including the new artist-tag reader `resolved_genres_for_artist` (below), which stays
   inside the authority tables and excludes `inferred_family` hub genres.
-- **Taxonomy graph:** `data/layered_genre_taxonomy.yaml` (a living, GUI-grown artifact — ~465+
-  active canonical genre nodes). `graph_similarity.py` scores genre pairs over this graph, with a
+- **Taxonomy graph:** `data/layered_genre_taxonomy.yaml` (a living, GUI-grown artifact — 679
+  canonical genre rows in `genre_graph_canonical_genres`). `graph_similarity.py` scores genre pairs over this graph, with a
   **hub guard** that caps broad family/umbrella nodes so hub genres can't glue the whole matrix
   together (the IDF lesson, applied to the graph).
 - **Metric = `max`.** Runtime genre-edge similarity is the *max* tag-pair similarity over the two
@@ -157,6 +168,9 @@ Genres are a **graph on a real taxonomy**, not free-text tags.
 - **Tag-steering (artist mode):** a soft, per-request lean toward genre tags the user picks from
   the seed artist's own published genres — see the levers under Runtime. It reuses the dense
   genre embedding and the authority reader; with no tags selected it is byte-identical to legacy.
+  Seeds mode offers the same chips from the staged seeds' genres; there the lean comes from
+  tag-leaning waypoints and a gentle beam nudge, since the piers are the user's own tracks
+  (`PLAYLIST_ORDERING_TUNING.md` Knob 6d).
 
 The artifact bakes graph-resolved genres (`genre_source: graph`); GUI chips are ordered
 most-specific → broadest (`granularity.py`).
@@ -165,12 +179,14 @@ most-specific → broadest (`granularity.py`).
 
 ## Runtime: the pier-bridge engine
 
-Every playlist is built by the **pier-bridge** topology (the legacy greedy constructor is dead
-code, unconditionally bypassed):
+Every playlist is built by the **pier-bridge** topology (the older greedy constructor was removed):
 
 1. Seed tracks become fixed **piers**. For an artist, its catalog is medoid-clustered into piers
-   (`artist_style`) — *when `artist_style.enabled`*; otherwise a legacy per-seed selection runs.
-2. Piers are ordered for bridgeability; each adjacent pair defines a **segment**.
+   (`artist_style`, shipped `enabled: true`); with it off, a per-seed selection runs.
+2. Piers are ordered for bridgeability (whole-track similarity); each adjacent pair defines a
+   **segment**. In seeds mode the listener can pin a seed first or last with the **First** and
+   **Last** buttons (request field `seed_positions`: `0` first, `-1` last); unlocked seeds are
+   placed for the best flow (`pier_bridge/seed_locks.py`, `pier_bridge/seeds.py`).
 3. Each segment is filled by a **constrained beam search** through the MuQ space — per-step score
    = transition + bridge (harmonic-mean similarity to both piers) + soft genre/pace penalties.
 4. **Anti-sag scoring** keeps interiors from collapsing into the generic local average
@@ -208,7 +224,7 @@ Knob-level detail (triggers, per-pass config, known limits like the deadzone and
 repair/reporter T-mismatch) is in [`PLAYLIST_ORDERING_TUNING.md`](PLAYLIST_ORDERING_TUNING.md).
 
 **Time budget.** `generation_budget_s` bounds a whole generation; the shipped default is `0`
-(disabled — quality-first). There is a 90 s hard ceiling as a design target.
+(disabled — quality-first).
 
 ---
 
@@ -221,7 +237,7 @@ other three gate the candidate pool.**
 |------|----------|--------|
 | `cohesion_mode` | beam tightness (per-mode bridge floors + edge weights) | strict / narrow / dynamic / discover |
 | `genre_mode` | genre pool gating + admission floor | strict / narrow / dynamic / discover / off |
-| `sonic_mode` | sonic pool gating | strict / narrow / dynamic / off |
+| `sonic_mode` | sonic pool gating | strict / narrow / dynamic / discover / off |
 | `pace_mode` | rhythm/tempo gating (BPM + onset bands) | strict / narrow / dynamic / off |
 
 All default to `dynamic`. The per-mode pier-bridge knobs are keyed by `cohesion_mode`.
@@ -257,6 +273,11 @@ Browser (React SPA, web/dist) ──/api + /ws──► FastAPI (src/playlist_we
   strings directly, so a test/harness that bypasses policy will see modes as inert (a known
   false-negative trap).
 - `tools/serve_web.py` rebuilds `web/dist` on every launch (unless `--no-build`), default port 8770.
+- Track search builds an in-memory SQLite trigram index after the first eligible response.
+  The index only supplies candidates. The existing substring predicates, relevance order,
+  pagination, and genre lookups still operate on the library data. Searches use the live
+  query while the index builds, after library commits, or on SQLite builds without trigram
+  support. The index reads the metadata database in read-only mode and needs no migration.
 
 ---
 
@@ -267,7 +288,8 @@ Browser (React SPA, web/dist) ──/api + /ws──► FastAPI (src/playlist_we
 | `data/metadata.db` | Track DB + `release_effective_genres` (genre authority) | **Yes** — days to re-analyze. 2× confirm + backup before any write. |
 | `data/ai_genre_enrichment.db` | Enrichment sidecar: adjudications, escalation + review queues, taxonomy decisions | Regenerable but costly. |
 | `data/artifacts/beat3tower_32k/data_matrices_step1.npz` | The generation artifact: `X_sonic_muq` + genre + energy matrices | Rebuildable from the sidecars. |
-| `.../muq_shards/` + `muq_sidecar.npz` | MuQ embeddings | **Yes** in practice — a full re-scan is expensive. |
+| `data/artifacts/beat3tower_32k/muq_sidecar.npz` | MuQ whole-track embeddings | **Yes** in practice — a full re-scan is many CPU hours. The `muq` stage backs it up before overwriting. |
+| `.../data_matrices_step1_muq_endpoints_10s.npz` + `data/artifacts/muq_endpoints_10s/` | MuQ intro/outro vectors and their scan checkpoint | Rebuildable, but a full scan is many CPU hours. |
 | `data/archive/mert_2026/` | Archived MERT shards/sidecar/transform + the 2DFTM harmony sidecar | Historical rollback material (kept, not deleted). |
 | `data/layered_genre_taxonomy.yaml` | The genre taxonomy graph | Living artifact, GUI-editable. |
 

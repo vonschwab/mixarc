@@ -108,7 +108,7 @@ flags uniformly:
 | `--log-level {DEBUG,INFO,WARNING,ERROR}` | Console level (default `INFO`) |
 | `--debug` | Shortcut for `--log-level DEBUG`; wins over `--quiet` |
 | `--quiet` | Shortcut for `--log-level WARNING` |
-| `--log-file PATH` | Also write full-detail logs to this file |
+| `--log-file PATH` | Also write full-detail logs to this file (`main_app.py` defaults it to `playlist_generator.log` in the working directory) |
 | `--show-run-id` | Include `run_id` in console output even below DEBUG |
 
 `resolve_log_level(args)` applies the precedence (`--debug` > `--quiet` > `--log-level`).
@@ -119,10 +119,9 @@ flags uniformly:
 > also flips `ProgressLogger` into per-item DEBUG mode (see below). The
 > `--progress` / `--no-progress` / `--progress-interval` / `--progress-every` flags exist **only**
 > on `scripts/analyze_library.py` and `scripts/scan_library.py` — `main_app.py` has no progress
-> flags (a single generation run doesn't have a meaningful progress bar). And `main_app.py`
-> parses `--show-run-id` via `add_logging_args()` but never forwards it to `configure_logging()`
-> — on that entrypoint the flag is currently inert. If you need `run_id` on a CLI generation run,
-> use `--log-file` (file output always includes it) or `--debug`.
+> flags (a single generation run doesn't have a meaningful progress bar). On
+> `main_app.py`, `--show-run-id` is forwarded to `configure_logging()`; the log file always
+> includes `run_id` either way.
 
 ### Implementation
 
@@ -147,7 +146,7 @@ configure_logging(level=level, log_file=args.log_file)
 ```python
 # main_app.py (entrypoint)
 from src.logging_utils import configure_logging
-configure_logging(level='INFO', log_file='playlist_generator.log')
+configure_logging(level=log_level, log_file=log_file, show_run_id=args.show_run_id)
 
 # src/playlist/pipeline/core.py (library module)
 import logging
@@ -239,9 +238,29 @@ Key mechanics:
 - **The run ends with a written JSON report** (`analyze_run_report.json`) plus a `RUN RECAP` line
   and a per-stage recap table at INFO, so a human can read the whole run's outcome without
   opening the JSON.
+- **Pre-run backup.** Before the first stage that writes `metadata.db`, the run logs `Backing up
+  ... before stage '<stage>' writes to it` and then `metadata.db backed up (integrity ok) -> <path>`.
+  If the backup fails the run logs `Pre-run metadata.db backup failed; stopping before any write`
+  and stops.
+- **Failed external lookups.** A stage that asks MusicBrainz logs a WARNING such as `Artist genres:
+  N of M artists failed ...` when requests failed; those rows are stored as `failed` and retried
+  next run.
 - **Cancellation is checked between stages** (`cancellation_check`), and the web worker calls
   `run_pipeline(args, console_logging=False)` to suppress stdout duplication while still writing
   the log file — the NDJSON handler (see below) is the console for that path instead.
+
+Each Analyze Library run also writes its own full-DEBUG file, `logs/analyze/<YYYY-MM-DD_HHMMSS>_<run id>.log`
+(settings: `logging.analyze_logs.*`, default kept 30 days).
+
+---
+
+## Per-playlist log files
+
+Every generation (CLI or browser) writes one file, `logs/playlists/<YYYY-MM-DD_HHMMSS>_<mode>_<id>.log`,
+at full DEBUG regardless of the console or GUI level, and ends it with `Playlist request finished:
+status=... elapsed_s=...`. This is the first place to look when a playlist comes out wrong.
+Settings: `logging.playlist_logs.{enabled,dir,retention_days,level}`; files older than
+`retention_days` (default 30) are removed after each generation.
 
 ---
 
@@ -315,8 +334,7 @@ the accepted length, from that accepted attempt's own stats. The line (and `corr
 the playlist stats) now always describes the corridor that actually supplied the segment's emitted
 tracks, including under variable-bridge-length re-entry — see
 `tests/integration/test_corridor_pooling.py`'s
-`test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry` and
-`.superpowers/sdd/p1-healthline-fix-report.md` for the fix writeup.
+`test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry`.
 
 **The widening-ladder lines**, emitted only when the quality trigger (`min_edge_T <
 transition_floor`) fires:
@@ -352,7 +370,7 @@ firing (so a near-miss is visible even when nothing triggers):
 
 ```
 Tail-DP seg 2: trigger floor=0.540 (source=relative, base=0.30, relative_threshold=0.540, segment_mean_T=0.790)
-Edge repair: trigger floor=0.563 (source=relative, base=0.30, relative_threshold=0.563, playlist_mean_T=0.813)
+Edge repair: trigger floor=0.563 (source=relative, base=0.30, relative_threshold=0.563, playlist_mean_T=0.813)   [DEBUG]
 ```
 
 - `source` — `"relative"` when `reference_mean - relative_epsilon` beat the absolute floor;
@@ -365,18 +383,18 @@ Edge repair: trigger floor=0.563 (source=relative, base=0.30, relative_threshold
   (pre-swap segment mean for tail-DP; pre-repair playlist mean for edge repair), same `T` currency
   as the beam and reporter.
 
-**Whether the pass actually fired** is stated in its own INFO summary line, which now also carries
-the trigger source:
+**Whether the pass actually fired** is stated in INFO lines. Tail-DP states the window change and
+trigger; edge repair logs one line per swap and a summary when any edge triggered:
 
 ```
 Tail-DP seg 2: window min 0.240 -> 0.810 (swapped [...] -> [...]) [trigger=relative floor=0.540]
-Edge repair: swapped pos=1 worst-T 0.452 -> 0.730 (t_floor=0.30 trigger=relative relative_threshold=0.563)
+Edge repair: pos=1 swapped 8f2c01 -> 3ab7e9, worst-T 0.452 -> 0.730
+Edge repair summary: triggered=2 repaired=1 left_alone=1 (t_floor=0.30 trigger=relative relative_threshold=0.563)
 ```
 
-A corpus where `trigger=relative` never appears (every fired pass shows `trigger=absolute`) means
-the relative arm isn't adding anything beyond the legacy absolute floor on that corpus — not
-necessarily a problem, but worth checking against `relative_epsilon`'s current value if you expected
-it to bind.
+If `trigger=relative` never appears (every fired pass shows `trigger=absolute`), the relative arm
+adds nothing beyond the absolute floor on that library; check `relative_epsilon` if you expected
+it to bind. Set `PLAYLIST_DIAG_REPAIR_REFUSALS=1` to log every edge-repair refusal.
 
 ## Pier-support demotion + arc-aware ordering lines (Phase 2 Task 3, 2026-07)
 
@@ -407,6 +425,41 @@ silent no-ops by design).
 
 ---
 
+## Effective-constraint and radio-programming lines (2026-12)
+
+Every generation states which constraints are configured and which are actually active, once
+at the start and once at final validation. Grep these before concluding a rule did or did not
+apply.
+
+| Line prefix | Logger | When | What it proves |
+|---|---|---|---|
+| `Effective constraints \| artist diversity:` | `src.playlist.constraint_report` | generation start | The configured cap and how it is enforced (playlist-wide, seeds counted). |
+| `Effective constraints \| artist gap:` | same | start | The min-gap in force. |
+| `Effective constraints \| freshness: ENABLED/DISABLED` | same | start | Whether personal Last.fm exclusions are active. `DISABLED` keeps the stored window and play-count but marks them inactive. |
+| `Effective constraints \| skip recent seeds:` | same | start | Independent of the Freshness switch. |
+| `Effective constraints \| radio history:` | same | start | The radio channel whose history is applied (`channel=...`), or `no channel selected`. |
+| `Effective constraints \| seed locks:` | same | start, Seeds mode | Which seeds are locked first or last, and any lock dropped (unused seed, bad position, slot clash). |
+| `Effective constraints \| radio channel:` / `artist rotation:` / `track cooldown:` / `seed overrides:` | same | start, radio runs only | Channel and episode number, each rule's state, the episodes it draws on, and how many identities and library tracks it excludes. |
+| `Freshness filter disabled: skipping Last.fm scrobble fetch` | `src.playlist_generator` | start | No scrobbles were fetched; `Last.fm recency exclusions:` must not appear in the same run. |
+| `Radio seed override \|` (WARNING) | `src.radio_programming` | start | An explicit seed conflicts with a channel rule and was kept on purpose; names the earlier episode. |
+| `Artist diversity policy:` | `src.playlist.pier_bridge_builder` | build start | The cap the beam enforces and how many piers were counted against it. |
+| `post_order_validation: artists \|` | `src.playlist.pipeline.post_validation` | final validation | `distinct_artist_identities`, `duplicate_identities` (and how many were requested by seeds), `diversity_violations`. |
+| `stage=post_order_validation \| ... freshness=... radio_history_exclusions=...` | `src.playlist_generator` | final validation | The same effective settings the pool was built with. |
+| `Radio programming validation \| ... artist_overlap= track_overlap= intentional_overrides= unexpected_violations=` | `src.radio_programming` | final validation | An authorized editorial decision is an `intentional override`; a programming fault is an `unexpected violation` and also surfaces as a `radio_<rule>_violation` invariant warning. |
+
+## Other generation lines worth grepping
+
+| Line | Level | Meaning |
+|---|---|---|
+| `Transition scoring: N of M handoffs scored on outro->intro` | INFO | How many of the playlist's handoffs used the exact outro-to-intro match. The rest were scored on the middle of the tracks only. It becomes a WARNING, with the library scan status appended, when 10% or more of the handoffs fall back: rescan with `python scripts/analyze_library.py` (the `muq` stage). `python tools/doctor.py` reports library-wide scan coverage. |
+| `Instrumental lean: N of M tracks have no voice data; treated as the library mean (x)` | INFO | Instrumental checkbox on; tracks without a stored voice probability get the library mean. |
+| `Instrumental lean ON but ...; the lean does nothing this run` | WARNING | The weight is 0 or no voice data exists (run the `energy` stage). |
+| `duration_penalty_enabled=True but ...; the long-track penalty and cutoff do not act this run` | WARNING | The library has no durations or the seeds have no known duration. |
+| `Config key '...' is RETIRED (...). Remove it from config.yaml.` | WARNING | A retired key is still in `config.yaml`; printed once per worker process. See [`CONFIG.md`](CONFIG.md). |
+| `genre_steering_enabled=True supersedes dj_bridging_enabled; disabling dj_bridging for this run.` | INFO | Expected whenever genre steering is on. |
+
+---
+
 ## Redaction policy
 
 ### Never log
@@ -417,18 +470,26 @@ silent no-ops by design).
 - Config contents wholesale — log a hash (`config_hash` in the analyze recap above) or a redacted
   render instead
 
-### Two redaction paths — know which one actually runs
+### Output credential protection and explicit privacy redaction
 
-There are **two independent redaction implementations**, and only one of them is wired into a
-production call site:
+`CredentialRedactingFormatter` in `src/logging_utils.py` protects the CLI, shared
+file, per-playlist file, and worker logging handlers. It redacts credentials after
+message interpolation and exception formatting, including API-key URL parameters,
+quoted values, CLI flags, and Bearer/Basic credentials. It preserves ordinary paths
+and non-sensitive query fields needed for local diagnostics. This protects file
+output independently of the GUI event redactor.
+
+Both entry points also call `quiet_http_logging()` so urllib3/request-detail DEBUG
+messages do not reach playlist logs. Redaction remains active if a dependency later
+explicitly re-enables its HTTP logger. Existing retained logs are not rewritten.
+
+Two explicit redaction utilities serve additional purposes:
 
 1. **`src.logging_utils.redact()`** — regex-based, redacts API-key/token/secret/password
    patterns, Windows/Unix home directories, and email addresses; accepts extra `keys=[...]` for
-   dict-shaped text. It is unit-tested and safe to use, but as of this writing **no production
-   log call in `src/` or `scripts/` actually invokes it** — it's available infrastructure, not a
-   proven-in-use guard. If you add logging that might surface a path or secret from `main_app.py`
-   or `scripts/analyze_library.py`, wrap it in `redact()` yourself; don't assume it already
-   happens.
+   dict-shaped text. It remains an explicit privacy utility rather than an automatic
+   path anonymizer. Use it when a message also needs path/email
+   redaction; formatter-level credential protection does not anonymize local paths.
 2. **`src.playlist_gui.utils.redaction.redact_text()` / `redact_mapping()`** — the GUI/worker
    equivalent, covering API keys, `Authorization: Bearer`, URL query tokens, and CLI-flag-style
    secrets. This one **is** on every production path: `src/playlist_gui/worker.py` calls
@@ -486,6 +547,12 @@ console — the file always has more than the screen, never less.
 
 ## Browser GUI / worker logging
 
+Playlist logs include elapsed times for library reads, artifact loading and restriction,
+embedding, candidate pooling, per-segment corridor and beam attempts, and edge repair.
+Repair summaries show all refusal counts. DEBUG logs show one refusal example per reason
+by default. Set `PLAYLIST_DIAG_REPAIR_REFUSALS=1` before starting MixArc when every
+candidate refusal is needed for a diagnosis.
+
 The worker (`src/playlist_gui/worker.py`, spawned once by `src/playlist_web/app.py` — see
 [`ARCHITECTURE.md`](ARCHITECTURE.md) "Browser GUI wiring") is a separate process with its own
 logging setup, `setup_worker_logging()`:
@@ -493,8 +560,9 @@ logging setup, `setup_worker_logging()`:
 - It replaces the root logger's handlers with a single `WorkerLogHandler` that emits every log
   record as an NDJSON `{"type": "log", "level": ..., "msg": ...}` event over stdout, rather than
   formatting to a stream — the browser (not a terminal) is the console here.
-- `emit_log()` runs every message through `redact_text()` before it's ever serialized (see
-  Redaction above) — this is the one redaction path that's actually load-bearing.
+- The handler uses `CredentialRedactingFormatter`; `emit_log()` also runs every
+  message through `redact_text()` before NDJSON serialization (see Redaction above).
+  The per-playlist file handler has its own credential-safe formatter.
 - The GUI can change the worker's live log level at runtime via the `set_logging_level` command
   (`handle_set_logging_level` → `logging_utils.set_log_level()`), without restarting the worker
   subprocess.

@@ -281,6 +281,60 @@ def on_tag_track_ids_for_artist(
     return {str(r[0]): int(r[1]) for r in rows}
 
 
+def named_genre_clause(conn: sqlite3.Connection, alias: str = "reg") -> str:
+    """SQL predicate on a ``release_effective_genres`` row: the genres a release is
+    NAMED with, as opposed to hub families the graph filled in above them.
+
+    That is the observed layers (observed_leaf/legacy) plus ``inferred_family`` rows
+    whose genre is an umbrella. The publish stage files a broad genre under
+    ``inferred_family`` even when it was the tag observed on the release, so a
+    leaf-only read loses "ambient", "new age" and "soul" for exactly the releases
+    that are nothing else (467 albums carry "ambient" only there, 2026-12-15),
+    while the true hub families ("rock", "electronic", kind ``family``) sit in the
+    same layer and would crowd out every specific genre. ``kind`` tells them apart.
+
+    Falls back to the observed layers alone when the canonical table has no
+    ``kind`` column to tell them apart with.
+    """
+    observed = f"{alias}.assignment_layer IN ('observed_leaf', 'legacy')"
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(genre_graph_canonical_genres)")}
+    except sqlite3.OperationalError:
+        return observed
+    if "kind" not in columns:
+        return observed
+    return (
+        f"({observed} OR ({alias}.assignment_layer = 'inferred_family' AND EXISTS ("
+        f"SELECT 1 FROM genre_graph_canonical_genres k "
+        f"WHERE k.genre_id = {alias}.genre_id AND k.kind = 'umbrella')))"
+    )
+
+
+def genre_track_counts(conn: sqlite3.Connection, track_ids: list[str]) -> list[tuple[str, int]]:
+    """Published genres carried by ``track_ids`` as (display name, track count), most common first.
+
+    Named genres only (see ``named_genre_clause``): inferred hub families would crowd out the
+    specific genres. A track counts once per genre. One query. Returns [] for empty input or
+    absent authority tables: callers offer no suggestions, they don't crash.
+    """
+    wanted = list(dict.fromkeys(str(t) for t in track_ids if t))
+    if not wanted:
+        return []
+    ph = ",".join("?" for _ in wanted)
+    try:
+        rows = conn.execute(
+            f"SELECT COALESCE(g.name, reg.genre_id) AS name, COUNT(DISTINCT t.track_id) AS tracks "
+            f"FROM tracks t JOIN release_effective_genres reg ON reg.album_id = t.album_id "
+            f"LEFT JOIN genre_graph_canonical_genres g ON g.genre_id = reg.genre_id "
+            f"WHERE t.track_id IN ({ph}) AND {named_genre_clause(conn)} "
+            f"GROUP BY reg.genre_id ORDER BY tracks DESC, name",
+            wanted,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [(str(name), int(tracks)) for name, tracks in rows]
+
+
 def track_ids_for_genre_ids(
     conn: sqlite3.Connection,
     genre_ids: set[str],

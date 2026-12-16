@@ -1,8 +1,11 @@
 """Album-grain escalation review API round-trips against the fake worker."""
+import pytest
 from fastapi.testclient import TestClient
 
 from src.playlist_web.app import create_app
 from tests.fixtures.fake_worker import FAKE_WORKER_CMD
+
+pytestmark = pytest.mark.fake_worker
 
 
 def _client():

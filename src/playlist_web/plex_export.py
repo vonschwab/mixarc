@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.plex_exporter import PlexExportResult
 
 
 class PlexNotConfigured(RuntimeError):
@@ -21,11 +24,12 @@ def _load_plex_config(config_path: str) -> dict:
     return data.get("plex", {}) or {}
 
 
-def run_plex_export(title: str, tracks: list[dict], config_path: str) -> str:
-    """Export a playlist to Plex. Returns the Plex playlist key.
+def run_plex_export(title: str, tracks: list[dict], config_path: str) -> PlexExportResult:
+    """Export a playlist to Plex and return what was matched and created.
 
-    Raises PlexNotConfigured if plex.enabled is false or base_url/token are missing,
-    or RuntimeError on export failure.
+    Blocking (per-track Plex searches); call it off the event loop. Raises
+    PlexNotConfigured if plex.enabled is false or base_url/token are missing,
+    PlexNoMatches if no track was found in Plex, or RuntimeError on export failure.
     """
     plex = _load_plex_config(config_path)
     base_url = plex.get("base_url")
@@ -53,7 +57,4 @@ def run_plex_export(title: str, tracks: list[dict], config_path: str) -> str:
         }
         for t in tracks
     ]
-    key = exporter.export_playlist(title, plex_tracks)
-    if not key:
-        raise RuntimeError("Plex export returned no playlist key.")
-    return str(key)
+    return exporter.export(title, plex_tracks)

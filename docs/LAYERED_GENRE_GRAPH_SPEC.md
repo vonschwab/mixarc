@@ -1,6 +1,10 @@
 # Layered Genre Graph Specification
 
-Status: Draft for future implementation
+Status: Implemented. This is the original design document. The layered graph is the live genre
+authority: `data/layered_genre_taxonomy.yaml` holds the taxonomy, the `adjudicate`, `apply` and
+`publish` stages write `release_effective_genres`, and taxonomy steering routes through it. Where
+this document and the code or the YAML differ, the code and the YAML are correct. See
+[`AI_GENRE_ENRICHMENT.md`](AI_GENRE_ENRICHMENT.md) for how genres are produced and published.
 
 Last updated: 2026-06-04
 

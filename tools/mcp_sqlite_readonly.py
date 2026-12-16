@@ -29,7 +29,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+try:  # mcp >= 2: FastMCP was renamed to MCPServer
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp.exceptions import ToolError
 
 # --- Database allowlist -----------------------------------------------------
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -79,17 +84,17 @@ MAX_ROWS_CAP = 1000
 _READ_PREFIXES = ("select", "with", "pragma", "explain")
 _LEADING_COMMENT = re.compile(r"^\s*(--[^\n]*\n|/\*.*?\*/)", re.DOTALL)
 
-mcp = FastMCP("sqlite-ro")
+mcp = MCPServer("sqlite-ro")
 
 
 def _connect(database: str) -> sqlite3.Connection:
     if database not in _DBS:
-        raise ValueError(
+        raise ToolError(
             f"Unknown database {database!r}. Configured: {sorted(_DBS)}"
         )
     path = _DBS[database]
     if not path.exists():
-        raise FileNotFoundError(f"Database file not found: {path}")
+        raise ToolError(f"Database file not found: {path}")
     # mode=ro => driver-level read-only. as_posix() so the URI parses on Windows.
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
@@ -187,7 +192,7 @@ def describe_table(database: str, table: str) -> str:
             (table,),
         ).fetchone()
         if not exists:
-            raise ValueError(f"No such table/view {table!r} in {database}")
+            raise ToolError(f"No such table/view {table!r} in {database}")
         # table is now a validated identifier; quote-escape defensively anyway.
         q = '"' + table.replace('"', '""') + '"'
         cols = con.execute(f"PRAGMA table_info({q})").fetchall()
@@ -233,16 +238,19 @@ def run_query(database: str, sql: str, max_rows: int = DEFAULT_MAX_ROWS) -> str:
         max_rows: row cap (default 200, hard cap 1000).
     """
     if not _strip_leading(sql).lower().startswith(_READ_PREFIXES):
-        raise ValueError(
+        raise ToolError(
             "Only read-only statements are allowed "
             "(SELECT / WITH / PRAGMA / EXPLAIN)."
         )
     limit = max(1, min(int(max_rows), MAX_ROWS_CAP))
     con = _connect(database)
     try:
-        cur = con.execute(sql)  # single-statement; chaining raises naturally
-        cols = [d[0] for d in cur.description] if cur.description else []
-        rows = cur.fetchmany(limit + 1)
+        try:
+            cur = con.execute(sql)  # single-statement; chaining raises naturally
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchmany(limit + 1)
+        except sqlite3.Error as exc:  # syntax/schema errors are the point of this tool
+            raise ToolError(f"SQLite error: {exc}") from exc
     finally:
         con.close()
     truncated = len(rows) > limit

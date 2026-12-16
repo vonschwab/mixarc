@@ -59,6 +59,13 @@ SEEDS = [
 ]
 
 
+def _assert_length_in_band(track_ids, seeds, target):
+    """Length is a soft band: variable bridges may add up to 2 tracks per seed gap."""
+    assert target <= len(track_ids) <= target + 2 * (len(seeds) - 1), (
+        f"expected about {target} tracks, got {len(track_ids)}"
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.slow
 @_requires_artifact
@@ -103,10 +110,62 @@ def test_strong_artist_gap_enforced_across_segments():
     )
     res = generate_like_gui(seeds=SEEDS, ui=ui, length=30, random_seed=0)
 
-    assert len(res.track_ids) == 30, f"expected 30 tracks, got {len(res.track_ids)}"
+    _assert_length_in_band(res.track_ids, SEEDS, 30)
     artists = artist_at_positions(bundle, res.track_ids)
     violations = find_min_gap_violations(artists, min_gap=9)
     assert not violations, f"cross-segment min_gap=9 violated: {violations}"
+
+
+# Three Radiohead seeds from the reported 2026-09-21 run
+# (logs/playlists/2026-09-21_104951_seeds_d3a182.log) where two Smashing
+# Pumpkins bridge tracks landed only 2 slots apart under artist_spacing='normal'.
+SAME_ARTIST_SEEDS = [
+    "3bd5fb0ae00ee689cb246bfab03a38c3",  # Radiohead - Planet Telex
+    "55ea572c060677ebba68d23bc0b231ba",  # Radiohead - Airbag (Remastered)
+    "ef6da3c60d00a513cd6caecf851df661",  # Radiohead - Bones
+]
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_same_artist_seeds_keep_min_gap_for_other_artists():
+    """Regression (2026-09-21, reported live via
+    logs/playlists/2026-09-21_104951_seeds_d3a182.log): a same-artist
+    multi-seed playlist (all 3 seeds Radiohead) forced min_gap=0 GLOBALLY
+    (src/playlist_gui/policy.py's "all seeds same artist" branch, meant to
+    keep the seed artist reachable near its own piers), which also stripped
+    cross-segment gap protection from every OTHER artist -- reported as two
+    unrelated Smashing Pumpkins bridge tracks landing only 2 slots apart
+    under artist_spacing='normal' (min_gap=6), despite config.yaml's
+    constraints.min_gap: 6.
+
+    Fixed by scoping the exemption to the seed artist's own identity keys
+    (PierBridgeConfig.min_gap_exempt_artist_keys, threaded from policy.py
+    through pier_bridge_overrides.py into pier_bridge_builder.py's
+    ``_artist_keys_for_cap``) instead of zeroing min_gap for everyone.
+    RED pre-fix: min_gap=0 resolved for the whole generation, so any two
+    non-Radiohead artists could land arbitrarily close together. GREEN
+    post-fix: min_gap stays at 6 for every artist except Radiohead.
+    """
+    load_artifact_bundle.cache_clear()
+    bundle = load_artifact_bundle(str(ART), sonic_variant_override="muq")
+    ui = gui_ui_state(artist_spacing="normal")  # min_gap=6
+    res = generate_like_gui(
+        seeds=SAME_ARTIST_SEEDS,
+        ui=ui,
+        length=30,
+        random_seed=0,
+        seed_artist_keys=["radiohead", "radiohead", "radiohead"],
+    )
+
+    _assert_length_in_band(res.track_ids, SAME_ARTIST_SEEDS, 30)
+    artists = artist_at_positions(bundle, res.track_ids)
+    violations = find_min_gap_violations(artists, min_gap=6)
+    non_seed_violations = [v for v in violations if v[2].strip().lower() != "radiohead"]
+    assert not non_seed_violations, (
+        f"cross-segment min_gap=6 violated for a non-seed artist: {non_seed_violations}"
+    )
 
 
 @pytest.mark.integration
@@ -251,7 +310,7 @@ def test_pace_narrow_feasible_for_ambient_piers():
         length=30, random_seed=0,
     )
     assert res is not None
-    assert len(res.track_ids) == 30, f"expected 30 tracks, got {len(res.track_ids)}"
+    _assert_length_in_band(res.track_ids, seeds, 30)
 
 
 @pytest.mark.integration
@@ -1366,3 +1425,338 @@ def test_pier_support_demotion_bet_non_regression():
             f"support-aware demotion selected an outlier-tier pier on a healthy "
             f"artist: {tid} support={s:.3f} (with_fix={with_fix})"
         )
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_kiwi_automatic_mini_piers_respect_strong_artist_spacing(monkeypatch, caplog):
+    """October 26 log regression: generated EZTV anchors at 21/27 with min_gap=9.
+
+    Reuse the GUI config chain and the logged artist piers. Every SQLite handle
+    in this test is read-only, including helpers that normally open a RW handle.
+    """
+    original_connect = sqlite3.connect
+
+    def readonly_connect(database, *args, **kwargs):
+        if str(database) != ":memory:" and not str(database).startswith("file:"):
+            database = Path(database).resolve().as_uri() + "?mode=ro"
+            kwargs["uri"] = True
+        conn = original_connect(database, *args, **kwargs)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", readonly_connect)
+    seeds = [
+        "ae4213cc740b6641a0bf95461e367ae1", "395591eecce4bb3c0237739ef186f56c",
+        "105b66a3f69ade710621a6179100f62a", "95eb2195b165cb48bd0ec221973cd708",
+        "804f71e31d563f90d422f0f2decaaea1", "55c6cf3fc71da24f69837be63f9099ad",
+        "3dc7db2152c7089fb0cd90c7a8becea2", "909003c838b31e389a47f1a076ff26f9",
+        "e4622b5e67046d5b9ae1a8a37e15f488", "077aea4ede26659462926efdbeebc53d",
+    ]
+    bundle = load_artifact_bundle(ART, sonic_variant_override="muq")
+    if any(t not in bundle.track_id_to_index for t in seeds):
+        pytest.skip("logged Kiwi piers unavailable in this artifact")
+    with caplog.at_level(logging.INFO):
+        result = generate_like_gui(
+            seeds=seeds, seed_artist_keys=["kiwi jr"] * len(seeds), length=60,
+            cohesion_mode="dynamic", genre_mode="dynamic", sonic_mode="dynamic",
+            pace_mode="dynamic", artist_spacing="strong", popularity_mode="oops",
+        )
+    artists = artist_at_positions(bundle, result.track_ids)
+    violations = [v for v in find_min_gap_violations(artists, 9) if "kiwi" not in v[2].lower()]
+    assert not violations, violations
+    assert result.metrics["below_floor"] == 0
+    assert result.metrics["p10_transition"] is not None
+    assert "Mini-piers:" in caplog.text
+    assert "BPM loaded:" in caplog.text
+    assert "BPM load failed" not in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_steinbrink_exclusions_keep_search_repair_and_report_scores_aligned(monkeypatch, caplog):
+    """Logged artist piers + GUI config, with deterministic pre-order exclusions.
+
+    This pins score agreement after restriction; it does not recreate live
+    Last.fm history or assert that a fixed outlier pier is musically repaired.
+    """
+    from src.playlist.artist_identity_resolver import ArtistIdentityConfig, resolve_artist_identity_keys
+    from src.playlist.pipeline.post_validation import find_artist_gap_violations
+
+    original_connect = sqlite3.connect
+
+    def readonly_connect(database, *args, **kwargs):
+        if str(database) != ":memory:" and not str(database).startswith("file:"):
+            database = Path(database).resolve().as_uri() + "?mode=ro"
+            kwargs["uri"] = True
+        conn = original_connect(database, *args, **kwargs)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", readonly_connect)
+    seeds = [
+        "3a237127788fc102b68d6dc090a56bd0", "f824d5ef130858f38cb7e2b05f2e341e",
+        "0096e51ff2686e34f7cb0b1b28da697c", "2d720cbb944f44da28d75ef51d9255d5",
+        "c448546d014b86ef00e7b8babead0b51", "59d542412eeaa42863de6232aed49c21",
+        "a684317758b07628ae024a8fb322e326", "c41fd05bf09c09753b7e6b61c1cea2f3",
+        "74b172401de4e4a77c990758f8f6d5c5", "2e4aa3d96d40df5b5029a430139db8d7",
+        "f5ac0ac25afa98adb304f895c7eba10b", "bbcab57824115a8eb4222685a7592104",
+    ]
+    bundle = load_artifact_bundle(ART, sonic_variant_override="muq")
+    if any(t not in bundle.track_id_to_index for t in seeds):
+        pytest.skip("logged Steinbrink piers unavailable in this artifact")
+    excluded = {str(tid) for tid in bundle.track_ids[::7]} - set(seeds)
+    captured = {}
+    original_builder = _pipeline_core.build_pier_bridge_playlist
+
+    def capture_builder(**kwargs):
+        result = original_builder(**kwargs)
+        captured["edges"] = result.stats["edge_scores"]
+        captured["artist_counts"] = result.stats["artist_counts"]
+        # Publishing config's variant can reload the cached bundle. Compare
+        # reference values rather than Python object identity across reloads.
+        assert kwargs["bundle"].sonic_centering.track_count == len(bundle.track_ids)
+        np.testing.assert_array_equal(kwargs["bundle"].sonic_centering.full, bundle.sonic_centering.full)
+        assert len(kwargs["bundle"].track_ids) < len(bundle.track_ids)
+        return result
+
+    monkeypatch.setattr(_pipeline_core, "build_pier_bridge_playlist", capture_builder)
+    with caplog.at_level(logging.INFO):
+        result = generate_like_gui(
+            seeds=seeds, length=60, excluded_track_ids=excluded,
+            ui=gui_ui_state(mode="artist", track_count=60, cohesion_mode="dynamic",
+                            genre_mode="dynamic", sonic_mode="dynamic", pace_mode="dynamic",
+                            artist_spacing="strong", popularity_mode="on"),
+            artist_style_enabled=True, artist_playlist=True,
+        )
+    assert not (set(result.track_ids) & excluded)
+    assert set(seeds) <= set(result.track_ids)
+    final_edges = result.playlist_stats["playlist"]["edge_scores"]
+    assert result.metrics["artist_counts"] == captured["artist_counts"]
+    assert [(e["prev_id"], e["cur_id"]) for e in captured["edges"]] == [
+        (e["prev_id"], e["cur_id"]) for e in final_edges
+    ]
+    np.testing.assert_allclose([e["T"] for e in captured["edges"]], [e["T"] for e in final_edges], atol=1e-8, rtol=0)
+    artists = artist_at_positions(bundle, result.track_ids)
+    identities = [resolve_artist_identity_keys(a, ArtistIdentityConfig(enabled=True)) for a in artists]
+    assert not find_artist_gap_violations(
+        identities, 9, pier_positions=[i for i, tid in enumerate(result.track_ids) if tid in seeds],
+    )
+    assert "BPM loaded:" in caplog.text
+    assert "BPM load failed" not in caplog.text
+
+
+# ── One Each is playlist-wide and counts seed artists (2026-12-14) ────────────
+# Bummer Camp run 284c768a: Seeds mode, Range Open / Flow Normal / Pace Natural,
+# Artist gap Strong, Artist diversity One Each, Bangers on, 25 tracks. The
+# playlist came back with Early Day Miners at 07 (the seed "Comfort/Guilt") and
+# again at 20 ("Into Pines", a bridge pick): the cap ledger only counted bridge
+# picks, so a seed artist more than min_gap away from its own pier read as
+# unused. This run exercises corridor widening, variable bridge length and
+# tail-DP in situ -- the logged run went through all three.
+BUMMER_CAMP_SEEDS = [
+    "5db669f2081c14954e32143a980b39e8",  # Early Day Miners - Comfort/Guilt
+    "2ac24899e35a997e81a998cca570930e",  # 22º Halo - Bird Sanctuary
+    "40deeed5d67f6aa8361e55ac8c519a0f",  # @ - Autosmile
+    "ed9f9aa3ea5f4433b2eeadcc0db507ae",  # Fog Lake - monster
+    "60dc47b691be192cc3ceeb520a59445f",  # Shy Boys - Disconnect
+]
+_BUMMER_CAMP_BANGERS = {
+    "playlists": {"ds_pipeline": {"pier_bridge": {"popularity_rank_cutoff": 50}}}
+}
+_BUMMER_CAMP_CACHE: dict = {}
+
+
+def _canonical_artist_sets(bundle, track_ids):
+    from src.playlist.artist_identity_resolver import (
+        ArtistIdentityConfig,
+        resolve_canonical_artist_keys,
+    )
+
+    cfg = ArtistIdentityConfig(enabled=True)
+    return [
+        resolve_canonical_artist_keys(
+            str(bundle.track_artists[bundle.track_id_to_index[str(tid)]]), cfg
+        )
+        for tid in track_ids
+    ]
+
+
+def _bummer_camp_generation(diversity_mode: str):
+    if diversity_mode not in _BUMMER_CAMP_CACHE:
+        bundle = _load_bundle_for_seed_lookup()
+        missing = [s for s in BUMMER_CAMP_SEEDS if s not in bundle.track_id_to_index]
+        if missing:
+            pytest.skip(f"Bummer Camp seed tracks not in this artifact: {missing}")
+        seed_keys = [
+            str(bundle.artist_keys[bundle.track_id_to_index[s]]) for s in BUMMER_CAMP_SEEDS
+        ]
+        result = generate_like_gui(
+            seeds=BUMMER_CAMP_SEEDS,
+            seed_artist_keys=seed_keys,
+            cohesion_mode="dynamic", genre_mode="dynamic", sonic_mode="dynamic",
+            pace_mode="dynamic", artist_spacing="strong",
+            artist_diversity_mode=diversity_mode,
+            length=25, random_seed=0,
+            config_overrides=_BUMMER_CAMP_BANGERS,
+        )
+        _BUMMER_CAMP_CACHE[diversity_mode] = (bundle, result)
+    return _BUMMER_CAMP_CACHE[diversity_mode]
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_bummer_camp_one_each_never_repeats_a_seed_artist():
+    bundle, result = _bummer_camp_generation("one_per_artist")
+    track_ids = [str(t) for t in result.track_ids]
+
+    # Every explicit seed survived (seeds are never dropped to satisfy the cap).
+    assert set(BUMMER_CAMP_SEEDS) <= set(track_ids)
+
+    # Five distinct seed artists + One Each => every artist identity is unique.
+    from collections import Counter
+
+    counts = Counter(k for keys in _canonical_artist_sets(bundle, track_ids) for k in keys)
+    repeated = {k: n for k, n in counts.items() if n > 1}
+    assert not repeated, (
+        f"One Each violated: {repeated} in "
+        f"{[str(a) for a in artist_at_positions(bundle, track_ids)]}"
+    )
+
+    # ... and final validation agrees, and says so in the stats it emits.
+    playlist_stats = (result.playlist_stats or {}).get("playlist", {})
+    assert not [
+        w for w in playlist_stats.get("invariant_warnings") or []
+        if w.startswith("artist_diversity_violation")
+    ]
+    report = playlist_stats.get("artist_report") or {}
+    assert report.get("playlist_artist_cap") == 1
+    assert report.get("duplicates") == []
+    assert report.get("distinct_artist_identities") >= len(track_ids)
+
+    # Artist gap (Strong = 9) still holds alongside the cap.
+    assert find_min_gap_violations(artist_at_positions(bundle, track_ids), 9) == []
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_bummer_camp_weighted_mode_is_not_capped():
+    """Other diversity modes keep their behaviour: no playlist-wide cap is
+    active, the run still succeeds with every seed, and the artist report is
+    emitted for it too (descriptive, not a violation)."""
+    _bundle, result = _bummer_camp_generation("weighted")
+    track_ids = [str(t) for t in result.track_ids]
+    assert set(BUMMER_CAMP_SEEDS) <= set(track_ids)
+    playlist_stats = (result.playlist_stats or {}).get("playlist", {})
+    report = playlist_stats.get("artist_report") or {}
+    assert report.get("playlist_artist_cap") is None
+    assert report.get("diversity_violations") == []
+    assert not [
+        w for w in playlist_stats.get("invariant_warnings") or []
+        if w.startswith("artist_diversity_violation")
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_bummer_camp_second_episode_rotates_every_artist_of_the_first(tmp_path):
+    """Radio artist rotation, end to end on the live library (2026-12-14).
+
+    Episode 001 is the One Each Bummer Camp run above, finalized into a TEMP
+    channel history (the live radio_history.db is never opened). Episode 002 is
+    then generated from the SAME five seeds with the channel's default rules:
+    the seeds conflict with rotation and with the track cooldown, so they are
+    kept as explicit overrides -- and nothing else the generator picks (corridor
+    pools, widening, variable bridges, mini-piers, tail-DP, edge repair) may
+    share an artist or a track with episode 001. Both databases are read-only.
+    """
+    from collections import Counter
+    from datetime import date
+
+    from src.radio_history import ArchiveTrack, RadioArchive
+    from src.radio_programming import build_programming
+
+    bundle, first = _bummer_camp_generation("one_per_artist")
+    first_ids = [str(t) for t in first.track_ids]
+
+    def credit(track_id):
+        index = bundle.track_id_to_index[track_id]
+        return ArchiveTrack(str(bundle.track_artists[index]), str(bundle.track_titles[index]), track_id)
+
+    archive = RadioArchive(tmp_path / "radio_history.db")
+    channel = archive.add_channel("Bummer Camp")["id"]
+    assert build_programming(archive, channel, Path(_db_path())).excluded_track_ids == frozenset()
+    archive.import_episode(channel, "Episode 001", date.today(), [credit(t) for t in first_ids])
+
+    plan = build_programming(archive, channel, Path(_db_path()), seed_track_ids=BUMMER_CAMP_SEEDS)
+    assert plan.episode_number == 2 and len(plan.rotation_artists) >= len(first_ids)
+    assert set(first_ids) - set(BUMMER_CAMP_SEEDS) <= plan.excluded_track_ids
+    assert plan.override_track_ids == set(BUMMER_CAMP_SEEDS)
+    assert set(BUMMER_CAMP_SEEDS).isdisjoint(plan.excluded_track_ids)
+
+    seed_keys = [str(bundle.artist_keys[bundle.track_id_to_index[s]]) for s in BUMMER_CAMP_SEEDS]
+    second = generate_like_gui(
+        seeds=BUMMER_CAMP_SEEDS, seed_artist_keys=seed_keys,
+        cohesion_mode="dynamic", genre_mode="dynamic", sonic_mode="dynamic",
+        pace_mode="dynamic", artist_spacing="strong", artist_diversity_mode="one_per_artist",
+        length=25, random_seed=0, config_overrides=_BUMMER_CAMP_BANGERS,
+        excluded_track_ids=set(plan.excluded_track_ids),
+    )
+    second_ids = [str(t) for t in second.track_ids]
+    assert set(BUMMER_CAMP_SEEDS) <= set(second_ids)  # explicit seeds are never dropped
+
+    generated = [t for t in second_ids if t not in BUMMER_CAMP_SEEDS]
+    assert len(generated) >= 15
+    assert set(generated).isdisjoint(first_ids)
+    first_artists = set().union(*_canonical_artist_sets(bundle, first_ids))
+    repeats = [
+        (str(bundle.track_artists[bundle.track_id_to_index[t]]), keys & first_artists)
+        for t, keys in zip(generated, _canonical_artist_sets(bundle, generated)) if keys & first_artists
+    ]
+    assert not repeats, f"episode 2 reused episode 1 artists: {repeats}"
+
+    review = plan.review([
+        {"rating_key": t, "artist": credit(t).artist, "title": credit(t).title} for t in second_ids
+    ])
+    assert review.violations == []
+    assert {item.track_id for item in review.overrides} == set(BUMMER_CAMP_SEEDS)
+    assert {item.kind for item in review.overrides} == {"artist_rotation", "track_cooldown"}
+
+    # One Each still holds inside the episode, alongside rotation across episodes.
+    counts = Counter(k for keys in _canonical_artist_sets(bundle, second_ids) for k in keys)
+    assert not {k: n for k, n in counts.items() if n > 1}
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@_requires_artifact
+def test_seed_locks_pin_first_and_last_track_of_the_playlist():
+    """Seed locks (seeds mode): a seed locked first is track 1 and a seed locked
+    last is the final track, through the live config's mini-pier waypoints,
+    variable bridge, edge repair and edge delete. The unlocked control proves the
+    lock is what moved them."""
+    ui = gui_ui_state(
+        cohesion_mode="dynamic", genre_mode="dynamic", sonic_mode="dynamic",
+        pace_mode="dynamic", artist_spacing="normal",
+    )
+    control = generate_like_gui(seeds=SEEDS, ui=ui, length=30, random_seed=0)
+    control_ids = [str(t) for t in control.track_ids]
+    # Lock the two seeds the unlocked run did NOT put at the ends.
+    middle = [s for s in SEEDS if s not in (control_ids[0], control_ids[-1])]
+    first_id, last_id = middle[0], middle[-1]
+
+    locked = generate_like_gui(
+        seeds=SEEDS, ui=ui, length=30, random_seed=0,
+        seed_locks={first_id: 0, last_id: -1},
+    )
+    ids = [str(t) for t in locked.track_ids]
+    assert ids[0] == first_id, (ids[0], first_id)
+    assert ids[-1] == last_id, (ids[-1], last_id)
+    assert set(SEEDS) <= set(ids)
+    notices = (locked.playlist_stats or {}).get("playlist", {}).get("seed_lock_notices")
+    assert not notices, notices

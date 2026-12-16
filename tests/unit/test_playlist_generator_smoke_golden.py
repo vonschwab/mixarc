@@ -8,12 +8,11 @@ under tests/unit/goldens/playlist_generator/.
 Any extraction in PR-1 through PR-6 that silently changes the shape or content
 of the returned dict will be caught here.
 
-To re-baseline after an INTENTIONAL behaviour change, delete the relevant
-golden file and re-run (the test will write a new baseline and skip).
+To re-baseline after an INTENTIONAL behaviour change, re-run with
+--generate-golden and review the diff. A missing golden fails.
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +23,7 @@ import pytest
 # Factory helpers live in the top-level tests/ package so they can be reused
 # by future Tier-3.2 PRs without going through conftest.py injection.
 from tests.conftest_playlist_generator import SYNTHETIC_TRACKS, make_synthetic_generator
+from tests.support.golden import load_golden
 
 GOLDEN_DIR = Path(__file__).parent / "goldens" / "playlist_generator"
 
@@ -269,6 +269,7 @@ def _call_genre_basic(gen) -> Optional[Dict[str, Any]]:
     return gen.create_playlist_for_genre(
         genre_name="ambient",
         track_count=8,
+        genre_strategy="related",
     )
 
 
@@ -333,23 +334,7 @@ def test_playlist_generator_smoke_golden(scenario_name, smoke_generator, request
     snapshot = _serialize_result(result)
 
     golden_path = GOLDEN_DIR / f"{scenario_name}.json"
-
-    generate = request.config.getoption("--generate-golden", default=False)
-
-    if generate or not golden_path.exists():
-        golden_path.parent.mkdir(parents=True, exist_ok=True)
-        golden_path.write_text(
-            json.dumps(snapshot, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        if not generate:
-            pytest.skip(
-                f"Created golden baseline at {golden_path}; rerun to verify."
-            )
-        return
-
-    expected = json.loads(golden_path.read_text(encoding="utf-8"))
+    expected = load_golden(request, golden_path, snapshot)
 
     assert snapshot["result"] == expected["result"], (
         f"[{scenario_name}] result presence changed: "
@@ -397,6 +382,34 @@ class _CapturedThreshold(Exception):
     """
 
 
+def test_artist_mode_finalization_keeps_identity_metrics(smoke_generator, monkeypatch):
+    """The reporter fix alone missed create_playlist_for_artist's raw-name overwrite."""
+    gen = smoke_generator
+    tracks = [
+        {"rating_key": "t0", "title": "Track 0", "artist": "Artist 0", "duration": 180000},
+        {"rating_key": "t6", "title": "Track 6", "artist": "Cate le Bon", "duration": 180000},
+        {"rating_key": "t7", "title": "Track 7", "artist": "Cate Le Bon", "duration": 180000},
+    ]
+
+    def ds(*args, **kwargs):
+        gen._last_ds_report = {
+            "track_ids_ordered": [t["rating_key"] for t in tracks],
+            "metrics": {"strategy": "pier_bridge", "artist_counts": {"artist 0": 1, "cate le bon": 2}, "distinct_artists": 2},
+            "playlist_stats": {"playlist": {"edge_scores": [{"T": .3}, {"T": .7}]}},
+        }
+        return list(tracks)
+
+    monkeypatch.setattr(gen, "_maybe_generate_ds_playlist", ds)
+    result = gen.create_playlist_for_artist(artist_name="Artist 0", track_count=3)
+    metrics = result["ds_report"]["metrics"]
+    assert metrics["distinct_artists"] == 2
+    assert metrics["artist_counts"] == {"artist 0": 1, "cate le bon": 2}
+    from src.playlist_web.schemas import PlaylistOut
+
+    public = PlaylistOut.from_worker({"metrics": metrics}).model_dump(mode="json")
+    assert public["metrics"]["distinct_artists"] == 2
+
+
 @pytest.mark.parametrize(
     "configured_mode, expected_threshold",
     [
@@ -428,7 +441,7 @@ def test_genre_pool_threshold_matches_effective_cohesion_mode(
     )
 
     with pytest.raises(_CapturedThreshold):
-        gen.create_playlist_for_genre(genre_name="ambient", track_count=8)
+        gen.create_playlist_for_genre(genre_name="ambient", track_count=8, genre_strategy="related")
 
     assert captured["start_threshold"] == pytest.approx(expected_threshold), (
         f"pool threshold used {captured['start_threshold']} but the beam's "

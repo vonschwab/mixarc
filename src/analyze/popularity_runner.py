@@ -2,7 +2,7 @@
 
 Fetches each artist's top tracks (cached in data/popularity_cache.db so re-runs
 skip), resolves each Last.fm track to the *canonical* local track per song
-(mbid-first, then loose-title + version-preference), and writes
+(mbid-first, then strict-title + version-preference), and writes
 data/artifacts/beat3tower_32k/popularity/popularity_sidecar.npz aligned to the
 artifact's track_ids. Mirrors the energy sidecar. Reads metadata.db read-only.
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -62,12 +63,65 @@ def upsert_artist_top_tracks(
 
 
 def get_artist_top_tracks_cached(db_path: str, artist_key: str) -> List[dict]:
+    """Cached top tracks, or [] for an uncached artist.
+
+    A cache nobody has built yet (fresh install) also reads as []: popularity is
+    optional, so it must never stop a generation. Any other database error raises.
+    """
+    if not Path(db_path).exists():  # connecting would create an empty file
+        return []
     with sqlite3.connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT payload_json FROM artist_top_tracks_cache WHERE artist_key = ?",
-            (artist_key,),
-        ).fetchone()
+        try:
+            row = conn.execute(
+                "SELECT payload_json FROM artist_top_tracks_cache WHERE artist_key = ?",
+                (artist_key,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return []
     return json.loads(row[0]) if row else []
+
+
+# A trailing "(...)", "[...]" or " - ..." suffix -- the only place a title may differ
+# from its Last.fm entry and still count as the same recording.
+_TITLE_SUFFIX = re.compile(
+    r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]|\s[-–—]\s+([^-–—()\[\]]+))\s*$"
+)
+_YEAR = re.compile(r"(?:19|20)\d{2}")
+_REMASTER_WORDS = {"remaster", "remastered", "digital", "digitally", "version", "edition"}
+
+
+def _is_same_recording_suffix(content: str) -> bool:
+    """True for a remaster or mix (NOT remix) suffix: "remastered", "2010 Remaster",
+    "2006 Digital Remaster", "2026 Mix", "Stereo Mix". Anything else -- live, demo,
+    remix, edit, instrumental, feat, explicit -- is a different recording."""
+    words = re.findall(r"[a-z0-9]+", content.lower())
+    if not words:
+        return False
+    if {"remaster", "remastered"} & set(words):
+        return all(w in _REMASTER_WORDS or _YEAR.fullmatch(w) for w in words)
+    # "Re-Mix" splits into ["re", "mix"]; it is a remix.
+    return words[-1] == "mix" and "remix" not in words and (len(words) < 2 or words[-2] != "re")
+
+
+def popularity_title_key(title: str) -> str:
+    """Title key for matching a Last.fm top track to a local track.
+
+    STRICT (Dylan's ruling, 2026-09-23): case/punctuation/whitespace only, plus
+    stripping remaster and mix suffixes. The old loose key stripped every version
+    suffix and "with ..." clause, crediting demos/remixes/live takes (and even
+    different songs: "The One With the Tambourine" -> "... Wurlitzer") with the
+    canonical hit's popularity -- a Horse Jumper of Love "(1st Demo)" became a 🔥 pier."""
+    from src.title_dedupe import normalize_title_for_dedupe
+
+    t = str(title or "").strip()
+    while True:
+        m = _TITLE_SUFFIX.search(t)
+        if not m or not _is_same_recording_suffix(next(g for g in m.groups() if g is not None)):
+            break
+        t = t[: m.start()]
+    return normalize_title_for_dedupe(t, mode="strict")
 
 
 def resolve_top_tracks_to_rank(
@@ -76,9 +130,9 @@ def resolve_top_tracks_to_rank(
 ) -> Dict[str, int]:
     """Map one artist's ranked Last.fm top tracks to local track_ids -> 0-based rank.
 
-    mbid-first, else loose-normalized-title grouping with version-preference
-    (studio/remaster beat live/demo/alt). On collision keep the LOWER rank (more
-    popular). Returns {track_id: 0-based Last.fm rank}.
+    mbid-first, else strict-title grouping (`popularity_title_key`) with
+    version-preference among same-key candidates. On collision keep the LOWER rank
+    (more popular). Returns {track_id: 0-based Last.fm rank}.
 
     `live_album_keys` (normalized album keys from a manually-marked live album,
     see `src.playlist.live_albums`) is threaded straight into version preference
@@ -87,10 +141,7 @@ def resolve_top_tracks_to_rank(
     """
     if not top_tracks or not local_tracks:
         return {}
-    from src.title_dedupe import (
-        calculate_version_preference_score,
-        normalize_title_for_dedupe,
-    )
+    from src.title_dedupe import calculate_version_preference_score
 
     def _preference(lt: dict) -> tuple:
         title = str(lt.get("title") or "")
@@ -114,7 +165,7 @@ def resolve_top_tracks_to_rank(
             prev = by_mbid.get(mbid)
             if prev is None or _preference(lt) > _preference(prev):
                 by_mbid[mbid] = lt
-        norm = normalize_title_for_dedupe(str(lt.get("title") or ""), mode="loose")
+        norm = popularity_title_key(str(lt.get("title") or ""))
         if norm:
             by_norm.setdefault(norm, []).append(lt)
 
@@ -126,7 +177,7 @@ def resolve_top_tracks_to_rank(
         if mbid and mbid in by_mbid:
             tid = str(by_mbid[mbid]["track_id"])
         else:
-            norm = normalize_title_for_dedupe(str(t.get("name") or ""), mode="loose")
+            norm = popularity_title_key(str(t.get("name") or ""))
             cands = by_norm.get(norm, [])
             if cands:
                 tid = str(max(cands, key=_preference)["track_id"])
@@ -554,7 +605,6 @@ def annotate_and_log_playlist_popularity(tracks, *, db_path: str) -> None:
     not on its artist's top-50 / the artist is uncached), and logs a per-track
     summary. Used when Bangers (popularity_mode) is on. Never raises."""
     from src.string_utils import normalize_artist_key
-    from src.title_dedupe import normalize_title_for_dedupe
 
     rank_maps: Dict[str, Dict[str, int]] = {}
 
@@ -563,7 +613,7 @@ def annotate_and_log_playlist_popularity(tracks, *, db_path: str) -> None:
             m: Dict[str, int] = {}
             try:
                 for row in get_artist_top_tracks_cached(db_path, artist_key) or []:
-                    norm = normalize_title_for_dedupe(str(row.get("name") or ""), mode="loose")
+                    norm = popularity_title_key(str(row.get("name") or ""))
                     r = int(row.get("rank", 0))
                     if norm and (norm not in m or r < m[norm]):
                         m[norm] = r
@@ -578,8 +628,7 @@ def annotate_and_log_playlist_popularity(tracks, *, db_path: str) -> None:
         title = str(t.get("title") or "")
         rank: Optional[int] = None
         if artist and title:
-            r = _ranks_for(normalize_artist_key(artist)).get(
-                normalize_title_for_dedupe(title, mode="loose"))
+            r = _ranks_for(normalize_artist_key(artist)).get(popularity_title_key(title))
             if r is not None:
                 rank = r + 1  # 1-based for display
         t["popularity_rank"] = rank

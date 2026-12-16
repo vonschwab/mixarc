@@ -21,6 +21,7 @@ from src.playlist.pier_bridge_builder import (
     build_pier_bridge_playlist,
 )
 from src.playlist.artist_identity_resolver import parse_artist_identity_config
+from src.playlist.pier_bridge.artist_cap import resolve_artist_cap
 from src.playlist.pipeline.audit_emitter import AuditEmitter
 from src.playlist.pipeline.bundle_restrict import restrict_bundle
 from src.playlist.pipeline.embedding_setup import setup_embedding
@@ -383,6 +384,9 @@ def generate_playlist_ds(
     # legitimate N-artist pier allocation self-reports as "degraded" via
     # post_order_validation's artist_cap_violation on every successful blend.
     multi_artist_group_count: int = 1,
+    # Seed locks (seeds mode): {bundle track_id: position in the final seed
+    # order}, 0 first / -1 last. Handed to the builder, which validates them.
+    seed_locks: Optional[Dict[str, int]] = None,
     # Optional pier-bridge infeasible handling + audit context (CLI/GUI)
     dry_run: bool = False,
     pool_source: Optional[str] = None,
@@ -440,6 +444,7 @@ def generate_playlist_ds(
     if artist_identity_cfg.enabled:
         logger.info("Artist identity resolution enabled for min_gap enforcement")
 
+    bundle_started_at = time.perf_counter()
     bundle = load_artifact_bundle(artifact_path)
     if seed_track_id not in bundle.track_id_to_index:
         raise ValueError(f"Seed track_id not found in artifact: {seed_track_id}")
@@ -462,6 +467,7 @@ def generate_playlist_ds(
         excluded_track_ids=excluded_track_ids,
         allowed_track_ids_set=allowed_track_ids_set,
     )
+    logger.info("Artifact load and restriction completed in %.3fs", time.perf_counter() - bundle_started_at)
 
     internal_connector_indices: Optional[Set[int]] = None
     if internal_connector_ids:
@@ -604,6 +610,7 @@ def generate_playlist_ds(
     # Also apply any runtime overrides (for backward compatibility with nested structure)
     cfg = _apply_overrides(cfg, overrides)
 
+    embedding_started_at = time.perf_counter()
     embedding = setup_embedding(
         bundle,
         seed_track_id,
@@ -616,6 +623,7 @@ def generate_playlist_ds(
         min_genre_similarity=min_genre_similarity,
         random_seed=random_seed,
     )
+    logger.info("Hybrid embedding completed in %.3fs", time.perf_counter() - embedding_started_at)
     # The orchestrator still needs these by name for the remaining phases.
     min_genre_similarity = embedding.min_genre_similarity
     variant_stats = embedding.variant_stats
@@ -752,6 +760,22 @@ def generate_playlist_ds(
         _beam_edge_band = float(pb_overrides.get("tag_steering_worst_edge_band", 0.0))
     except (TypeError, ValueError):
         _beam_edge_band = 0.0
+    # Seed mode (the piers are the user's own tracks, not an artist's): the tag
+    # cannot choose or add piers there, so a gentle beam nudge is what leans the
+    # bridges, most of all when the seeds are dense enough that no waypoint is
+    # inserted. Soft and bounded: an additive ranking bonus that may give up at
+    # most `band` of a segment's worst edge. Live default per principle #22
+    # (weight 0 = off). Artist mode keeps the two keys above: its tag-first
+    # piers and on-tag anchors already carry the lean, and it was not re-tuned.
+    if not artist_playlist:
+        try:
+            _beam_tag_weight = float(pb_overrides.get("tag_steering_seed_beam_weight", 0.5))
+        except (TypeError, ValueError):
+            _beam_tag_weight = 0.5
+        try:
+            _beam_edge_band = float(pb_overrides.get("tag_steering_seed_worst_edge_band", 0.05))
+        except (TypeError, ValueError):
+            _beam_edge_band = 0.05
     try:
         _guar_max = int(pb_overrides.get("tag_steering_pool_guarantee_max", 30))
     except (TypeError, ValueError):
@@ -786,6 +810,16 @@ def generate_playlist_ds(
         )
     except (TypeError, ValueError):
         _anchor_gap_insertion = True
+    # Generated waypoints lean toward the steered tags (see pier_bridge_builder):
+    # picked from the most tag-like fraction of the smooth candidates. Live
+    # default per principle #22; 1.0 = tag-blind waypoints (rollback). Inert
+    # unless a tag affinity resolves, i.e. never on for a non-steered run.
+    try:
+        _waypoint_top_fraction = float(
+            pb_overrides.get("tag_steering_waypoint_top_fraction", 0.25)
+        )
+    except (TypeError, ValueError):
+        _waypoint_top_fraction = 0.25
     try:
         _anchor_min_bridge = float(
             pb_overrides.get("tag_steering_anchor_min_bridge", 0.35)
@@ -862,27 +896,29 @@ def generate_playlist_ds(
         else:
             _beam_tag_affinity = _tag_sonic_affinity
 
-    # Instrumental lean: load voice_prob only when enabled; degrade to inert
-    # + WARN rather than raising (mirrors the energy-sidecar pattern above).
+    # Instrumental lean: load voice_prob only when enabled; when the lean cannot
+    # act (no weight, no data) it is dropped with a WARNING rather than raising
+    # (mirrors the energy-sidecar pattern above), and the receipt says so.
     # Loaded here (before pool build) rather than after apply_pier_bridge_overrides
     # builds pb_cfg, because build_candidate_pool (Task 8) consumes voice_prob too
     # and the pool is built before pb_cfg exists. cfg.candidate.instrumental_enabled
     # is populated from the same overrides['pier_bridge'] section pb_cfg reads
     # (see default_ds_config), so this single load serves both pool and beam.
     voice_prob: Optional[np.ndarray] = None
+    instrumental_lean: Optional[Any] = None
     if bool(getattr(cfg.candidate, "instrumental_enabled", False)):
-        from src.playlist.instrumental_loader import load_voice_prob
-        _instr_sidecar = str(Path(artifact_path).parent / "instrumental" / "instrumental_sidecar.npz")
-        voice_prob = load_voice_prob(bundle.track_ids, sidecar_path=_instr_sidecar)
-        if voice_prob is None or not np.isfinite(voice_prob).any():
-            logger.warning(
-                "Instrumental lean ON but voice_prob absent/all-NaN at %s — guard inert this run",
-                _instr_sidecar,
-            )
+        from src.playlist.instrumental_loader import instrumental_sidecar_path, resolve_instrumental_lean
+        instrumental_lean = resolve_instrumental_lean(
+            bundle.track_ids,
+            sidecar_path=instrumental_sidecar_path(artifact_path),
+            weight=float(cfg.candidate.instrumental_penalty_weight),
+        )
+        voice_prob = instrumental_lean.voice_prob
 
     def _build_pool(candidate_cfg: Any, genre_gate: Optional[float],
                     popularity_rank_cutoff: Optional[int] = _banger_cutoff):
-        return build_candidate_pool(
+        started_at = time.perf_counter()
+        candidate_pool = build_candidate_pool(
             seed_idx=seed_idx,
             seed_indices=embedding.seed_indices_for_floor,
             embedding=embedding.embedding_model.embedding,
@@ -929,6 +965,8 @@ def generate_playlist_ds(
             on_tag_guarantee_per_artist=_guar_per_artist,
             voice_prob=voice_prob,
         )
+        logger.info("Candidate pool completed in %.3fs", time.perf_counter() - started_at)
+        return candidate_pool
 
     _candidate_cfg_kwargs: dict = dict(
         pace_rescue_k_energy=int(pace_settings.get("pace_rescue_k_energy", 0)),
@@ -1066,9 +1104,8 @@ def generate_playlist_ds(
             # so the two stay consistent without a second sidecar load.
 
             logger.info(
-                "Pier-bridge segment policy: artist_playlist=%s strategy=%s pool_max=%d progress=%s disallow_seed_artist_in_interiors=%s disallow_pier_artists_in_interiors=%s",
+                "Pier-bridge segment policy: artist_playlist=%s strategy=corridor pool_max=%d progress=%s disallow_seed_artist_in_interiors=%s disallow_pier_artists_in_interiors=%s",
                 bool(artist_playlist),
-                str(pb_cfg.segment_pool_strategy),
                 int(pb_cfg.segment_pool_max),
                 bool(pb_cfg.progress_enabled),
                 bool(pb_cfg.disallow_seed_artist_in_interiors),
@@ -1111,7 +1148,6 @@ def generate_playlist_ds(
                                     if pb_cfg.genre_tie_break_band is not None
                                     else None
                                 ),
-                                "segment_pool_strategy": str(pb_cfg.segment_pool_strategy),
                                 "segment_pool_max": int(pb_cfg.segment_pool_max),
                                 "max_segment_pool_max": int(pb_cfg.max_segment_pool_max),
                                 "progress": {
@@ -1241,6 +1277,7 @@ def generate_playlist_ds(
                     tag_anchor_track_ids=tag_anchor_track_ids,
                     tag_anchor_gap_insertion=_anchor_gap_insertion,
                     tag_anchor_min_bridge=_anchor_min_bridge,
+                    tag_steering_waypoint_top_fraction=_waypoint_top_fraction,
                     # Phase 1 Task 5 req 0: thread the raw genre_mode string
                     # through so the corridor path's genre-mode-keyed
                     # relevance mask (Phase 1 Task 4) gets the real slider
@@ -1261,6 +1298,7 @@ def generate_playlist_ds(
                     popularity_ranks=_banger_ranks,
                     popularity_rank_cutoff=_banger_cutoff,
                     seed_artist_keys_override=seed_artist_keys_override,
+                    seed_locks=seed_locks,
                 )
 
             one_each_candidate_relaxation: Optional[Dict[str, Any]] = None
@@ -1383,10 +1421,15 @@ def generate_playlist_ds(
             # 7. Build PlaylistResult-compatible output (no repair, no construct_playlist)
             # We create a minimal PlaylistResult to match the expected interface
             pb_track_indices = np.array(pb_result.track_indices, dtype=np.int32)
-            artist_counts: Dict[str, int] = {}
-            for idx in pb_track_indices.tolist():
-                artist_key = str(bundle.artist_keys[int(idx)]) if bundle.artist_keys is not None else ""
-                artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
+            # Builder counts use computed primary identities (including aliases),
+            # not raw artifact credits. Preserve that contract through the API.
+            artist_counts: Dict[str, int] = dict((pb_result.stats or {}).get("artist_counts") or {})
+            if not artist_counts:
+                from src.playlist.identity_keys import identity_keys_for_index
+
+                for idx in pb_track_indices.tolist():
+                    artist_key = identity_keys_for_index(bundle, int(idx)).artist_key
+                    artist_counts[artist_key] = artist_counts.get(artist_key, 0) + 1
 
             # Edge scores (T) produced by pier-bridge builder (matches its scoring)
             edge_scores_list = list((pb_result.stats or {}).get("edge_scores") or [])
@@ -1423,29 +1466,16 @@ def generate_playlist_ds(
             # tracks (voice_prob > threshold) admitted into the FINAL playlist as
             # a last resort. Seed/pier tracks are excluded — the listener asked
             # for those explicitly, so instrumental lean never second-guesses a
-            # seed. Only computed when the guard was actually active this run
-            # (mirrors the "missing key -> no notes" contract compose_receipt
-            # relies on).
+            # seed. Counted on the stored probabilities (tracks with no data are
+            # not counted). Only "enabled" when the lean actually acted this run;
+            # a checkbox that could not act records its reason instead, so the
+            # receipt never reports it as working.
             instrumental_stat: Optional[Dict[str, Any]] = None
-            if (
-                bool(getattr(cfg.candidate, "instrumental_enabled", False))
-                and voice_prob is not None
-                and np.isfinite(voice_prob).any()
-            ):
-                _instr_threshold = 0.5
+            if instrumental_lean is not None:
                 _instr_seed_ids = {str(t) for t in seed_track_ids_for_pier}
-                _instr_admitted = 0
-                for _instr_idx in pb_track_indices.tolist():
-                    if str(bundle.track_ids[_instr_idx]) in _instr_seed_ids:
-                        continue
-                    _vp = voice_prob[_instr_idx]
-                    if np.isfinite(_vp) and _vp > _instr_threshold:
-                        _instr_admitted += 1
-                instrumental_stat = {
-                    "enabled": True,
-                    "admitted_count": _instr_admitted,
-                    "threshold": _instr_threshold,
-                }
+                instrumental_stat = instrumental_lean.receipt(
+                    i for i in pb_track_indices.tolist() if str(bundle.track_ids[i]) not in _instr_seed_ids
+                )
 
             # Create minimal PlaylistResult
             playlist = PlaylistResult(
@@ -1460,9 +1490,14 @@ def generate_playlist_ds(
                     "transition_floor": float(pb_cfg.transition_floor),
                     "transition_gamma": float(cfg.construct.transition_gamma),
                     "transition_centered": bool(pb_cfg.center_transitions),
-                    # SP-B: tower transition weights removed from the beam (plain-cosine
-                    # sonic space); key kept for downstream consumers that still read it.
-                    "transition_weights": None,
+                    # These weight end/start, mid/mid and full/full segments;
+                    # independent of the retired rhythm/timbre/harmony towers.
+                    "transition_weights": [pb_cfg.weight_end_start, pb_cfg.weight_mid_mid, pb_cfg.weight_full_full],
+                    # Config override of the end->start sigmoid (None = the
+                    # sonic variant's default); report paths rescore with it.
+                    "transition_endpoint_calib": [
+                        pb_cfg.transition_endpoint_calib_center, pb_cfg.transition_endpoint_calib_scale,
+                    ],
                     "below_floor_count": below_floor_count,
                     "min_transition": min_transition,
                     "mean_transition": mean_transition,
@@ -1472,6 +1507,7 @@ def generate_playlist_ds(
                     "edge_repair_enabled": bool((pb_result.stats or {}).get("edge_repair_enabled")),
                     "edge_repair_swap_log": (pb_result.stats or {}).get("edge_repair_swap_log") or [],
                     "warnings": (pb_result.stats or {}).get("warnings") or [],
+                    "seed_lock_notices": list((pb_result.stats or {}).get("seed_lock_notices") or []),
                     "one_each_candidate_relaxation": one_each_candidate_relaxation,
                     "beam_edge_components": (pb_result.stats or {}).get("beam_edge_components") or [],
                     "bpm_summary": (pb_result.stats or {}).get("bpm_summary"),
@@ -1527,6 +1563,11 @@ def generate_playlist_ds(
         min_gap=int(getattr(cfg.construct, "min_gap", 1) or 1),
         max_tracks_per_artist=int(max_per_artist),
         max_tracks_per_artist_overrides=artist_cap_overrides,
+        # Playlist-wide artist cap ("One Each"): the SAME value the builder's
+        # cap ledger enforced, so the validator and the beam agree on scope.
+        playlist_artist_cap=resolve_artist_cap(
+            getattr(pb_cfg, "max_non_seed_tracks_per_artist", None)
+        ),
         # Pier ratio is RECORDED, not warned on: max_artist_fraction_final is a
         # per-artist cap, not a pier-ratio target, and mini-piers legitimately push
         # the count above the derived base. Pass a real band here once one has been
@@ -1648,8 +1689,11 @@ def generate_playlist_ds(
     # does not withhold the playlist (spec 2026-07-25-genre-mode-pass1 §4.2).
     try:
         stats.setdefault("playlist", {})
-        stats["playlist"]["invariant_warnings"] = list(validation.warnings)
-        stats["playlist"]["degraded"] = bool(validation.warnings)
+        stats["playlist"]["invariant_warnings"] = list(validation.warnings) + [
+            str(n) for n in (playlist.stats.get("seed_lock_notices") or [])
+        ]
+        stats["playlist"]["degraded"] = bool(stats["playlist"]["invariant_warnings"])
+        stats["playlist"]["artist_report"] = dict(validation.artist_report)
     except Exception:
         pass
 

@@ -47,6 +47,14 @@ def compose_receipt(playlist_stats: dict, pool_stats: dict) -> dict:
     rescued = _i(pool_stats.get("genre_rescued")) or 0
     if rescued:
         notes.append(f"kept {rescued} sound-alike connectors past the Range gate")
+    character = playlist_stats.get("genre_character") or {}
+    if character.get("published_only"):
+        notes.append("used published genre tags because the library has limited audio examples")
+    if character.get("short_playlist"):
+        notes.append("made a shorter playlist to keep the genre focus and artist spacing")
+    discoveries = _i(character.get("discovery")) or 0
+    if discoveries:
+        notes.append(f"included {discoveries} close sound match{'es' if discoveries != 1 else ''} from outside the genre")
     n, total = _i(bpm.get("n")), _i(bpm.get("total"))
     if n is not None and total and n < total / 2:
         notes.append(f"tempo data sparse ({n}/{total} tracks) — Pace applied where possible")
@@ -65,7 +73,9 @@ def compose_receipt(playlist_stats: dict, pool_stats: dict) -> dict:
     # one-time caveat about the classifier's known blind spots. Listener
     # vocabulary only — never voice_prob / threshold / penalty.
     instr = playlist_stats.get("instrumental") or {}
-    if instr.get("enabled"):
+    if instr.get("inactive_reason"):
+        notes.append(f"Instrumental was not applied: {instr['inactive_reason']}")
+    elif instr.get("enabled"):
         admitted = _i(instr.get("admitted_count")) or 0
         if admitted:
             notes.append(

@@ -17,12 +17,11 @@ currently untested and are targets for extraction:
 (_enforce_min_gap_global was deleted as dead code — Phase 0 Task 2,
 2026-07-16 — along with its direct unit tests below.)
 
-To re-baseline after an INTENTIONAL behaviour change, delete the
-relevant golden file and re-run.
+To re-baseline after an INTENTIONAL behaviour change, re-run with
+--generate-golden and review the diff. A missing golden fails.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Dict
 
@@ -30,6 +29,7 @@ import numpy as np
 import pytest
 
 from src.features.artifacts import ArtifactBundle
+from tests.support.golden import load_golden
 from src.playlist.pier_bridge_builder import (
     PierBridgeConfig,
     _compute_bridge_score,
@@ -216,7 +216,7 @@ def _serialize_result(result: Any) -> Dict[str, Any]:
 
 
 @pytest.mark.parametrize("scenario_name", sorted(SMOKE_SCENARIOS.keys()))
-def test_pier_bridge_smoke_golden(scenario_name, smoke_bundle):
+def test_pier_bridge_smoke_golden(scenario_name, smoke_bundle, request):
     scenario = SMOKE_SCENARIOS[scenario_name]
     # Smoke goldens are stable CORE-beam regression baselines: pin variable bridge
     # length OFF (it became the live default 2026-06-28) so these track the rigid
@@ -242,16 +242,7 @@ def test_pier_bridge_smoke_golden(scenario_name, smoke_bundle):
     snapshot = _serialize_result(result)
 
     golden_path = GOLDEN_DIR / f"{scenario_name}.json"
-    if not golden_path.exists():
-        golden_path.parent.mkdir(parents=True, exist_ok=True)
-        golden_path.write_text(
-            json.dumps(snapshot, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        pytest.skip(f"Created golden baseline at {golden_path}; rerun to verify.")
-
-    expected = json.loads(golden_path.read_text(encoding="utf-8"))
+    expected = load_golden(request, golden_path, snapshot)
 
     assert snapshot["track_ids"] == expected["track_ids"], (
         f"Track ordering changed for {scenario_name}.\n"

@@ -210,6 +210,11 @@ def test_create_playlist_for_genre_passes_configured_pool_size_not_hardcoded_8(
     upstream (genre resolution/pool relaxation/artifact bundle) is faked to the
     minimum needed to reach that call, so this never touches a real DB or
     artifact.
+
+    Pinned to ``genre_strategy="related"``: the default ``character`` strategy
+    builds its profile from the real artifact before it reaches clustering, which
+    this unit test must not load. Both strategies hand the same
+    ``seed_candidate_pool_size`` to the clustering call.
     """
     from src.config_loader import Config
     from src.playlist_generator import PlaylistGenerator
@@ -243,6 +248,7 @@ def test_create_playlist_for_genre_passes_configured_pool_size_not_hardcoded_8(
         track_ids = ["t0", "t1", "t2", "t3"]
         artist_keys = ["a0", "a1", "a2", "a3"]
         durations_ms = [200_000, 200_000, 200_000, 200_000]
+        track_id_to_index = {"t0": 0, "t1": 1, "t2": 2, "t3": 3}
 
     class _FakeResolution:
         genre_id = "shoegaze"
@@ -273,6 +279,8 @@ def test_create_playlist_for_genre_passes_configured_pool_size_not_hardcoded_8(
         side_effect=_fake_cluster_artist_tracks,
     ):
         with pytest.raises(_StopEarly):
-            generator.create_playlist_for_genre(genre_name="shoegaze", track_count=30)
+            generator.create_playlist_for_genre(
+                genre_name="shoegaze", track_count=30, genre_strategy="related",
+            )
 
     assert captured.get("medoid_top_k") == 54321

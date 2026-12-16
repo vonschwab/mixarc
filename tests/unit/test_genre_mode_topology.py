@@ -8,7 +8,6 @@ contaminated by album-level tags widens the mask to admit the contaminants' own
 neighbourhoods — which then certifies them as bridgeable (spec §1.2).
 """
 
-import numpy as np
 
 from src.playlist.genre_mode import pool_membership_mask
 

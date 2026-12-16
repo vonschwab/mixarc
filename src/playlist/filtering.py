@@ -264,6 +264,7 @@ def filter_by_scrobbles(
     exempt_tracks: Optional[List[Dict[str, Any]]] = None,
     sample_limit: int = 5,
     stage: str,
+    min_playcount: int = 1,
 ) -> FilterResult:
     """
     Filter candidates using Last.FM scrobbles.
@@ -277,6 +278,11 @@ def filter_by_scrobbles(
         lookback_days: How many days back to consider
         exempt_tracks: Tracks to exempt from filtering (e.g., seeds)
         sample_limit: Number of filtered examples to log
+        min_playcount: A track is "recently played" once it has at least this
+            many scrobbles INSIDE the lookback window (the Freshness control's
+            "plays >=" threshold). 0 and 1 both mean "any play" -- the
+            behaviour before this threshold was wired through (2026-12-14),
+            when a single scrobble always excluded.
 
     Returns:
         FilterResult with filtered tracks and statistics
@@ -299,7 +305,8 @@ def filter_by_scrobbles(
             return None
         return f"{artist_key}::{normalize_match_string(title)}"
 
-    scrobble_keys = set()
+    plays_required = max(1, int(min_playcount or 0))
+    scrobble_counts: Dict[str, int] = {}
     exempt_keys = set()
 
     if exempt_tracks:
@@ -314,7 +321,8 @@ def filter_by_scrobbles(
             continue
         k = _key_for_track(s)
         if k:
-            scrobble_keys.add(k)
+            scrobble_counts[k] = scrobble_counts.get(k, 0) + 1
+    scrobble_keys = {k for k, n in scrobble_counts.items() if n >= plays_required}
 
     if not scrobble_keys:
         logger.info(
@@ -340,12 +348,13 @@ def filter_by_scrobbles(
         filtered.append(t)
 
     logger.info(
-        "stage=%s | Last.fm recency exclusions: before=%d after=%d excluded=%d lookback_days=%d scrobbles=%d keys=%d exempt=%d",
+        "stage=%s | Last.fm recency exclusions: before=%d after=%d excluded=%d lookback_days=%d min_playcount=%d scrobbles=%d keys=%d exempt=%d",
         stage,
         len(tracks),
         len(filtered),
         len(filtered_out),
         lookback_days,
+        plays_required,
         len(scrobbles),
         len(scrobble_keys),
         len(exempt_keys),
@@ -371,6 +380,7 @@ def filter_by_scrobbles(
         'after': len(filtered),
         'removed': len(filtered_out),
         'lookback_days': lookback_days,
+        'min_playcount': plays_required,
     }
 
     return FilterResult(filtered_tracks=filtered, stats=stats)
@@ -516,8 +526,8 @@ def apply_filters(
         current_tracks = result.filtered_tracks
         cumulative_stats['local_history_filter'] = result.stats
 
-    # 3. Last.fm scrobbles filtering
-    if scrobbles:
+    # 3. Last.fm scrobbles filtering (same switch + thresholds as local history)
+    if scrobbles and config.recently_played_filter_enabled:
         before = len(current_tracks)
         result = filter_by_scrobbles(
             tracks=current_tracks,
@@ -525,6 +535,7 @@ def apply_filters(
             lookback_days=config.recency_lookback_days,
             exempt_tracks=seed_tracks if config.preserve_seed_tracks else None,
             stage=RECENCY_STAGE_CANDIDATE_POOL,
+            min_playcount=config.recently_played_min_playcount,
         )
         current_tracks = result.filtered_tracks
         cumulative_stats['scrobbles_filter'] = result.stats

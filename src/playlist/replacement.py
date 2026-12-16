@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from itertools import islice
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
 
 import numpy as np
 
@@ -31,6 +32,34 @@ class ReplacementContext:
     idf_weights: Optional[np.ndarray] = None
     transition_metric_context: Optional[TransitionMetricContext] = None
     transition_floor: float = DEFAULT_T_MIN
+    # Playlist-wide rules (One Each, artist gap, duplicate song) for this slot.
+    is_allowed: Optional[Callable[[int], bool]] = None
+
+
+_Scored = tuple[int, float, float, float]  # index, score in, score out, average
+
+
+def _allowed(scored: Iterable[_Scored], ctx: ReplacementContext, verdicts: dict[int, bool]) -> Iterator[_Scored]:
+    """Lazily drop rule-breaking candidates; only the ones actually reached are checked."""
+    for item in scored:
+        if item[0] not in verdicts:
+            verdicts[item[0]] = ctx.is_allowed is None or bool(ctx.is_allowed(item[0]))
+        if verdicts[item[0]]:
+            yield item
+
+
+def _best_candidates(scored: Sequence[_Scored], ctx: ReplacementContext, top_k: int) -> list[_Scored]:
+    """Half the list by average score, the rest by the weaker of the two handoffs.
+
+    An average alone buries balanced tracks under one-sided ones (0.20 in / 0.83 out).
+    """
+    verdicts: dict[int, bool] = {}
+    chosen = list(islice(_allowed(scored, ctx, verdicts), (top_k + 1) // 2))
+    taken = {item[0] for item in chosen}
+    by_weaker = sorted(scored, key=lambda item: (min(item[1], item[2]), item[3]), reverse=True)
+    rest = (item for item in _allowed(by_weaker, ctx, verdicts) if item[0] not in taken)
+    chosen.extend(islice(rest, top_k - len(chosen)))
+    return sorted(chosen, key=lambda item: item[3], reverse=True)
 
 
 def _eligible_candidate_indices(
@@ -154,14 +183,14 @@ def find_replacement_candidates(
 
     scored.sort(key=lambda item: item[3], reverse=True)
     if mode == "best":
-        chosen = scored[: int(top_k)]
+        chosen = _best_candidates(scored, ctx, int(top_k))
     else:
         divergence_func = {
             "different_pace": _pace_divergence,
             "different_genre": _genre_divergence,
             "different_sound": _sound_divergence,
         }[mode]
-        rerank_pool = scored[: max(DEFAULT_FILTER_K, int(top_k))]
+        rerank_pool = list(islice(_allowed(scored, ctx, {}), max(DEFAULT_FILTER_K, int(top_k))))
         with_divergence = [
             (idx, t_prev, t_next, mean_t, divergence_func(ctx, cand_idx=idx, current_idx=current_idx))
             for idx, t_prev, t_next, mean_t in rerank_pool

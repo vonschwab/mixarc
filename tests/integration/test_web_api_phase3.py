@@ -26,8 +26,11 @@ def test_playlist_out_maps_transition_score_and_percentiles():
     assert pl.metrics.p90_transition == 0.8
 
 
+import pytest
 from fastapi.testclient import TestClient
 from src.playlist_web.app import create_app
+
+pytestmark = pytest.mark.fake_worker
 
 
 def test_get_blacklist_groups_entries():

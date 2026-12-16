@@ -1105,9 +1105,10 @@ def cluster_artist_tracks(
     if include_collaborations:
         # Count solo vs collab purely for visibility in the log.
         solo_only = _artist_indices_in_bundle(bundle, artist_name)
+        retained_solo = len(set(artist_indices) & set(solo_only))
         logger.info(
             "Artist style clustering scope: artist=%s solo=%d collab=%d total=%d",
-            artist_name, len(solo_only), len(artist_indices) - len(solo_only),
+            artist_name, retained_solo, len(artist_indices) - retained_solo,
             len(artist_indices),
         )
     if cfg.dedupe_versions:
@@ -1595,7 +1596,7 @@ def reorder_avoiding_low_support_terminal(
 # corridors, src/playlist/pier_bridge/corridor.py) replaces it for the
 # pier-bridge path; the medoid clustering above (cluster_artist_tracks) is
 # unaffected and still selects the artist's pier set. See
-# docs/POOL_STARVATION_RESEARCH_2026-07-12.md (M1: this hard clamp was the
+# docs/archive/research/POOL_STARVATION_RESEARCH_2026-07-12.md (M1: this hard clamp was the
 # "amputated manifold" pool-starvation mechanism the corridor rework targets).
 # Retired config keys: playlists.ds_pipeline.artist_style.per_cluster_candidate_pool_size,
 # .pool_balance_mode (warn via src.playlist_gui.worker._warn_retired_keys).

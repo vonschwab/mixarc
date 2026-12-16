@@ -39,6 +39,15 @@ def _make_db(tmp: Path) -> Path:
             "INSERT INTO tracks VALUES (?,?,?,?,?,?)",
             (tid, f"Track {tid}", art, "X", 200000, f"/m/{tid}.flac"),
         )
+    conn.executemany(
+        "INSERT INTO tracks VALUES (?,?,?,?,?,?)",
+        [
+            ("bowery-beat", "Beat", "Bowery Electric", "Beat", 200000, "/m/beat.flac"),
+            ("bowery-black-light", "Black Light", "Bowery Electric", "Beat", 200000, "/m/black.flac"),
+            ("bowery-after-landing", "After Landing", "Bowery Electric", "Beat", 200000, "/m/after.flac"),
+            ("bowery-beat-live", "Beat", "Bowery Electric", None, 200000, "/m/live.flac"),
+        ],
+    )
     conn.execute("INSERT INTO track_effective_genres VALUES ('t0','dream pop','x',1,1.0)")
     conn.execute("INSERT INTO track_effective_genres VALUES ('t0','shoegaze','x',2,1.0)")
     conn.execute("INSERT INTO track_genres VALUES ('t1','indie','x',0.9)")
@@ -80,6 +89,53 @@ def test_track_search_batches_genres_with_fallback(monkeypatch):
             assert by_id["t2"] == []
 
 
+def test_track_search_uses_index_after_first_response(monkeypatch, tmp_path):
+    from src.playlist_web.track_search import TrackSearchQuery
+
+    fetched_with_index = []
+    fetch = TrackSearchQuery.fetch
+
+    def observe(self, conn, *, indexed=False):
+        fetched_with_index.append(indexed)
+        return fetch(self, conn, indexed=indexed)
+
+    monkeypatch.setattr(TrackSearchQuery, "fetch", observe)
+    with _client(monkeypatch, _make_db(tmp_path)) as client:
+        params = {"q": "bowery electric beat", "offset": 1, "limit": 2}
+        first = client.get("/api/tracks/search", params=params).json()
+        second = client.get("/api/tracks/search", params=params).json()
+        assert first == second
+        if fetched_with_index == [False, False]:
+            with sqlite3.connect(":memory:") as conn:
+                try:
+                    conn.execute("CREATE VIRTUAL TABLE probe USING fts5(x, tokenize='trigram')")
+                except sqlite3.OperationalError:
+                    pytest.skip("SQLite was built without the trigram tokenizer")
+        assert fetched_with_index == [False, True]
+
+
+def test_track_search_matches_across_fields_and_ranks_exact_artist_title_first(monkeypatch):
+    with tempfile.TemporaryDirectory() as d:
+        db = _make_db(Path(d))
+        with _client(monkeypatch, db) as client:
+            for query in ("Bowery Electric Beat", "  BEAT   Bowery Electric ", "Bowery Electric Bea"):
+                first = client.get("/api/tracks/search", params={"q": query, "limit": 2}).json()
+                assert [item["track_id"] for item in first["items"]] == ["bowery-beat", "bowery-beat-live"]
+                assert [item["album"] for item in first["items"]] == ["Beat", ""]
+                assert first["has_more"] is True
+                second = client.get("/api/tracks/search", params={"q": query, "offset": 2, "limit": 2}).json()
+                assert [item["track_id"] for item in second["items"]] == [
+                    "bowery-after-landing",
+                    "bowery-black-light",
+                ]
+                assert second["has_more"] is False
+
+            across_all_fields = client.get(
+                "/api/tracks/search", params={"q": "Bowery Beat Black Light"}
+            ).json()
+            assert [item["track_id"] for item in across_all_fields["items"]] == ["bowery-black-light"]
+
+
 def test_track_search_empty_query(monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         db = _make_db(Path(d))
@@ -88,6 +144,8 @@ def test_track_search_empty_query(monkeypatch):
 
 
 import pytest
+
+pytestmark = pytest.mark.fake_worker
 
 
 @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 300}, {"offset": -1}])

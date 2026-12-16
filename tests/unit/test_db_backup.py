@@ -96,3 +96,39 @@ def test_backup_verify_false_skips_check(tmp_path):
     res = backup_database(src, dest, verify=False)
     assert dest.exists()
     assert res.integrity_ok is None  # not verified
+
+
+def test_classify_full_result_is_never_clean():
+    # A result that hit the message limit may be hiding real errors behind benign ones.
+    rows = [f"Page {i}: never used" for i in range(100)]
+    ok, detail = _classify_integrity(rows)
+    assert ok is False and "truncated" in detail
+    ok, _ = _classify_integrity(rows[:5] + ["x"] * 0)
+    assert ok is True
+
+
+def test_check_integrity_sees_real_error_behind_many_benign_pages(tmp_path, monkeypatch):
+    import src.db_backup as m
+
+    real = sqlite3.connect
+
+    class Con:
+        def __init__(self, c):
+            self._c = c
+
+        def execute(self, sql, *a):
+            if sql.startswith("PRAGMA integrity_check"):
+                n = int(sql.split("(")[1].rstrip(")")) if "(" in sql else 100
+                rows = [f"Page {i}: never used" for i in range(150)]
+                rows.append("row 1 missing from index idx_v")
+                return type("C", (), {"fetchall": lambda s: [(r,) for r in rows[:n]]})()
+            return self._c.execute(sql, *a)
+
+        def close(self):
+            self._c.close()
+
+    p = tmp_path / "a.db"
+    _make_db(p)
+    monkeypatch.setattr(m.sqlite3, "connect", lambda *a, **k: Con(real(*a, **k)))
+    ok, detail = check_integrity(p)
+    assert ok is False and "idx_v" in detail

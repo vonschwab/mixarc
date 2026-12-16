@@ -41,8 +41,11 @@ def test_phase2_schemas_importable():
 import tempfile
 import sqlite3
 from pathlib import Path
+import pytest
 from fastapi.testclient import TestClient
 from src.playlist_web.app import create_app
+
+pytestmark = pytest.mark.fake_worker
 
 
 def _make_audio_db(tmp: Path) -> Path:

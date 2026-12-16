@@ -1,10 +1,15 @@
 # tests/integration/test_web_api.py
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.playlist_web.app import create_app
+
+pytestmark = pytest.mark.fake_worker
 
 FAKE = [sys.executable, "tests/fixtures/fake_worker.py"]
 
@@ -67,10 +72,19 @@ def test_websocket_streams_generation_events():
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as ws:
             client.post("/api/generate", json={"mode": "artist", "artist": "Acetone", "tracks": 2})
-            saw_done = False
-            for _ in range(50):
-                msg = ws.receive_json()
-                if msg.get("type") == "done":
-                    saw_done = True
-                    break
-            assert saw_done
+
+            def read_until_done() -> bool:
+                for _ in range(50):
+                    if ws.receive_json().get("type") == "done":
+                        return True
+                return False
+
+            # receive_json() blocks forever when no worker runs, so bound the wait.
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                saw_done = pool.submit(read_until_done).result(timeout=30)
+            except FutureTimeout:
+                saw_done = False
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+            assert saw_done, "no done event within 30s"

@@ -34,6 +34,21 @@ install is in place both `python main_app.py …` and `python -m pytest` resolve
 > `adjudicate` analyze stage fails loudly on import rather than silently skipping — that's
 > intentional (a configured stage that can't act is an error, not a silent no-op).
 
+### MuQ analysis: missing `torch` / `muq`, or `_attn_implementation` error
+
+The MuQ stage needs the `muq` install extra in the same Python environment that
+launches the web app. Playlist generation from existing artifacts does not need it.
+From the activated app environment and repository root, run:
+
+```powershell
+py -m pip install -e ".[web,ai,muq]"
+```
+
+The `muq` extra constrains Transformers to version 4: MuQ 0.1.0's Conformer config
+is incompatible with Transformers 5 during embedding inference. Restart the app
+after installing. A normal rerun resumes from completed scan and analysis work;
+leave Force unchecked.
+
 ### "config.yaml not found"
 
 **Cause:** `config.yaml` is gitignored on purpose (it can carry API tokens) — a fresh clone
@@ -83,12 +98,27 @@ process (`serve_web.py` spawns one long-lived worker at startup) or a concurrent
 
 ### Slow queries
 
-**Cause:** Missing indexes, usually after a manual schema edit outside the normal pipeline.
+**Cause:** Missing indexes after a manual schema edit, or an index that no longer matches its
+table (a torn file copy of an open database causes this).
 
-**Fix:** A full re-scan recreates indexes:
+**Fix:** Take an atomic backup first, then check the database:
 ```bash
-python scripts/analyze_library.py --stages scan --force
+python tools/copy_db_safe.py <backup path>
+sqlite3 data/metadata.db "PRAGMA integrity_check"
 ```
+If `integrity_check` reports a bad index, rebuild it with `REINDEX` only after that backup exists.
+`scan --force` is a full re-scan that cleans up orphan rows; it does not create or repair
+indexes. If the check reports damage beyond an index, stop and restore from a clean snapshot.
+
+### Analyze Library stops before writing: "Pre-run metadata.db backup failed"
+
+**Cause:** Before its first write to `metadata.db`, Analyze Library takes an integrity-checked
+backup (`metadata.db.analyze_prerun.<stamp>.db`, newest three kept). It stops if that backup
+cannot be made or the snapshot is not clean (a not-clean snapshot is kept beside the database
+with a `.notclean` suffix).
+
+**Fix:** Read the line before the error. Usual causes are a full disk or a database that
+fails `PRAGMA integrity_check`. Fix that and re-run; nothing was written.
 
 ---
 
@@ -127,6 +157,23 @@ Force a re-run if you know source data changed: `--force` on the relevant analyz
 **Fix:** Built-in rate limiting should absorb this. If a stage errors out instead of
 throttling, wait and re-run — the stage is fingerprint-gated, so already-fetched
 artists/albums are skipped on retry.
+
+**MusicBrainz outages (503):** A failed MusicBrainz request is stored as `failed` and retried on
+the next run, and the stage warns how many artists or albums failed. Older runs stored such
+failures as `no_match`, which is never retried. To find those rows, run
+`python scripts/reset_mb_503_no_match.py` (a dry run that reads `logs/analyze/*.log`). Its
+`--apply` option backs up `metadata.db` and then writes to it; run it only on purpose.
+
+### Analyze Library stops at Last.fm pre-flight
+
+A timeout means the user-info request did not finish in the connectivity-check budget;
+it does not establish that the API key is invalid. The probe allows up to two short
+requests within `lastfm.preflight_timeout_s` (default `15` seconds), retrying transient
+network failures and HTTP 408/429/5xx once. It does not run the full Last.fm client's
+long retry loop in the background. For a slow connection, add `preflight_timeout_s: 30`
+under the existing `lastfm:` block in `config.yaml`. Invalid keys and unusable responses
+still stop the run with a credentials hint. To perform only filesystem discovery, select
+only `scan` in Tools → Analyze Library.
 
 ### Missing genres for many artists
 
@@ -243,8 +290,9 @@ See `ARCHITECTURE.md`'s "four mode axes" table.
 
 ### Playlists have jarring transitions
 
-**Cause:** The beam admitted a weak edge — usually because the per-mode transition floor was
-low enough (or was relaxed down through infeasibility tiers) to accept it.
+**Cause:** The beam admitted a weak edge. When a segment's worst edge falls below
+`constraints.transition_floor`, the corridor widens, then the beam and segment pool double, and the
+best path found is accepted if none clears the floor.
 
 **Fix:**
 ```bash
@@ -254,18 +302,17 @@ python main_app.py --artist "Artist" --cohesion-mode narrow
 # Engage pace gating so BPM/onset jumps are penalized too
 python main_app.py --artist "Artist" --pace-mode narrow
 ```
-Or raise the per-mode transition floor directly (keyed by `cohesion_mode`, shipped defaults
-shown):
+Or raise the transition floor (shipped `0.2`; add `transition_floor_<mode>` keys to set it per
+`cohesion_mode`):
 ```yaml
 playlists:
   ds_pipeline:
     constraints:
-      transition_floor_dynamic: 0.35   # raise for a stricter floor
-      transition_floor_narrow: 0.45
+      transition_floor: 0.30   # raise for a stricter floor
 ```
-This is a target, not an absolute wall — if no path meets it, the beam relaxes it down through
-several tiers (and widens the beam / lowers the bridge floor) rather than failing the whole
-playlist. To see exactly which edge is weakest and why, enable
+This is a target, not a wall: if no path meets it, the widening steps run and the best path
+is kept rather than failing the playlist. `CorridorWiden[seg N]` lines in the playlist log show
+each attempt. To see exactly which edge is weakest and why, enable
 `pier_bridge.emit_selected_edge_audit: true` and compare the reported `T` per edge.
 
 ### Same artist appears too often
@@ -273,11 +320,12 @@ playlist. To see exactly which edge is weakest and why, enable
 **Fix in `config.yaml`:**
 ```yaml
 playlists:
-  max_tracks_per_artist: 3   # shipped default; lower to cap repeats harder
   ds_pipeline:
     constraints:
       min_gap: 6             # shipped default; raise for more spacing between repeats
 ```
+In the browser, **Artist gap** sets `min_gap` and **Artist diversity: One Each** allows one track
+per artist for the whole playlist.
 `min_gap` is enforced live during beam search (including across segment boundaries), not as a
 post-hoc filter — so it can't be defeated by a downstream repair pass.
 
@@ -358,7 +406,31 @@ stale-dist, worker-restart, end-to-end-wiring, and silently-dropped-result traps
 
 ---
 
+## Startup messages
+
+### "Config key '...' is RETIRED"
+
+**Cause:** `config.yaml` still holds a setting that no code reads. `config.yaml` does not pick up
+template changes, so old keys stay in it.
+
+**Fix:** Delete the named keys from `config.yaml`. The warning prints once per worker process.
+The list is in [`CONFIG.md`](CONFIG.md) under "Retired keys".
+
+### "Refusing to listen on <host> without a password"
+
+**Cause:** `serve_web.py` (and `mixarc`) listen on loopback only unless a password protects
+them. A non-loopback `--host` such as `0.0.0.0` is refused without `MIXARC_LAN_PASSWORD`.
+
+**Fix:** Use the default `--host 127.0.0.1`, or set `MIXARC_LAN_PASSWORD` before starting.
+For phone access keep `--host 127.0.0.1` and also set `MIXARC_LAN_ADDRESS` to this machine's
+private IPv4 address.
+
+---
+
 ## Logs
+
+Every generation also writes `logs/playlists/<timestamp>_<mode>_<id>.log` at full DEBUG,
+whatever the console level. Read it first when a playlist looks wrong.
 
 Default log destinations (override any of them with `--log-file PATH`):
 

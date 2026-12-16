@@ -178,9 +178,10 @@ def resolve_tag_sonic_prototype_rows(
     while the authority had them correctly). See the ``genre-data-authority`` skill.
 
     Chip names (``tags``, space form) are mapped to canonical ``genre_id`` (underscore
-    form) via ``genre_graph_canonical_genres`` + ``genre_graph_aliases``. Only non-inferred
-    layers (``observed_leaf``/``legacy``) count — matching ``resolved_genres_for_artist``'s
-    chip semantics (graph-inferred hub families are excluded by design).
+    form) via ``genre_graph_canonical_genres`` + ``genre_graph_aliases``. Only genres a
+    release is NAMED with count (``authority.named_genre_clause``: the observed layers, plus
+    umbrella genres such as "ambient" that publish files under ``inferred_family``);
+    graph-inferred hub families are excluded by design.
     ``exclude_artist``/``exclude_artists`` are unioned and excluded so the learned prototype
     never partly describes the seed artist. Returns ``(rows | None, support_n, tags_used)``;
     ``None`` + WARN when no tag maps to a canonical genre or support < ``min_support``."""
@@ -200,11 +201,12 @@ def resolve_tag_sonic_prototype_rows(
                 "the authority — sonic pool/beam levers disabled for this run.", wanted,
             )
             return None, 0, wanted
+        from src.genre.authority import named_genre_clause
         gph = ",".join("?" for _ in gids)
         query = (
             "SELECT DISTINCT t.track_id FROM tracks t "
             "JOIN release_effective_genres reg ON reg.album_id = t.album_id "
-            f"WHERE reg.genre_id IN ({gph}) AND reg.assignment_layer NOT LIKE 'inferred%'"
+            f"WHERE reg.genre_id IN ({gph}) AND {named_genre_clause(con)}"
         )
         params = list(gids)
         if _excl_artists:

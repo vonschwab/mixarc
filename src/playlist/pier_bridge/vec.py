@@ -61,6 +61,23 @@ def _calibrate_transition_cos(
     return float(ez / (1.0 + ez))
 
 
+def _calibrate_end_start(
+    value: float,
+    has_endpoints: bool,
+    calib_center: float,
+    calib_scale: float,
+    calib_gain: float,
+    endpoint_calib_center: Optional[float],
+    endpoint_calib_scale: Optional[float],
+) -> float:
+    """End->start term: its own sigmoid when endpoint matrices exist, else the shared one."""
+    if has_endpoints and endpoint_calib_center is not None and endpoint_calib_scale is not None:
+        return _calibrate_transition_cos(
+            value, center=endpoint_calib_center, scale=endpoint_calib_scale, gain=calib_gain
+        )
+    return _calibrate_transition_cos(value, center=calib_center, scale=calib_scale, gain=calib_gain)
+
+
 def _compute_transition_score(
     idx_a: int,
     idx_b: int,
@@ -76,6 +93,8 @@ def _compute_transition_score(
     calib_center: float = 0.32,
     calib_scale: float = 0.0625,
     calib_gain: float = 1.0,
+    endpoint_calib_center: Optional[float] = None,
+    endpoint_calib_scale: Optional[float] = None,
 ) -> float:
     """
     Compute multi-segment transition score from track A to track B.
@@ -83,6 +102,11 @@ def _compute_transition_score(
     score = w_end_start * cos(end(A), start(B))
           + w_mid_mid * cos(mid(A), mid(B))
           + w_full_full * cos(full(A), full(B))
+
+    Context-less fallback / audit path. The end->start term takes its own
+    sigmoid (``endpoint_calib_*``; None = the shared one) whenever endpoint
+    matrices are present. It cannot tell an unscanned row from a scanned one --
+    the live scorer (transition_metrics.score_transition_edge) can.
     """
     # NOTE: X_* matrices are expected to be row L2-normalized so dot() == cosine.
     sim_full = float(np.dot(X_full[idx_a], X_full[idx_b]))
@@ -101,8 +125,11 @@ def _compute_transition_score(
 
     if center_transitions:
         # Calibrated logistic rescale (single source of truth: _calibrate_transition_cos).
+        sim_end_start = _calibrate_end_start(
+            sim_end_start, X_end is not None and X_start is not None,
+            calib_center, calib_scale, calib_gain, endpoint_calib_center, endpoint_calib_scale,
+        )
         sim_full = _calibrate_transition_cos(sim_full, center=calib_center, scale=calib_scale, gain=calib_gain)
-        sim_end_start = _calibrate_transition_cos(sim_end_start, center=calib_center, scale=calib_scale, gain=calib_gain)
         sim_mid = _calibrate_transition_cos(sim_mid, center=calib_center, scale=calib_scale, gain=calib_gain)
 
     return (
@@ -127,6 +154,8 @@ def _compute_transition_score_raw_and_transformed(
     calib_center: float = 0.32,
     calib_scale: float = 0.0625,
     calib_gain: float = 1.0,
+    endpoint_calib_center: Optional[float] = None,
+    endpoint_calib_scale: Optional[float] = None,
 ) -> tuple[float, float]:
     """
     Return (raw, transformed) transition scores where "transformed" matches
@@ -152,7 +181,10 @@ def _compute_transition_score_raw_and_transformed(
         return raw, raw
 
     sim_full = _calibrate_transition_cos(sim_full_raw, center=calib_center, scale=calib_scale, gain=calib_gain)
-    sim_end_start = _calibrate_transition_cos(sim_end_start_raw, center=calib_center, scale=calib_scale, gain=calib_gain)
+    sim_end_start = _calibrate_end_start(
+        sim_end_start_raw, X_end is not None and X_start is not None,
+        calib_center, calib_scale, calib_gain, endpoint_calib_center, endpoint_calib_scale,
+    )
     sim_mid = _calibrate_transition_cos(sim_mid_raw, center=calib_center, scale=calib_scale, gain=calib_gain)
     transformed = (
         weight_end_start * sim_end_start

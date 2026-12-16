@@ -50,14 +50,14 @@ class UIStateModel:
     # ─────────────────────────────────────────────────────────────────────────
     track_count: int = 30
 
-    # Diversity bonus (soft)
+    # Artist diversity
     # ─────────────────────────────────────────────────────────────────────────
-    diversity_gamma: float = 0.04
     artist_diversity_mode: Literal["weighted", "one_per_artist"] = "weighted"
     """
-    Controls whether diversity is only a soft scoring bonus or a hard cap.
-    - weighted: use diversity_gamma only
-    - one_per_artist: allow at most one non-seed track per artist
+    Whether the playlist keeps its default per-artist limits or a hard cap.
+    - weighted: default limits only (no extra cap)
+    - one_per_artist: at most one track per artist across the whole playlist;
+      seed artists count toward the limit
     """
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -116,14 +116,6 @@ class UIStateModel:
     - medium: ~12.5%
     - high: ~20%
     - very_high: ~33%
-    """
-
-    artist_variety: Literal["focused", "balanced", "sprawling"] = "balanced"
-    """
-    Controls internal artist seed dispersion (clustering variance).
-    - focused: tight style clustering
-    - balanced: moderate diversity
-    - sprawling: wide stylistic spread
     """
 
     include_collaborations: bool = False

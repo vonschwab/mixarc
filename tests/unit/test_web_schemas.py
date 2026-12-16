@@ -94,3 +94,13 @@ def test_replacement_candidate_preserves_file_path():
     assert cand.fit_score == pytest.approx(0.87)
     assert cand.file_path == "/music/new_artist/new_song.flac"
     assert cand.duration_ms == 210000
+
+
+def test_bpm_reaches_tracks_and_replacement_candidates():
+    """The browser recomputes the Pace figure after a swap, so it needs BPM on both sides."""
+    from src.playlist_web.schemas import PlaylistOut, ReplaceSuggestionsResponse
+
+    playlist = PlaylistOut.from_worker({"tracks": [{"position": 0, "bpm": 121.5}, {"position": 1}]})
+    assert [t.bpm for t in playlist.tracks] == [121.5, None]
+    response = ReplaceSuggestionsResponse.from_worker_candidates(1, [{"track_id": "a", "perceptual_bpm": 98.0}, {"track_id": "b"}])
+    assert [c.bpm for c in response.candidates] == [98.0, None]

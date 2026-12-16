@@ -25,17 +25,20 @@ import math
 import time
 from pathlib import Path
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from src.features.artifacts import ArtifactBundle
 from src.cancellation import raise_if_cancelled
 from src.string_utils import sanitize_for_logging
 from src.playlist.identity_keys import identity_keys_for_index
+from src.playlist.spacing import make_spacing_key_getter
 from src.playlist.artist_identity_resolver import (
     ArtistIdentityConfig,
-    resolve_artist_identity_keys,
+    resolve_canonical_artist_keys,
 )
+from src.playlist.artist_aliases import resolve_alias
+from src.playlist.pier_bridge.artist_cap import ArtistCapLedger, resolve_artist_cap
 from src.playlist.run_audit import InfeasibleHandlingConfig, RunAuditConfig, RunAuditEvent, now_utc_iso
 
 # Tier-3.1 PR-1: 14 pure genre helpers extracted to pier_bridge/genre.py.
@@ -84,6 +87,7 @@ from src.playlist.pier_bridge.config import (  # noqa: F401  (re-exported for ca
     PierBridgeResult,
     SegmentDiagnostics,
     resolve_pier_bridge_tuning,
+    resolve_transition_scoring,
     _compute_genre_idf,
     _compute_transition_score,
     _compute_transition_score_raw_and_transformed,
@@ -103,6 +107,13 @@ from src.playlist.pier_bridge.micro_pier import (  # noqa: F401
     _score_micro_pier_candidates,
     _select_micro_pier_candidates,
     _should_attempt_micro_pier,
+)
+
+from src.playlist.pier_bridge.seed_locks import (
+    apply_locks_to_fixed_order,
+    describe_seed_locks,
+    resolve_seed_slots,
+    violated_locks,
 )
 
 # Tier-3.1 PR-6: seed ordering + pool prep helpers.
@@ -137,7 +148,6 @@ from src.playlist.pier_bridge.roam import (
 )
 from src.playlist.transition_metrics import (
     TransitionMetricContext,
-    resolve_transition_calib,
     score_transition_edge,
 )
 from src.playlist.pier_bridge.tail_dp import optimize_segment_tail
@@ -271,8 +281,17 @@ def _greedy_terminal_path(
     X_genre_norm: Optional[np.ndarray] = None, genre_weight: float = 0.0,
     artist_key_fn: "Optional[Callable[[int], Set[str]]]" = None,
     blocked_artist_keys: Optional[Set[str]] = None,
+    artist_allowance_fn: "Optional[Callable[[str], int]]" = None,
 ) -> Optional[list[int]]:
     """Last-resort placement that cannot fail while >= interior_len usable tracks exist.
+
+    ``artist_allowance_fn`` (the playlist-wide artist cap, "One Each"): when given,
+    maps an artist identity key to how many MORE tracks that artist may still
+    have. It is a hard limit -- a candidate whose artist has no allowance left is
+    never picked, the in-segment escalation below never exceeds it, and if the
+    interior cannot be filled within it this returns None (the caller reports the
+    segment infeasible) instead of falling through to the undiversified pool.
+    Requires ``artist_key_fn``.
 
     Picks the interior_len tracks with the best blended cosine to both piers, then
     orders them by increasing sonic similarity to pier_b so the segment progresses
@@ -346,6 +365,10 @@ def _greedy_terminal_path(
             ks = artist_key_fn(entry[0]) or set()
             if ks and any(counts.get(k, 0) >= cap for k in ks):
                 continue
+            if artist_allowance_fn is not None and any(
+                counts.get(k, 0) >= int(artist_allowance_fn(k)) for k in ks
+            ):
+                continue
             picked.append(entry)
             for k in ks:
                 counts[k] = counts.get(k, 0) + 1
@@ -355,6 +378,8 @@ def _greedy_terminal_path(
             selected = picked
             break
     if len(selected) < interior_len:
+        if artist_allowance_fn is not None:
+            return None  # the playlist-wide artist cap is hard; never-fail does not override it
         selected = pool[:interior_len]  # diversity unsatisfiable -> never-fail
 
     selected.sort(key=lambda t: t[2])  # progress toward B, then break same-artist adjacency
@@ -405,7 +430,8 @@ def _forward_pier_gap_block_indices(
     pier_positions: "Sequence[int]", seg_idx: int, min_gap: int,
 ) -> list[int]:
     """Indices of UPCOMING piers (beyond this segment's own two boundary piers)
-    whose nominal position lands within ``min_gap`` of this segment's own start.
+    whose nominal position lands within ``min_gap`` of this segment's LAST
+    interior slot -- the interior track closest to them.
 
     Root-cause fix (Phase 1 min_gap investigation, 2026-07-18): cross-segment
     min_gap enforcement (``recent_boundary_artists``, fixed 2026-06-01) only ever
@@ -424,13 +450,17 @@ def _forward_pier_gap_block_indices(
     ``seg_idx + 2`` is the first index NOT already covered by
     ``disallow_pier_artists_in_interiors`` (which bans this segment's own
     ``ordered_seeds[seg_idx]``/``ordered_seeds[seg_idx + 1]`` locally).
+
+    The beam can only ban an artist from the WHOLE segment interior, so the early
+    slots of a long segment are blocked more than strictly needed; that costs one
+    artist's tracks in one segment's pool, which the corridor pool absorbs.
     """
     if min_gap <= 0:
         return []
-    start = int(pier_positions[seg_idx])
+    last_interior = int(pier_positions[seg_idx + 1]) - 1
     blocked: list[int] = []
     for j in range(seg_idx + 2, len(pier_positions)):
-        if int(pier_positions[j]) - start >= int(min_gap):
+        if int(pier_positions[j]) - last_interior >= int(min_gap):
             break  # positions strictly increase -- every later pier is further still
         blocked.append(j)
     return blocked
@@ -510,10 +540,24 @@ def build_pier_bridge_playlist(
     # Floor a placed anchor's weaker flanking edge must clear; mirrors the
     # selection-time tag_steering_anchor_min_bridge.
     tag_anchor_min_bridge: float = 0.35,
+    # Tag steering: generated waypoints (mini-piers) lean toward the steered
+    # tags (ranked by sonic_tag_affinity), under the unchanged waypoint
+    # smoothness floor. Bridges follow the genre arc between their piers, so
+    # this is the lever that nudges the bridges when the piers themselves are
+    # fixed (Seed mode). A ranking, never a gate: the waypoint is picked from
+    # the most tag-like FRACTION of the smooth candidates (config: playlists.
+    # ds_pipeline.pier_bridge.tag_steering_waypoint_top_fraction; 1.0 = tag-blind
+    # waypoints, the rollback). Inert without sonic_tag_affinity, i.e. never on
+    # for an unsteered run.
+    tag_steering_waypoint_top_fraction: float = 0.25,
     # Multi-artist blend (Task 9): explicit override for the interior-block
     # artist set. None (default) preserves the single-artist derivation
     # (exactly seed_indices[0]'s artist key) byte-for-byte.
     seed_artist_keys_override: Optional[Sequence[str]] = None,
+    # Seed locks (seeds mode): {seed track_id: position in the final seed order},
+    # 0 first / -1 last. Validated here against the resolved seeds; see
+    # src/playlist/pier_bridge/seed_locks.py. None/empty => all seeds float.
+    seed_locks: Optional[Mapping[str, int]] = None,
 ) -> PierBridgeResult:
     """
     Build playlist using pier + bridge strategy.
@@ -587,12 +631,13 @@ def build_pier_bridge_playlist(
     # startup error, not a silent fallback.
     # sonic_variant is an Optional bundle field (defensive only — the real
     # ArtifactBundle always carries it).
-    _cal_c, _cal_s, _cal_g = resolve_transition_calib(getattr(bundle, "sonic_variant", None))
-    cfg = replace(
-        cfg,
-        transition_calib_center=_cal_c,
-        transition_calib_scale=_cal_s,
-        transition_calib_gain=_cal_g,
+    cfg = resolve_transition_scoring(cfg, getattr(bundle, "sonic_variant", None))
+    logger.info(
+        "Transition scoring: weights end-start/mid/full=%.2f/%.2f/%.2f | middle sigmoid center=%.3f "
+        "scale=%.3f | end-start sigmoid center=%.3f scale=%.3f",
+        float(cfg.weight_end_start), float(cfg.weight_mid_mid), float(cfg.weight_full_full),
+        float(cfg.transition_calib_center), float(cfg.transition_calib_scale),
+        float(cfg.transition_endpoint_calib_center), float(cfg.transition_endpoint_calib_scale),
     )
     # Per-mode corridor width (spec section 4, pulled forward from Phase 2 by
     # Dylan's 2026-07-18 decision). Resolved ONCE here, before any corridor
@@ -836,10 +881,15 @@ def build_pier_bridge_playlist(
                 float(_corridor_duration_penalty_weight),
             )
         else:
-            logger.info(
-                "Corridor beam duration penalty: inactive (duration_penalty_enabled=%s)",
-                bool(cfg.duration_penalty_enabled),
-            )
+            if not bool(cfg.duration_penalty_enabled):
+                _duration_inactive_reason = "duration_penalty_enabled=False"
+            elif _corridor_duration_reference_ms is None:
+                _duration_inactive_reason = "no seed track has a known duration"
+            elif _corridor_duration_penalty_weight <= 0.0:
+                _duration_inactive_reason = "duration_penalty_weight is 0"
+            else:
+                _duration_inactive_reason = "the artifact has no duration data"
+            logger.info("Corridor beam duration penalty: inactive (%s)", _duration_inactive_reason)
         # Oops, All Bangers (Task 5 reseat, design spec §3: "popularity filter
         # applies to the corridor universe when enabled"). Applied ONCE here,
         # at universe build -- NOT inside eligible_universe.py (its reviewed
@@ -953,11 +1003,6 @@ def build_pier_bridge_playlist(
     X_mid_raw = bundle.X_sonic_mid
     X_end_raw = bundle.X_sonic_end
 
-    # Similarity space for bridge gating (full vectors): plain L2-normalized
-    # cosine on the loaded sonic matrix (muq) — matches DS admission.
-    X_full_norm = _l2_normalize_rows(X_full_raw)
-    logger.debug("Pier+Bridge sonic sim space: dim=%d", int(X_full_norm.shape[1]))
-
     # Pace gating is BPM/onset-band based (the rhythm tower axis was removed
     # in SP-B; under muq it had already fallen back to BPM permanently).
     rhythm_matrix: Optional[np.ndarray] = None
@@ -980,25 +1025,40 @@ def build_pier_bridge_playlist(
                 float(cfg.pace_bridge_floor),
             )
 
-    # Transition space: the raw sonic matrices (optional mean-centering below).
-    X_full_tr = X_full_raw
-    X_start_tr = X_start_raw
-    X_mid_tr = X_mid_raw
-    X_end_tr = X_end_raw
+    # Keep the full artifact reference even after recency/blacklist/allowed-set
+    # restriction. Beam, repair, final reporting and replacements share this space.
+    from src.playlist.transition_metrics import build_transition_metric_context
 
-    if cfg.center_transitions:
-        X_full_tr = X_full_tr - X_full_tr.mean(axis=0, keepdims=True)
-        if X_start_tr is not None:
-            X_start_tr = X_start_tr - X_start_tr.mean(axis=0, keepdims=True)
-        if X_mid_tr is not None:
-            X_mid_tr = X_mid_tr - X_mid_tr.mean(axis=0, keepdims=True)
-        if X_end_tr is not None:
-            X_end_tr = X_end_tr - X_end_tr.mean(axis=0, keepdims=True)
-
-    X_full_tr_norm = _l2_normalize_rows(X_full_tr)
-    X_start_tr_norm = _l2_normalize_rows(X_start_tr) if X_start_tr is not None else None
-    X_mid_tr_norm = _l2_normalize_rows(X_mid_tr) if X_mid_tr is not None else None
-    X_end_tr_norm = _l2_normalize_rows(X_end_tr) if X_end_tr is not None else None
+    transition_metric_context = build_transition_metric_context(
+        X_sonic=X_full_raw, X_start=X_start_raw, X_mid=X_mid_raw, X_end=X_end_raw,
+        center_transitions=bool(cfg.center_transitions),
+        sonic_centering=getattr(bundle, "sonic_centering", None),
+        weight_end_start=float(cfg.weight_end_start),
+        weight_mid_mid=float(cfg.weight_mid_mid),
+        weight_full_full=float(cfg.weight_full_full),
+        calib_center=float(cfg.transition_calib_center),
+        calib_scale=float(cfg.transition_calib_scale),
+        calib_gain=float(cfg.transition_calib_gain),
+        endpoint_calib_center=float(cfg.transition_endpoint_calib_center),
+        endpoint_calib_scale=float(cfg.transition_endpoint_calib_scale),
+    )
+    if transition_metric_context.end_scanned is not None and transition_metric_context.start_scanned is not None:
+        _unscanned = int((~(transition_metric_context.end_scanned & transition_metric_context.start_scanned)).sum())
+        logger.info(
+            "Transition scoring: %d/%d tracks have no intro/outro scan; their handoffs use the middle-of-track score",
+            _unscanned, int(transition_metric_context.end_scanned.size),
+        )
+    X_full_tr_norm = transition_metric_context.X_full
+    X_start_tr_norm = transition_metric_context.X_start
+    X_mid_tr_norm = transition_metric_context.X_mid
+    X_end_tr_norm = transition_metric_context.X_end
+    X_full_norm = transition_metric_context.X_sonic_norm
+    logger.debug("Pier+Bridge sonic sim space: dim=%d", int(X_full_norm.shape[1]))
+    logger.debug(
+        "Transition coordinate system: reference=artifact reference_rows=%d candidate_rows=%d centered=%s",
+        getattr(getattr(bundle, "sonic_centering", None), "track_count", len(bundle.track_ids)),
+        len(bundle.track_ids), bool(cfg.center_transitions),
+    )
 
     # Instrument transition saturation (sampled); compare raw vs transformed end→start
     if logger.isEnabledFor(logging.DEBUG) and X_end_raw is not None and X_start_raw is not None:
@@ -1033,10 +1093,6 @@ def build_pier_bridge_playlist(
                 float(np.max(tr_sims)),
                 bool(cfg.center_transitions),
             )
-
-    # For seed ordering bridgeability heuristic, prefer transition-normalized mats when present
-    X_start_norm = X_start_tr_norm
-    X_end_norm = X_end_tr_norm
 
     # Extract genre matrices from bundle (Phase 2: needed for IDF and vector mode)
     # Prefer parameter if provided, otherwise extract from bundle
@@ -1095,20 +1151,9 @@ def build_pier_bridge_playlist(
         denom_g = np.linalg.norm(X_genre_use, axis=1, keepdims=True) + 1e-12
         X_genre_norm = X_genre_use / denom_g
 
-    transition_metric_context = TransitionMetricContext(
-        X_full=X_full_tr_norm,
-        X_start=X_start_tr_norm,
-        X_mid=X_mid_tr_norm,
-        X_end=X_end_tr_norm,
-        X_sonic_norm=X_full_norm,
+    transition_metric_context = replace(
+        transition_metric_context,
         X_genre_norm=X_genre_norm,
-        center_transitions=bool(cfg.center_transitions),
-        weight_end_start=float(cfg.weight_end_start),
-        weight_mid_mid=float(cfg.weight_mid_mid),
-        weight_full_full=float(cfg.weight_full_full),
-        calib_center=float(cfg.transition_calib_center),
-        calib_scale=float(cfg.transition_calib_scale),
-        calib_gain=float(cfg.transition_calib_gain),
     )
 
     # Compute IDF for genre vector mode (Phase 2)
@@ -1292,34 +1337,62 @@ def build_pier_bridge_playlist(
 
     _to_order = _artist_pier_indices
 
+    # Seed locks pin seeds (never tag anchors) to slots of the ordered seed piers.
+    _seed_lock_notices: List[str] = []
+    _locked_slots: Dict[int, int] = {}
+    _lock_slot_by_id: Dict[str, int] = {}
+    if seed_locks:
+        def _seed_label(tid: str) -> str:
+            _i = bundle.track_id_to_index.get(str(tid))
+            if _i is None or bundle.track_titles is None or bundle.track_artists is None:
+                return str(tid)
+            return f"{bundle.track_artists[_i]} - {bundle.track_titles[_i]}"
+
+        _lock_slot_by_id, _seed_lock_notices = resolve_seed_slots(
+            seed_locks,
+            [str(bundle.track_ids[i]) for i in _to_order],
+            label_of=_seed_label,
+        )
+        _locked_slots = {
+            int(bundle.track_id_to_index[sid]): slot for sid, slot in _lock_slot_by_id.items()
+        }
+        for _notice in _seed_lock_notices:
+            logger.warning("Seed locks: %s", _notice)
+        if _lock_slot_by_id:
+            logger.info(
+                "Seed locks: %s",
+                describe_seed_locks(_lock_slot_by_id, len(_to_order), _seed_label),
+            )
+
     if bool(cfg.dj_bridging_enabled) and seed_ordering == "fixed":
-        ordered_seeds = list(_to_order)
+        ordered_seeds = (
+            apply_locks_to_fixed_order(_to_order, _locked_slots)
+            if _locked_slots else list(_to_order)
+        )
     else:
         if bool(cfg.dj_bridging_enabled):
             ordered_seeds = _order_seeds_by_bridgeability(
                 _to_order,
                 X_full_norm,
-                X_start_norm,
-                X_end_norm,
                 X_genre_norm,
                 weight_sonic=float(cfg.dj_seed_ordering_weight_sonic),
                 weight_genre=float(cfg.dj_seed_ordering_weight_genre),
                 weight_bridge=float(cfg.dj_seed_ordering_weight_bridge),
                 min_bottleneck=bool(cfg.roam_corridors_enabled),
+                locked_slots=_locked_slots or None,
             )
         else:
             ordered_seeds = _order_seeds_by_bridgeability(
-                _to_order, X_full_norm, X_start_norm, X_end_norm,
+                _to_order, X_full_norm,
                 min_bottleneck=bool(cfg.roam_corridors_enabled),
+                locked_slots=_locked_slots or None,
             )
 
     if _anchor_indices:
         from src.playlist.pier_bridge.anchor_placement import place_anchors_in_gaps
 
         def _anchor_pair_score(a: int, b: int) -> float:
-            return _compute_bridgeability_score(
-                int(a), int(b), X_full_norm, X_start_norm, X_end_norm
-            )
+            return _compute_bridgeability_score(int(a), int(b), X_full_norm)
 
         _placement = place_anchors_in_gaps(
             ordered_seeds,
@@ -1357,8 +1430,10 @@ def build_pier_bridge_playlist(
                 [str(bundle.track_ids[i]) for i in _placement.dropped_displaced],
             )
 
-    logger.info("Pier+Bridge: seed order = %s",
-               [str(bundle.track_ids[i]) for i in ordered_seeds])
+    logger.info("Pier+Bridge: seed order = %s%s",
+               [str(bundle.track_ids[i]) for i in ordered_seeds],
+               (f" (locked: {sorted(_lock_slot_by_id.items(), key=lambda kv: kv[1])})"
+                if _lock_slot_by_id else ""))
 
     # Handle single seed as both start AND end pier (arc structure)
     # This creates a playlist that starts from seed, explores, and returns to seed-similar sounds
@@ -1386,18 +1461,17 @@ def build_pier_bridge_playlist(
         _expected_seed_pier_count = _piers_before_mini
         if bool(getattr(cfg, "mini_pier_enabled", False)):
             from src.playlist.pier_bridge.mini_pier_select import plan_pier_sequence
-            # exclude seed/pier-artist tracks (waypoints are real piers; keep them
-            # off the seed artists) using normalized track_artists.
-            if bundle.track_artists is not None:
-                _artists = np.array([" ".join(str(x).split()).lower()
-                                      for x in bundle.track_artists])
-                _pier_artists = {_artists[i] for i in ordered_seeds}
-                exclude_base = frozenset(int(i) for i in np.where(
-                    np.isin(_artists, list(_pier_artists)))[0])
-            else:
-                # Graceful degradation: no artist data — exclude only the pier tracks
-                # themselves so waypoints don't land on seeds.
-                exclude_base = frozenset(int(i) for i in ordered_seeds)
+            # Waypoints must stay off the original artists, including aliases
+            # and collaboration participants. Siblings constrain proximity only.
+            _waypoint_spacing_keys = make_spacing_key_getter(bundle, artist_identity_cfg)
+            _pier_artist_keys = {
+                key for i in ordered_seeds for key in _waypoint_spacing_keys(int(i))
+                if not key.startswith("sibling:")
+            }
+            exclude_base = frozenset(int(i) for i in candidate_pool_indices
+                                     if _waypoint_spacing_keys(int(i)) & _pier_artist_keys)
+            _waypoint_fraction = min(1.0, max(0.0, float(tag_steering_waypoint_top_fraction)))
+            _waypoint_prefer = sonic_tag_affinity if _waypoint_fraction < 1.0 else None
             ordered_seeds = plan_pier_sequence(
                 ordered_seeds, total_tracks, candidate_pool_indices, X_full_norm,
                 max_interior=int(cfg.mini_pier_max_interior),
@@ -1408,9 +1482,41 @@ def build_pier_bridge_playlist(
                 # this cap rarely binds in practice.
                 max_waypoints=max(0, total_tracks // 4),
                 balance_gaps=bool(getattr(cfg, "mini_pier_balance_gaps", False)),
+                spacing_keys_of=_waypoint_spacing_keys,
+                min_gap=int(min_gap),
+                # Playlist-wide artist cap (One Each): a waypoint is a
+                # generated track, so two waypoints may not share an artist
+                # however far apart they land. Sibling tokens are proximity
+                # only and are not artist identity.
+                artist_keys_of=lambda i: frozenset(
+                    key for key in _waypoint_spacing_keys(int(i))
+                    if not key.startswith("sibling:")
+                ),
+                artist_cap=resolve_artist_cap(cfg.max_non_seed_tracks_per_artist),
+                prefer_score=_waypoint_prefer,
+                prefer_top_fraction=_waypoint_fraction,
             )
             logger.info("Mini-piers: %d waypoint(s) inserted (piers now %d)",
                         len(ordered_seeds) - _piers_before_mini, len(ordered_seeds))
+            if sonic_tag_affinity is not None:
+                # Tag steering is active: say how far the waypoints followed it.
+                # A low mean affinity means nothing tag-like sat smoothly between
+                # the piers, so the bridges get little pull from this lever --
+                # which the track list alone does not explain.
+                _pier_set_before = set(int(i) for i in seed_indices)
+                _waypoints = [int(i) for i in ordered_seeds if int(i) not in _pier_set_before]
+                _wp_aff = [float(sonic_tag_affinity[i]) for i in _waypoints]
+                logger.info(
+                    "Tag steering waypoints: top_fraction=%.2f%s waypoints=%d carrying_tag=%s "
+                    "mean_affinity=%s (library p50=%.3f p90=%.3f)",
+                    _waypoint_fraction, "" if _waypoint_prefer is not None else " (off)",
+                    len(_waypoints),
+                    (sum(1 for i in _waypoints if i in on_tag_guarantee_indices)
+                     if on_tag_guarantee_indices else "n/a"),
+                    f"{float(np.mean(_wp_aff)):.3f}" if _wp_aff else "n/a",
+                    float(np.percentile(sonic_tag_affinity, 50)),
+                    float(np.percentile(sonic_tag_affinity, 90)),
+                )
         num_segments = len(ordered_seeds) - 1
         total_interior = total_tracks - len(ordered_seeds)
 
@@ -1733,7 +1839,6 @@ def build_pier_bridge_playlist(
     # block of the boundary window matches min_gap semantics without over-blocking.
     MIN_GAP_GLOBAL = max(1, int(min_gap))  # Cross-segment min_gap constraint
     recent_boundary_artists: List[str] = []
-    global_non_seed_artist_counts: Dict[str, int] = {}
     # Forward-looking half of cross-segment min_gap enforcement (see
     # _forward_pier_gap_block_indices's docstring): ordered_seeds (all piers,
     # including mini-pier waypoints) is fixed before this loop starts, so nominal
@@ -1744,37 +1849,110 @@ def build_pier_bridge_playlist(
     tail_dp_attempted_segments = 0
     tail_dp_applied_segments = 0
 
-    def _artist_keys_for_cap(idx: int) -> Set[str]:
-        use_identity = artist_identity_cfg is not None and artist_identity_cfg.enabled
-        if use_identity:
+    # Artists exempt from min_gap's proximity-based blocking (see
+    # PierBridgeConfig.min_gap_exempt_artist_keys docstring) -- normally just
+    # the seed artist on a same-artist multi-seed playlist. Subtracting these
+    # from every _artist_keys_for_cap() result makes that track invisible to
+    # every min_gap consumer below (forward-pier block, tail-DP's recent-key
+    # window, the choke-point pair check) without touching disallow_pier_
+    # artists_in_interiors/disallow_seed_artist_in_interiors, which are
+    # separate mechanisms and read the artist identity directly, not through
+    # this helper.
+    # Canonicalised (alias-resolved) so the exemption still matches when the
+    # seed artist is a member of an alias group -- every key it is compared
+    # against below comes from _artist_identity_keys, which is alias-resolved.
+    _min_gap_exempt_keys: Set[str] = set(
+        resolve_alias(str(k).strip().lower())
+        for k in (getattr(cfg, "min_gap_exempt_artist_keys", None) or ())
+        if str(k or "").strip()
+    )
+
+    _artist_identity_cache: Dict[int, frozenset] = {}
+
+    def _artist_identity_keys(idx: int) -> frozenset:
+        """Canonical artist identities of one track: alias-resolved, one key per
+        collaboration participant, NO min_gap exemption applied. The single
+        identity every diversity constraint in this build compares on (it is the
+        same resolution the beam uses for `used_artists`). Pure per index, so
+        memoised for the build."""
+        i = int(idx)
+        cached = _artist_identity_cache.get(i)
+        if cached is not None:
+            return cached
+        keys: Set[str] = set()
+        if artist_identity_cfg is not None and artist_identity_cfg.enabled:
             artist_str = ""
             if bundle is not None and bundle.track_artists is not None:
                 try:
-                    artist_str = str(bundle.track_artists[int(idx)] or "")
+                    artist_str = str(bundle.track_artists[i] or "")
                 except Exception:
                     artist_str = ""
             if artist_str:
-                return set(resolve_artist_identity_keys(artist_str, artist_identity_cfg))
-        try:
-            artist_key = identity_keys_for_index(bundle, int(idx)).artist_key
-        except Exception:
-            artist_key = ""
-        return {str(artist_key)} if artist_key else set()
+                keys = set(resolve_canonical_artist_keys(artist_str, artist_identity_cfg))
+        if not keys:
+            try:
+                artist_key = identity_keys_for_index(bundle, i).artist_key
+            except Exception:
+                artist_key = ""
+            keys = {str(artist_key)} if artist_key else set()
+        frozen = frozenset(keys)
+        _artist_identity_cache[i] = frozen
+        return frozen
+
+    # Playlist-wide artist cap ("One Each" = max_non_seed_tracks_per_artist: 1).
+    # EVERY track counts toward it -- so the ledger starts with every pier
+    # (explicit seeds, tag anchors, mini-pier waypoints) already on the books,
+    # and each segment's bridge picks are added as that segment is committed.
+    # Piers are placed unconditionally, so repeated explicit seeds by one artist
+    # are untouched; the ledger only governs what the generator ADDS on its own.
+    # Root-cause fix (2026-12-14, Bummer Camp run 284c768a): the ledger used to
+    # hold bridge picks only, so a seed artist was "fresh" in every segment more
+    # than min_gap away from its own pier. See pier_bridge/artist_cap.py.
+    artist_cap_ledger = ArtistCapLedger(cfg.max_non_seed_tracks_per_artist)
+    for _pier_idx in dict.fromkeys(int(i) for i in ordered_seeds):
+        artist_cap_ledger.add(_artist_identity_keys(_pier_idx))
+    logger.info(
+        "Artist diversity policy: %s | artist_gap(min_gap)=%d | piers on the cap ledger=%d",
+        artist_cap_ledger.describe(),
+        int(min_gap),
+        len(dict.fromkeys(int(i) for i in ordered_seeds)),
+    )
+
+    def _artist_keys_for_cap(idx: int) -> Set[str]:
+        """Artist keys as the min_gap consumers see them: the canonical
+        identities minus the min_gap exemption. The exemption only ever relaxes
+        PROXIMITY -- it never un-blocks an artist that has spent its cap, so an
+        exempt key that is cap-blocked is left in."""
+        keys = set(_artist_identity_keys(idx))
+        if _min_gap_exempt_keys:
+            exempt = _min_gap_exempt_keys
+            if artist_cap_ledger.active:
+                exempt = exempt - artist_cap_ledger.blocked_keys()
+            keys -= exempt
+        return keys
+
+    def _drop_cap_blocked(indices: "Iterable[int]") -> List[int]:
+        """Remove candidates whose artist has no cap allowance left. A no-op
+        (same list, same order) when no cap is active."""
+        blocked = artist_cap_ledger.blocked_keys()
+        if not blocked:
+            return [int(i) for i in indices]
+        return [int(i) for i in indices if not (_artist_identity_keys(int(i)) & blocked)]
 
     def _recent_artists_for_segment(seg_idx: int) -> Optional[List[str]]:
+        """PROXIMITY-blocked artist keys for a segment (min_gap, both
+        directions). The playlist-wide cap is deliberately NOT folded in here:
+        the beam derives sibling-group spacing from this list, and a
+        cap-spent artist's siblings are separate artists that only need
+        spacing, not a playlist-wide ban. Cap eligibility is `_drop_cap_blocked`
+        / `artist_cap_ledger`, applied wherever candidates enter a segment."""
         artists: List[str] = []
         if seg_idx > 0:
             artists.extend(recent_boundary_artists)
-        cap = cfg.max_non_seed_tracks_per_artist
-        if isinstance(cap, int) and cap > 0:
-            artists.extend(
-                artist_key
-                for artist_key, count in global_non_seed_artist_counts.items()
-                if int(count) >= int(cap)
-            )
         # Forward half of cross-segment min_gap enforcement: block any UPCOMING
         # pier (real seed or mini-pier waypoint) whose fixed position lands
-        # within min_gap of this segment (see _forward_pier_gap_block_indices).
+        # within min_gap of this segment's last interior slot (see
+        # _forward_pier_gap_block_indices).
         # This segment's own two boundary piers are already banned locally via
         # disallow_pier_artists_in_interiors; this only reaches further ahead.
         for _j in _forward_pier_gap_block_indices(
@@ -1926,7 +2104,7 @@ def build_pier_bridge_playlist(
                 arc_stats_segment: Dict[str, Any] = {}
                 genre_cache_stats_segment: Dict[str, int] = {}
                 waypoint_stats_segment: Dict[str, Any] = {}
-                pool_strategy = str(cfg.segment_pool_strategy).strip().lower()
+                pool_strategy = "corridor"
                 dj_pooling_strategy = str(cfg.dj_pooling_strategy or "baseline").strip().lower()
                 if bool(cfg.dj_bridging_enabled) and dj_pooling_strategy == "dj_union":
                     pool_strategy = "dj_union"
@@ -1987,6 +2165,7 @@ def build_pier_bridge_playlist(
                 # were deleted along with the elif/else selector that chose
                 # between them and this corridor branch.
                 pool_diag["pool_strategy"] = "corridor"
+                pool_started_at = time.perf_counter()
                 segment_candidates, cand_artist_keys, _cand_title_keys, _corridor_pool_diag = _build_corridor_segment_pool(
                     pier_a,
                     pier_b,
@@ -1994,6 +2173,7 @@ def build_pier_bridge_playlist(
                     int(segment_pool_max),
                     width_percentile_override=corridor_width_override,
                 )
+                logger.debug("Segment %d corridor pool completed in %.3fs", seg_idx, time.perf_counter() - pool_started_at)
                 last_corridor_pool_diag = dict(_corridor_pool_diag)
 
                 if segment_candidates and recent_boundary_artists:
@@ -2010,6 +2190,18 @@ def build_pier_bridge_playlist(
                             pool_diag["removed_by_global_artist_gate"] = int(
                                 removed_by_artist_gate
                             )
+
+                # Playlist-wide artist cap (One Each): an artist that has spent
+                # its allowance -- seed/pier artists included -- is not a
+                # candidate for ANY segment. Applied to the pool, so the beam,
+                # every corridor-widening rung and every variable-bridge-length
+                # probe (all of which build their pool here) inherit it.
+                if segment_candidates and artist_cap_ledger.active:
+                    before_cap_gate = len(segment_candidates)
+                    segment_candidates = _drop_cap_blocked(segment_candidates)
+                    removed_by_cap_gate = before_cap_gate - len(segment_candidates)
+                    if removed_by_cap_gate > 0:
+                        pool_diag["removed_by_artist_cap"] = int(removed_by_cap_gate)
 
                 if segment_candidates:
                     last_segment_candidates = list(segment_candidates)
@@ -2034,6 +2226,7 @@ def build_pier_bridge_playlist(
                             mutual_proximity=bool(cfg_attempt.roam_mutual_proximity),
                         )
                         _roam_dev_energy = _energy_band_deviation(energy_matrix, [pier_a, pier_b])
+                    beam_started_at = time.perf_counter()
                     segment_path, soft_genre_penalty_hits_segment, soft_genre_penalty_edges_scored_segment, beam_failure_reason = _beam_search_segment(
                         pier_a,
                         pier_b,
@@ -2088,6 +2281,7 @@ def build_pier_bridge_playlist(
                         sonic_tag_beam_weight=sonic_tag_beam_weight,
                         tag_steering_worst_edge_band=tag_steering_worst_edge_band,
                     )
+                    logger.debug("Segment %d beam attempt completed in %.3fs", seg_idx, time.perf_counter() - beam_started_at)
                     last_failure_reason = beam_failure_reason
                     # ── Roam corridors: log realized sonic roam of the chosen interior. ──
                     if (
@@ -2168,21 +2362,13 @@ def build_pier_bridge_playlist(
                 beam_width = min(int(beam_width) * 2, int(cfg.max_beam_width))
 
                 if infeasible_handling and infeasible_handling.enabled:
-                    if str(cfg.segment_pool_strategy).strip().lower() == "legacy":
-                        logger.debug(
-                            "Segment %d: expanding search (expansion_attempt=%d strategy=legacy beam=%d)",
-                            seg_idx,
-                            attempt + 1,
-                            beam_width,
-                        )
-                    else:
-                        logger.debug(
-                            "Segment %d: expanding search (expansion_attempt=%d segment_pool_max=%d beam=%d)",
-                            seg_idx,
-                            attempt + 1,
-                            int(segment_pool_max),
-                            beam_width,
-                        )
+                    logger.debug(
+                        "Segment %d: expanding search (expansion_attempt=%d segment_pool_max=%d beam=%d)",
+                        seg_idx,
+                        attempt + 1,
+                        int(segment_pool_max),
+                        beam_width,
+                    )
 
             if infeasible_handling and infeasible_handling.enabled:
                 logger.info(
@@ -2222,7 +2408,7 @@ def build_pier_bridge_playlist(
                             "bridge_floor": float(bridge_floor),
                             "widened": bool(widened),
                             "segment_pool_strategy": str(
-                                last_pool_diag.get("pool_strategy", cfg.segment_pool_strategy)
+                                last_pool_diag.get("pool_strategy", "corridor")
                             ),
                             "segment_pool_max": int(last_segment_pool_max),
                             "beam_width": int(last_beam_width),
@@ -2453,10 +2639,11 @@ def build_pier_bridge_playlist(
                 widen_stopped_early = True
                 logger.info(
                     "CorridorWiden[seg %d] STOPPED after attempt %d: improvement "
-                    "%.3f < epsilon %.3f — handing to repair stack",
+                    "%.3f < epsilon %.3f — handing to repair stack (last_reason=%s)",
                     seg_idx, attempt,
                     (improvement if improvement is not None else float("-inf")),
                     epsilon,
+                    (best_result or {}).get("last_failure_reason"),
                 )
                 break
 
@@ -2465,10 +2652,11 @@ def build_pier_bridge_playlist(
                 logger.warning(
                     "CorridorWiden[seg %d] EXHAUSTED after %d widen attempt(s) "
                     "(initial width=%.2f, final width=%.2f): best min_edge_T=%s "
-                    "vs floor=%.3f — accepting best-effort path; below-floor "
-                    "reporting + repair stack proceed unchanged.",
+                    "vs floor=%.3f (last_reason=%s) — accepting best-effort path; "
+                    "below-floor reporting + repair stack proceed unchanged.",
                     seg_idx, attempt, float(cfg_base.corridor_width_percentile),
                     width, _best_t_repr, floor,
+                    (best_result or {}).get("last_failure_reason"),
                 )
                 break
             attempt += 1
@@ -2790,6 +2978,8 @@ def build_pier_bridge_playlist(
             if _vbl_flexed >= _vbl_max_flex:
                 lo = hi = nominal
 
+            _vbl_builds: list[tuple[int, bool]] = []   # (length, had_path) — logging only
+
             def _build_and_score(length: int) -> tuple[dict[str, Any], float]:
                 r = _build_segment_at(length)
                 ar = r["attempt_result"]
@@ -2799,12 +2989,25 @@ def build_pier_bridge_playlist(
                     b = segment_bottleneck(nodes, _edge_T)[0]
                 else:
                     b = float("-inf")
+                _vbl_builds.append((int(length), bool(p)))
                 return (r, b)
 
+            _vbl_stop = bool(getattr(cfg, "variable_bridge_stop_on_no_path", True))
             chosen_len, _seg_build, _vbl_seg_flexed = choose_segment_length(
                 nominal, lo, hi, _build_and_score,
                 good_enough=_vbl_good, eps=_vbl_eps,
+                stop_on_no_path=_vbl_stop,
             )
+            _vbl_candidates = hi - lo + 1
+            _vbl_failed = [ln for ln, ok in _vbl_builds if not ok]
+            if _vbl_stop and _vbl_failed and len(_vbl_builds) < _vbl_candidates:
+                logger.info(
+                    "Var-bridge seg %d: no path at interior=%d — stopped probing "
+                    "(built %d of %d candidate lengths, skipped %d)",
+                    seg_idx, _vbl_failed[0],
+                    len(_vbl_builds), _vbl_candidates,
+                    _vbl_candidates - len(_vbl_builds),
+                )
             if _vbl_seg_flexed:
                 _vbl_flexed += 1
             interior_len = int(chosen_len)
@@ -2974,11 +3177,11 @@ def build_pier_bridge_playlist(
             _micro_deadline_ok = (deadline is None or time.monotonic() <= deadline)
             if _micro_deadline_ok and _should_attempt_micro_pier(relaxation_enabled=relaxation_enabled, segment_path=segment_path):
                 if bool(cfg.dj_micro_piers_enabled):
-                    candidates = _micro_pier_candidate_pool(
+                    candidates = _drop_cap_blocked(_micro_pier_candidate_pool(
                         cfg.dj_micro_piers_candidate_source,
                         last_segment_candidates,
                         last_segment_pool_cache,
-                    )
+                    ))
                     micro_path = _attempt_micro_pier_split(
                         pier_a=pier_a,
                         pier_b=pier_b,
@@ -3018,11 +3221,11 @@ def build_pier_bridge_playlist(
                             "message": "Inserted micro-pier due to infeasible bridge; consider lowering genre drift, increasing effort, or adding genre metadata.",
                         })
             elif bool(cfg.dj_bridging_enabled) and bool(cfg.dj_micro_piers_enabled) and segment_allow_detours:
-                candidates = _micro_pier_candidate_pool(
+                candidates = _drop_cap_blocked(_micro_pier_candidate_pool(
                     cfg.dj_micro_piers_candidate_source,
                     last_segment_candidates,
                     last_segment_pool_cache,
-                )
+                ))
                 micro_path = _attempt_micro_pier_split(
                     pier_a=pier_a,
                     pier_b=pier_b,
@@ -3063,16 +3266,34 @@ def build_pier_bridge_playlist(
                 # the identity-key resolver + the boundary artists so the terminal
                 # placement cannot cluster same-artist tracks (e.g. 3 in a row).
                 _greedy_blocked = set(_recent_artists_for_segment(seg_idx) or [])
+                # The playlist-wide artist cap stays hard here too: never-fail
+                # relaxes the SOFT axes (sonic/genre/pace), not diversity. With
+                # a cap active the fallback sees only artists with allowance
+                # left, may not exceed that allowance inside the segment, and
+                # returns None (-> the segment is reported infeasible) rather
+                # than fill with a capped artist.
+                _greedy_cap = artist_cap_ledger.cap
+                _greedy_counts = artist_cap_ledger.counts
+                _greedy_allowance = (
+                    (lambda key: int(_greedy_cap) - int(_greedy_counts.get(key, 0)))
+                    if _greedy_cap is not None
+                    else None
+                )
+                _greedy_key_fn = _artist_identity_keys if _greedy_cap is not None else _artist_keys_for_cap
                 _greedy = _greedy_terminal_path(
-                    _term_pool, global_used, int(pier_a), int(pier_b), int(interior_len), X_full_norm,
+                    _drop_cap_blocked(_term_pool), global_used, int(pier_a), int(pier_b),
+                    int(interior_len), X_full_norm,
                     X_genre_norm=X_genre_norm, genre_weight=_greedy_genre_w,
-                    artist_key_fn=_artist_keys_for_cap, blocked_artist_keys=_greedy_blocked,
+                    artist_key_fn=_greedy_key_fn, blocked_artist_keys=_greedy_blocked,
+                    artist_allowance_fn=_greedy_allowance,
                 )
                 if _greedy is None:
                     _greedy = _greedy_terminal_path(
-                        list(universe), global_used, int(pier_a), int(pier_b), int(interior_len), X_full_norm,
+                        _drop_cap_blocked(universe), global_used, int(pier_a), int(pier_b),
+                        int(interior_len), X_full_norm,
                         X_genre_norm=X_genre_norm, genre_weight=_greedy_genre_w,
-                        artist_key_fn=_artist_keys_for_cap, blocked_artist_keys=_greedy_blocked,
+                        artist_key_fn=_greedy_key_fn, blocked_artist_keys=_greedy_blocked,
+                        artist_allowance_fn=_greedy_allowance,
                     )
                 if _greedy is not None:
                     segment_path = _greedy
@@ -3195,6 +3416,13 @@ def build_pier_bridge_playlist(
                     and int(c) not in td_exclude
                     and not (_artist_keys_for_cap(int(c)) & td_banned_artist_keys)
                 ]
+                # Playlist-wide artist cap: drop cap-spent artists (seed/pier
+                # artists included), and remember what this segment's KEPT
+                # prefix already spends -- those picks are not on the ledger
+                # until the segment is committed, so the pair check below has
+                # to count them itself.
+                td_candidates = _drop_cap_blocked(td_candidates)
+                td_prefix_cap_keys = [_artist_identity_keys(int(i)) for i in td_kept_prefix]
 
                 # "Assembled playlist so far" = all prior committed segments
                 # (all_segments has not yet been appended-to for this segment)
@@ -3244,6 +3472,18 @@ def build_pier_bridge_playlist(
                         two_slot = td_window == 2
                         if two_slot and x == y:
                             return False
+                        # Cap first, and independent of min_gap: the new tail
+                        # plus the kept prefix must fit the playlist-wide cap.
+                        # (min_gap alone missed this whenever the kept prefix
+                        # was longer than the gap window.)
+                        if artist_cap_ledger.active:
+                            td_new_cap_keys = [_artist_identity_keys(x)]
+                            if two_slot:
+                                td_new_cap_keys.append(_artist_identity_keys(y))
+                            if artist_cap_ledger.would_exceed(
+                                *td_prefix_cap_keys, *td_new_cap_keys
+                            ):
+                                return False
                         x_keys = _artist_keys_for_cap(x)
                         y_keys = _artist_keys_for_cap(y) if two_slot else set()
                         if two_slot and int(min_gap) > 0 and (x_keys & y_keys):
@@ -3585,10 +3825,7 @@ def build_pier_bridge_playlist(
                 used_track_keys.add(identity_keys_for_index(bundle, int(idx)).track_key)
             except Exception:
                 pass
-            for artist_key in _artist_keys_for_cap(int(idx)):
-                global_non_seed_artist_counts[artist_key] = (
-                    global_non_seed_artist_counts.get(artist_key, 0) + 1
-                )
+            artist_cap_ledger.add(_artist_identity_keys(int(idx)))
 
         all_segments.append(full_segment)
         all_beam_components.extend(segment_edge_components)
@@ -3619,7 +3856,7 @@ def build_pier_bridge_playlist(
                         except Exception:
                             pass
                     if artist_str:
-                        identity_keys_set = resolve_artist_identity_keys(artist_str, artist_identity_cfg)
+                        identity_keys_set = resolve_canonical_artist_keys(artist_str, artist_identity_cfg)
                         # Add ALL identity keys to boundary tracking
                         for identity_key in identity_keys_set:
                             recent_boundary_artists.append(identity_key)
@@ -3718,6 +3955,7 @@ def build_pier_bridge_playlist(
             float(_er_playlist_mean_T),
         )
 
+        repair_started_at = time.perf_counter()
         repair_result = repair_playlist_edges(
             final_indices=final_indices,
             candidate_indices=_repair_candidate_indices,
@@ -3739,10 +3977,13 @@ def build_pier_bridge_playlist(
             trigger_floor_source=er_trigger.source,
             relative_threshold=float(er_trigger.relative_threshold),
         )
+        logger.info("Playlist edge repair completed in %.3fs", time.perf_counter() - repair_started_at)
         edge_repair_swap_log = list(repair_result.swap_log)
         if list(repair_result.indices) != list(final_indices):
             final_indices = list(repair_result.indices)
-            all_beam_components = []
+            from src.playlist.reporter import surviving_edge_components
+
+            all_beam_components = surviving_edge_components(all_beam_components, final_indices)
 
     # Remove-only last resort (repair-by-deletion): runs AFTER break-glass
     # repair, since repair is strictly non-destructive to length and should
@@ -3754,7 +3995,7 @@ def build_pier_bridge_playlist(
     if bool(getattr(cfg, "edge_delete_enabled", True)) and len(final_indices) >= 3:
         from src.playlist.repair.edge_delete import delete_broken_edges
 
-        _edge_delete_protected = {int(s) for s in seed_indices}
+        _edge_delete_protected = {int(final_indices[p]) for p in seed_positions}
 
         def _edge_delete_score(a: int, b: int) -> float:
             _edge = score_transition_edge(transition_metric_context, int(a), int(b))
@@ -3767,13 +4008,16 @@ def build_pier_bridge_playlist(
             floor=float(getattr(cfg, "edge_delete_floor", 0.30)),
             protected_indices=_edge_delete_protected,
             max_deletions=int(getattr(cfg, "edge_delete_max_deletions", 4)),
-            artist_key_of=lambda i: bundle.artist_keys[int(i)],
+            artist_keys_of=make_spacing_key_getter(bundle, artist_identity_cfg),
+            gap_exempt_indices={int(s) for s in seed_indices},
             min_gap=int(min_gap),
         )
         edge_delete_log = list(delete_result.delete_log)
         if list(delete_result.indices) != list(final_indices):
             final_indices = list(delete_result.indices)
-            all_beam_components = []
+            from src.playlist.reporter import surviving_edge_components
+
+            all_beam_components = surviving_edge_components(all_beam_components, final_indices)
 
     # Convert to track IDs
     # Cross-segment min_gap is enforced DURING generation (boundary-aware beam search),
@@ -3785,7 +4029,8 @@ def build_pier_bridge_playlist(
     # the default (feature-off) path is unexpected and worth a warning, but generation
     # proceeds with whatever length was produced.
     if len(final_track_ids) != total_tracks:
-        logger.warning(
+        log_length = logger.info if cfg.variable_bridge_length else logger.warning
+        log_length(
             "Pier-bridge length mismatch: generated %d tracks but expected %d "
             "(variable_bridge_length=%s). Proceeding with actual length.",
             len(final_track_ids),
@@ -3883,6 +4128,25 @@ def build_pier_bridge_playlist(
                 _bpm_summary["total"],
             )
 
+    if _lock_slot_by_id:
+        # Every lock must survive tag-anchor insertion, mini-pier waypoints, the
+        # variable bridge, edge repair and edge delete. A breach is a bug, not
+        # user input: say so loudly rather than return a playlist that quietly
+        # ignores a lock.
+        _seed_ids_in_play = {str(bundle.track_ids[j]) for j in _to_order}
+        _realized_seed_ids = [
+            str(bundle.track_ids[i]) for i in final_indices
+            if str(bundle.track_ids[i]) in _seed_ids_in_play
+        ]
+        _broken = violated_locks(_realized_seed_ids, _lock_slot_by_id)
+        for _sid in _broken:
+            _msg = (
+                f"Seed lock not honored: {_seed_label(_sid)} is not at its locked "
+                "position in the final playlist."
+            )
+            logger.error("Seed locks: %s", _msg)
+            _seed_lock_notices.append(_msg)
+
     stats = {
         "num_seeds": actual_num_seeds,
         "single_seed_arc": is_single_seed_arc,
@@ -3926,6 +4190,7 @@ def build_pier_bridge_playlist(
         "edge_delete_applied": bool(edge_delete_log),
         "edge_delete_log": edge_delete_log,
         "warnings": warnings,
+        "seed_lock_notices": list(_seed_lock_notices),
         "config": {
             "transition_floor": cfg.transition_floor,
             "edge_repair_enabled": bool(cfg.edge_repair_enabled),

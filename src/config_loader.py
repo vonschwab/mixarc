@@ -204,11 +204,6 @@ class Config:
         return source
 
     @property
-    def min_duration_minutes(self) -> int:
-        """Get minimum playlist duration in minutes"""
-        return self.config.get('playlists', {}).get('min_duration_minutes', 90)
-
-    @property
     def min_track_duration_seconds(self) -> int:
         """Get minimum track duration in seconds (filter out short tracks)"""
         return self.config.get('playlists', {}).get(
@@ -234,84 +229,6 @@ class Config:
     def recently_played_min_playcount(self) -> int:
         """Get minimum playcount threshold for recently played filter"""
         return self.config.get('playlists', {}).get('recently_played_filter', {}).get('min_playcount_threshold', 0)
-
-    @property
-    def max_tracks_per_artist(self) -> int:
-        """Get maximum tracks per artist in a playlist"""
-        return self.config.get('playlists', {}).get('max_tracks_per_artist', 3)
-
-    @property
-    def artist_window_size(self) -> int:
-        """Get window size for artist frequency limiting"""
-        return self.config.get('playlists', {}).get('artist_window_size', 8)
-
-    @property
-    def max_artist_per_window(self) -> int:
-        """Get maximum times an artist can appear in the window"""
-        return self.config.get('playlists', {}).get('max_artist_per_window', 1)
-
-    @property
-    def min_seed_artist_ratio(self) -> float:
-        """Get minimum ratio of seed artist tracks (e.g., 0.125 = 1/8)"""
-        return self.config.get('playlists', {}).get('min_seed_artist_ratio', 0.125)
-
-    # Dynamic mode settings
-    @property
-    def dynamic_sonic_ratio(self) -> float:
-        """Get percentage of tracks from sonic similarity in dynamic mode"""
-        return self.config.get('playlists', {}).get('dynamic_mode', {}).get('sonic_ratio', 0.6)
-
-    @property
-    def dynamic_genre_ratio(self) -> float:
-        """Get percentage of tracks from genre matching in dynamic mode"""
-        return self.config.get('playlists', {}).get('dynamic_mode', {}).get('genre_ratio', 0.4)
-
-    # Similarity settings
-    @property
-    def similarity_min_threshold(self) -> float:
-        """Get minimum similarity threshold for pairing (0.0-1.0)"""
-        return self.config.get('playlists', {}).get('similarity', {}).get('min_threshold', 0.5)
-
-    @property
-    def similarity_artist_direct_match(self) -> float:
-        """Get similarity score for direct artist match"""
-        return self.config.get('playlists', {}).get('similarity', {}).get('artist_direct_match', 0.9)
-
-    @property
-    def similarity_artist_shared_base(self) -> float:
-        """Get base similarity score for shared similar artists"""
-        return self.config.get('playlists', {}).get('similarity', {}).get('artist_shared_base', 0.4)
-
-    @property
-    def similarity_artist_shared_increment(self) -> float:
-        """Get score increment per common similar artist"""
-        return self.config.get('playlists', {}).get('similarity', {}).get('artist_shared_increment', 0.05)
-
-    @property
-    def similarity_artist_shared_max(self) -> float:
-        """Get maximum similarity score for shared similar artists"""
-        return self.config.get('playlists', {}).get('similarity', {}).get('artist_shared_max', 0.7)
-
-    # Limits
-    @property
-    def limit_similar_tracks(self) -> int:
-        """Get number of similar tracks to fetch per seed"""
-        return self.config.get('playlists', {}).get('limits', {}).get('similar_tracks', 50)
-
-    @property
-    def limit_similar_artists(self) -> int:
-        """Get number of similar artists to fetch"""
-        return self.config.get('playlists', {}).get('limits', {}).get('similar_artists', 30)
-
-    @property
-    def limit_extension_base(self) -> int:
-        """Get base number of tracks when extending playlist"""
-        return self.config.get('playlists', {}).get('limits', {}).get('extension_base', 10)
-
-    @property
-    def limit_extension_increment(self) -> int:
-        """Get additional tracks per extension attempt"""
-        return self.config.get('playlists', {}).get('limits', {}).get('extension_increment', 20)
 
     # Instrumentation / artifact emission settings
     @property
@@ -361,26 +278,6 @@ class Config:
         return val
 
     @property
-    def ds_embedding_sonic_components(self) -> int:
-        """PCA dimensions for sonic features in hybrid embedding."""
-        return self._get_ds_pipeline('embedding', 'sonic_components', default=32)
-
-    @property
-    def ds_embedding_genre_components(self) -> int:
-        """PCA dimensions for genre features in hybrid embedding."""
-        return self._get_ds_pipeline('embedding', 'genre_components', default=32)
-
-    @property
-    def ds_embedding_sonic_weight(self) -> float:
-        """Weight for sonic similarity in hybrid embedding."""
-        return self._get_ds_pipeline('embedding', 'sonic_weight', default=0.60)
-
-    @property
-    def ds_embedding_genre_weight(self) -> float:
-        """Weight for genre similarity in hybrid embedding."""
-        return self._get_ds_pipeline('embedding', 'genre_weight', default=0.40)
-
-    @property
     def ds_candidate_similarity_floor(self) -> float:
         """Minimum sonic similarity for candidate pool."""
         return self._get_ds_pipeline('candidate_pool', 'similarity_floor', default=0.20)
@@ -404,11 +301,6 @@ class Config:
     def ds_scoring_beta(self) -> float:
         """Transition similarity weight in scoring."""
         return self._get_ds_pipeline('scoring', 'beta', default=0.55)
-
-    @property
-    def ds_scoring_gamma(self) -> float:
-        """Artist diversity bonus in scoring."""
-        return self._get_ds_pipeline('scoring', 'gamma', default=0.04)
 
     @property
     def ds_scoring_alpha_schedule(self) -> str:
@@ -458,12 +350,6 @@ class Config:
     def get_ds_tuning_dict(self) -> dict:
         """Return all DS tuning parameters as a dict for pipeline consumption."""
         return {
-            'embedding': {
-                'sonic_components': self.ds_embedding_sonic_components,
-                'genre_components': self.ds_embedding_genre_components,
-                'sonic_weight': self.ds_embedding_sonic_weight,
-                'genre_weight': self.ds_embedding_genre_weight,
-            },
             'candidate_pool': {
                 'similarity_floor': self.ds_candidate_similarity_floor,
                 'max_pool_size': self.ds_candidate_max_pool_size,
@@ -479,7 +365,6 @@ class Config:
             'scoring': {
                 'alpha': self.ds_scoring_alpha,
                 'beta': self.ds_scoring_beta,
-                'gamma': self.ds_scoring_gamma,
                 'alpha_schedule': self.ds_scoring_alpha_schedule,
                 'alpha_start': self.ds_scoring_alpha_start,
                 'alpha_mid': self.ds_scoring_alpha_mid,

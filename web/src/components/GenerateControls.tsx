@@ -2,34 +2,36 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { useInfiniteSearch } from "../lib/useInfiniteSearch";
 import { useLocalStorage } from "../lib/useLocalStorage";
-import type { FlowDial, GenerateRequestBody, Mode, PaceDial, RangeDial } from "../lib/types";
+import type { FlowDial, GenerateRequestBody, Mode, PaceDial, RangeDial, SeedPositions } from "../lib/types";
+import { sanitizeSeedLocks } from "../lib/seedLocks";
+import { migrateStyleSettings, ONE_EACH_KEY } from "../lib/oneEach";
 import { StylePopover } from "./StylePopover";
 import { GenreAutocomplete } from "./GenreAutocomplete";
-import { btnPrimary } from "../lib/ui";
+import { RadioChannelControl } from "./RadioChannelControl";
+import { RadioProgrammingSummary } from "./RadioProgrammingSummary";
+import { btnCompact, btnPrimary, toolbarLabel } from "../lib/ui";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-const DIVERSITY_GAMMAS = [0.00, 0.02, 0.04, 0.06, 0.08, 0.08];
-const DIVERSITY_LABELS = ["very low", "low", "normal", "high", "very high", "one each"];
+const ONE_EACH_TIP =
+  "At most one track per artist across the whole playlist. Your seed artists count toward that, so they are never repeated in the bridges (seeds you pick yourself are always kept).";
 
 // ── Shared style helpers ──────────────────────────────────────────────────────
 
-const SEL = "bg-well border border-border rounded text-xs text-muted py-[3px] pl-[5px] pr-[18px] appearance-none cursor-pointer disabled:opacity-30 disabled:cursor-default"
-  + " [background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0l4 5 4-5z' fill='%235b6470'/%3E%3C/svg%3E\")] [background-repeat:no-repeat] [background-position:right_5px_center]";
+const SEL = "bg-well border border-border rounded text-xs text-muted py-[3px] px-1.5 cursor-pointer disabled:opacity-30 disabled:cursor-default";
 
 function Lbl({ title, children }: { title?: string; children: React.ReactNode }) {
   return (
-    <span title={title} className="text-2xs uppercase tracking-[.08em] text-faint font-medium whitespace-nowrap select-none">
+    <span title={title} className={toolbarLabel}>
       {children}
     </span>
   );
 }
 
 // A bordered cell within a toolbar row
-function Cell({ children, grow, push, className = "" }: {
+function Cell({ children, grow, className = "" }: {
   children: React.ReactNode;
   grow?: boolean;
-  push?: boolean;
   className?: string;
 }) {
   return (
@@ -37,7 +39,6 @@ function Cell({ children, grow, push, className = "" }: {
       "flex items-center gap-[6px] px-3 py-[6px]",
       "border-r border-hairline last:border-r-0",
       grow ? "flex-1 min-w-0" : "",
-      push ? "ml-auto border-l border-r-0 !border-r-0" : "",
       className,
     ].join(" ")}>
       {children}
@@ -71,9 +72,11 @@ export function GenerateControls({
   onModeChange,
   seedTrackIds,
   seedDisplays,
+  seedPositions,
   onSubmit,
   busy,
-  initialValues,
+  mobile = false,
+  children,
 }: {
   mode: Mode;
   onModeChange: (m: Mode) => void;
@@ -82,12 +85,20 @@ export function GenerateControls({
   // requires seed_tracks (the fuzzy-match fallback) alongside seed_track_ids
   // (the exact-match optimization); sending IDs alone fails generation.
   seedDisplays: string[];
+  // Seeds locked to open (0) or close (-1) the playlist, keyed by track id.
+  seedPositions?: SeedPositions;
   onSubmit: (body: GenerateRequestBody) => void;
   busy: boolean;
-  initialValues?: Partial<GenerateRequestBody>;
+  mobile?: boolean;
+  children?: React.ReactNode;
 }) {
   const [seed, setSeed] = useLocalStorage("pg_seed_text", "");
+  const [genreStrategy, setGenreStrategy] = useLocalStorage<"character" | "related">("pg_genre_strategy", "character");
   const [tracks, setTracks] = useLocalStorage("pg_tracks", 30);
+  const [radioChannel, setRadioChannel] = useLocalStorage("pg_radio_channel", "");
+  // Bumped when the Archives dialog changes a channel's rules or history, so the
+  // programming readout below re-reads them.
+  const [radioRevision, setRadioRevision] = useState(0);
   const DIAL_DEFAULTS = { range: "open", flow: "normal", pace: "natural" } as const;
   // Forward-migrate dial values saved before the 2026-07-06 Flow/Pace rename so a
   // stale localStorage entry can't silently no-op or leave a detent un-highlighted.
@@ -112,7 +123,8 @@ export function GenerateControls({
   const [instrumental, setInstrumental] = useLocalStorage("pg_instrumental", false);
   const [excludeLive, setExcludeLive] = useLocalStorage("pg_exclude_live", true);
   const [artistSpacing, setArtistSpacing] = useLocalStorage("pg_artist_spacing", "normal");
-  const [diversityLevel, setDiversityLevel] = useLocalStorage("pg_diversity_level", 2);
+  const [initialOneEach] = useState(migrateStyleSettings);
+  const [oneEach, setOneEach] = useLocalStorage(ONE_EACH_KEY, initialOneEach);
 
   // Multi-artist blend: `seed` is artist #1; these are chips for artist #2..N.
   // Kept separate from the tag-chip reset effect below (which is keyed on
@@ -120,15 +132,14 @@ export function GenerateControls({
   // seed edit would erase what the user just typed into a chip.
   const [extraArtists, setExtraArtists] = useLocalStorage<string[]>("pg_extra_artists", []);
 
-  // Artist-mode Row 1 extras
+  // Artist-mode settings
   const [artistPresence, setArtistPresence] = useLocalStorage("pg_artist_presence", "medium");
-  const [artistVariety, setArtistVariety] = useLocalStorage("pg_artist_variety", "balanced");
   const [includeCollabs, setIncludeCollabs] = useLocalStorage("pg_include_collabs", false);
   const [popularSeedsMode, setPopularSeedsMode] = useLocalStorage<"off" | "on" | "fire">("pg_popular_seeds_mode", "off");
   const [popularityMode, setPopularityMode] = useLocalStorage<"off" | "on" | "oops">("pg_popularity_mode", "off");
   const [seedEpoch, setSeedEpoch] = useState(0);
 
-  // On a narrow *container* (<@md = 448px) Rows 2–3 + artist extras collapse
+  // On a narrow *container* (<@md = 448px) matching and filters collapse
   // behind this toggle. At >=448px they are always shown regardless of state.
   const [showMore, setShowMore] = useState(false);
 
@@ -170,6 +181,11 @@ export function GenerateControls({
   // fetch effect would never re-run), or opening the Style popover to refresh.
   const [tagEpoch, setTagEpoch] = useState(0);
 
+  // Tag steering (seed mode): the genres of the staged seeds, most common first.
+  const [seedTags, setSeedTags] = useState<{ name: string; count: number }[]>([]);
+  const [seedTagsFetched, setSeedTagsFetched] = useState(false);
+  const seedKey = seedTrackIds.join(",");
+
   // Reset the chips whenever the artist / mode changes.
   useEffect(() => {
     setSteeringTags([]);
@@ -197,10 +213,31 @@ export function GenerateControls({
     let cancelled = false;
     setTagsFetched(false);
     api.artistGenres(seed)
-      .then((r) => { if (!cancelled) { setArtistTags(r.genres); setTagsFetched(true); } })
+      .then((r) => { if (!cancelled) { setArtistTags(r.genres ?? []); setTagsFetched(true); } })
       .catch(() => { if (!cancelled) setTagsFetched(true); });
     return () => { cancelled = true; };
   }, [seed, mode, tagEpoch]);
+
+  // Fetch the staged seeds' genres when the seed set changes (not per keystroke).
+  // A genre the new seed set no longer carries is dropped from the selection, so
+  // a lean never outlives the seeds it was chosen from. A failed fetch keeps the
+  // current chips and selection: it says nothing about the seeds.
+  useEffect(() => {
+    if (mode !== "seeds") return;
+    if (!seedKey) { setSeedTags([]); setSeedTagsFetched(true); setSteeringTags([]); return; }
+    let cancelled = false;
+    api.seedGenres(seedKey.split(","))
+      .then((r) => {
+        if (cancelled) return;
+        const genres = r.genres ?? [];
+        setSeedTags(genres);
+        setSeedTagsFetched(true);
+        const names = new Set(genres.map((g) => g.name));
+        setSteeringTags((prev) => (prev.every((t) => names.has(t)) ? prev : prev.filter((t) => names.has(t))));
+      })
+      .catch(() => { if (!cancelled) setSeedTagsFetched(true); });
+    return () => { cancelled = true; };
+  }, [seedKey, mode, tagEpoch]);
 
   function toggleSteeringTag(name: string) {
     setSteeringTags((prev) =>
@@ -209,29 +246,6 @@ export function GenerateControls({
         : [...prev, name],
     );
   }
-
-  // Apply initialValues (re-run prefill) once per change
-  useEffect(() => {
-    if (!initialValues) return;
-    if (initialValues.range_dial || initialValues.flow_dial || initialValues.pace_dial) {
-      setDials({
-        range: initialValues.range_dial ?? dials.range,
-        flow: initialValues.flow_dial ?? dials.flow,
-        pace: initialValues.pace_dial ?? dials.pace,
-      });
-    }
-    if (typeof initialValues.tracks === "number") setTracks(initialValues.tracks);
-    if (typeof initialValues.artist === "string") { selectedRef.current = initialValues.artist; setSeed(initialValues.artist); setTagEpoch((e) => e + 1); }
-    else if (typeof initialValues.genre === "string") setSeed(initialValues.genre);
-    if (initialValues.artist_spacing) setArtistSpacing(initialValues.artist_spacing);
-    if (initialValues.artist_presence) setArtistPresence(initialValues.artist_presence);
-    if (initialValues.artist_variety) setArtistVariety(initialValues.artist_variety);
-    if (typeof initialValues.include_collaborations === "boolean") setIncludeCollabs(initialValues.include_collaborations);
-    if (typeof initialValues.recency_enabled === "boolean") setRecencyEnabled(initialValues.recency_enabled);
-    if (typeof initialValues.recency_days === "number") setRecencyDays(initialValues.recency_days);
-    if (typeof initialValues.recency_plays_threshold === "number") setRecencyPlays(initialValues.recency_plays_threshold);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialValues]);
 
   // Close autocomplete on outside click
   useEffect(() => {
@@ -304,7 +318,7 @@ export function GenerateControls({
   }
 
   // Shared visual style for the artist-name input and the genre autocomplete input.
-  const inputClassName = "w-full bg-well border border-border rounded text-xs text-text px-2.5 py-[3px]";
+  const inputClassName = "w-full min-w-0 bg-well border border-border rounded text-xs text-text px-2.5 py-[3px] pointer-coarse:min-h-9";
 
   function submit(epoch: number = seedEpoch) {
     // Only non-blank extra chips count, and only in artist mode. Kept empty
@@ -312,14 +326,20 @@ export function GenerateControls({
     // for the plain single-artist case so that request is byte-identical to
     // before this feature existed.
     const cleanedExtras = mode === "artist" ? extraArtists.map((a) => a.trim()).filter(Boolean) : [];
+    // Only locks of staged seeds are sent, and only in seeds mode; the field is
+    // left out entirely when nothing is locked.
+    const seedLocks = mode === "seeds" ? sanitizeSeedLocks(seedPositions, seedTrackIds) : {};
     const body: GenerateRequestBody = {
       mode,
       tracks,
+      ...(radioChannel ? { radio_channel_id: radioChannel } : {}),
       artist: mode === "artist" ? seed : undefined,
       artists: cleanedExtras.length > 0 ? [seed.trim(), ...cleanedExtras] : undefined,
       genre: mode === "genre" ? seed : undefined,
+      genre_strategy: mode === "genre" ? (genreStrategy === "related" ? "related" : "character") : undefined,
       seed_tracks: mode === "seeds" ? seedDisplays : undefined,
       seed_track_ids: mode === "seeds" ? seedTrackIds : undefined,
+      ...(Object.keys(seedLocks).length > 0 ? { seed_positions: seedLocks } : {}),
       range_dial: dials.range as RangeDial,
       flow_dial: dials.flow as FlowDial,
       pace_dial: dials.pace as PaceDial,
@@ -330,220 +350,287 @@ export function GenerateControls({
       instrumental: instrumental,
       exclude_live: excludeLive,
       artist_spacing: artistSpacing,
-      diversity_gamma: DIVERSITY_GAMMAS[diversityLevel],
-      artist_diversity_mode: diversityLevel === DIVERSITY_GAMMAS.length - 1 ? "one_per_artist" : "weighted",
+      artist_diversity_mode: oneEach ? "one_per_artist" : "weighted",
       artist_presence: artistPresence,
-      artist_variety: artistVariety,
       include_collaborations: includeCollabs,
       popular_seeds_mode: popularityMode === "oops" ? "fire" : popularSeedsMode,
       popularity_mode: popularityMode,
       seed_epoch: epoch,
-      steering_tags: mode === "artist" && steeringTags.length ? steeringTags : undefined,
+      steering_tags: (mode === "artist" || mode === "seeds") && steeringTags.length ? steeringTags : undefined,
     };
     onSubmit(body);
   }
 
-  return (
-    <div className="@container border border-border rounded-none border-x-0 border-t-0 overflow-hidden">
+  const generate = (
+    <button
+      type="button"
+      data-testid="generate-playlist"
+      onClick={() => submit()}
+      disabled={busy || (mobile && mode === "seeds" && seedTrackIds.length === 0)}
+      className={`${btnPrimary} font-bold whitespace-nowrap ${mobile ? "min-h-11 w-full text-sm" : ""}`}
+    >
+      {busy ? "Generating…" : "▸ Generate"}
+    </button>
+  );
 
-      {/* ── ROW 1: mode-specific ──────────────────────────────────────────── */}
-      <div className="flex flex-wrap items-center bg-panel border-b border-hairline">
+  const options = (
+    <div className="@container border-b border-border">
 
-        {/* Mode selector */}
-        <Cell>
-          <select
-            value={mode}
-            onChange={(e) => { onModeChange(e.target.value as Mode); setSeed(""); artistSearch.reset(); }}
-            className={SEL}
-            title="Generation mode"
-          >
-            <option value="artist">ARTIST</option>
-            <option value="seeds">SEEDS</option>
-            <option value="genre">GENRE</option>
-            <option value="history">HISTORY</option>
-          </select>
-        </Cell>
+      {/* Mode and seed stay together as the actions wrap. */}
+      <div className="flex flex-wrap items-start bg-panel border-b border-hairline">
+        <div className="flex min-w-0 flex-[1_1_17rem] items-start">
 
-        {/* Text input: artist mode — free-text with its own name autocomplete */}
-        {mode === "artist" && (
-          <Cell className="flex-1 min-w-[220px]">
-            <div className="flex flex-col gap-1.5 w-full">
-              <div ref={dropdownRef} className="relative w-full">
-                <input
-                  data-testid="seed-input"
-                  value={seed}
-                  onChange={(e) => { selectedRef.current = null; setSeed(e.target.value); }}
-                  onKeyDown={(e) => e.key === "Enter" && submit()}
-                  placeholder="Artist name…"
-                  className={inputClassName}
-                />
-                {artistSearch.items.length > 0 && (
-                  <ul
-                    ref={listRef}
-                    onScroll={() => {
-                      const el = listRef.current;
-                      if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 48) artistSearch.loadMore();
-                    }}
-                    className="absolute z-10 mt-1 w-full bg-panel border border-border rounded shadow-xl max-h-48 overflow-auto"
-                  >
-                    {artistSearch.items.map((s) => (
-                      <li
-                        key={s}
-                        onClick={() => { selectedRef.current = s; setSeed(s); artistSearch.reset(); setTagEpoch((e) => e + 1); }}
-                        className="px-2.5 py-1.5 text-xs text-text hover:bg-rowsel cursor-pointer"
-                      >
-                        {s}
-                      </li>
-                    ))}
-                    {(artistSearch.loading || artistSearch.hasMore) && (
-                      <li className="px-2.5 py-1.5 text-2xs text-faint">
-                        {artistSearch.loading ? "Loading…" : "Scroll for more"}
-                      </li>
-                    )}
-                  </ul>
-                )}
-              </div>
+          {/* Mode selector */}
+          <Cell className="pr-2">
+            <select
+              aria-label="Generation mode"
+              value={mode}
+              onChange={(e) => { onModeChange(e.target.value as Mode); setSeed(""); artistSearch.reset(); }}
+              className={`${SEL} pointer-coarse:min-h-9`}
+              title="Generation mode"
+            >
+              <option value="artist">ARTIST</option>
+              <option value="seeds">SEEDS</option>
+              <option value="genre">GENRE</option>
+              <option value="history">HISTORY</option>
+            </select>
+          </Cell>
 
-              {/* Multi-artist blend: `seed` is artist #1; chips below add #2..N. */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {extraArtists.map((name, i) => (
-                  <span
-                    key={i}
-                    ref={(el) => { chipDropdownRefs.current[i] = el; }}
-                    className="relative inline-flex items-center gap-1 rounded-full border border-border bg-well pl-2.5 pr-1 py-[3px]"
-                  >
-                    <input
-                      value={name}
-                      // Only claim the shared search for this chip — do NOT clear its
-                      // "last picked" guard here. Nulling on focus (rather than only on
-                      // an actual edit) is exactly what reopened the dropdown for an
-                      // untouched, already-filled chip on refocus.
-                      onFocus={() => setActiveChip(i)}
-                      onChange={(e) => {
-                        chipSelectedByIndex.current[i] = null;
-                        setActiveChip(i);
-                        setExtraArtists(extraArtists.map((v, j) => (j === i ? e.target.value : v)));
+          {/* Text input: artist mode — free-text with its own name autocomplete */}
+          {mode === "artist" && (
+            <Cell grow className="pl-2">
+              <div className="flex flex-col gap-1.5 w-full">
+                <div ref={dropdownRef} className="relative w-full">
+                  <input
+                    aria-label="Artist name"
+                    data-testid="seed-input"
+                    value={seed}
+                    onChange={(e) => { selectedRef.current = null; setSeed(e.target.value); }}
+                    onKeyDown={(e) => e.key === "Enter" && submit()}
+                    placeholder="Artist name…"
+                    className={inputClassName}
+                  />
+                  {artistSearch.items.length > 0 && (
+                    <ul
+                      ref={listRef}
+                      onScroll={() => {
+                        const el = listRef.current;
+                        if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 48) artistSearch.loadMore();
                       }}
-                      placeholder={i === 0 ? "Second artist…" : "Another artist…"}
-                      className="bg-transparent outline-none text-xs text-text w-28"
-                    />
+                      className="absolute z-10 mt-1 w-full bg-panel border border-border rounded shadow-xl max-h-48 overflow-auto"
+                    >
+                      {artistSearch.items.map((s) => (
+                        <li
+                          key={s}
+                          onClick={() => { selectedRef.current = s; setSeed(s); artistSearch.reset(); setTagEpoch((e) => e + 1); }}
+                          className="px-2.5 py-1.5 text-xs text-text hover:bg-rowsel cursor-pointer"
+                        >
+                          {s}
+                        </li>
+                      ))}
+                      {(artistSearch.loading || artistSearch.hasMore) && (
+                        <li className="px-2.5 py-1.5 text-2xs text-faint">
+                          {artistSearch.loading ? "Loading…" : "Scroll for more"}
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Multi-artist blend: `seed` is artist #1; chips below add #2..N. */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {extraArtists.map((name, i) => (
+                    <span
+                      key={i}
+                      ref={(el) => { chipDropdownRefs.current[i] = el; }}
+                      className="relative inline-flex items-center gap-1 rounded-full border border-border bg-well pl-2.5 pr-1 py-[3px]"
+                    >
+                      <input
+                        value={name}
+                        // Only claim the shared search for this chip — do NOT clear its
+                        // "last picked" guard here. Nulling on focus (rather than only on
+                        // an actual edit) is exactly what reopened the dropdown for an
+                        // untouched, already-filled chip on refocus.
+                        onFocus={() => setActiveChip(i)}
+                        onChange={(e) => {
+                          chipSelectedByIndex.current[i] = null;
+                          setActiveChip(i);
+                          setExtraArtists(extraArtists.map((v, j) => (j === i ? e.target.value : v)));
+                        }}
+                        placeholder={i === 0 ? "Second artist…" : "Another artist…"}
+                        className="bg-transparent outline-none text-xs text-text w-28"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove artist ${i + 2}`}
+                        onClick={() => removeChip(i)}
+                        className="text-faint hover:text-text inline-flex items-center justify-center leading-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                      >
+                        ×
+                      </button>
+                      {/* Chip autocomplete dropdown — same style as the primary input's,
+                          but narrower-anchored under this chip and width-capped so it
+                          stays readable without forcing horizontal page scroll. Center-anchored
+                          (left-1/2 + -translate-x-1/2) rather than left-0: a chip can sit
+                          anywhere in the wrapping row, including flush against the right edge
+                          on a narrow viewport, and there's no cheap CSS-only way to know which
+                          side has room without measuring the chip's position in JS. Centering
+                          halves the worst-case overflow on either side versus left-anchoring a
+                          wide dropdown off a narrow chip; max-w clamps it to the viewport. */}
+                      {activeChip === i && chipSearch.items.length > 0 && (
+                        <ul
+                          onScroll={(e) => {
+                            const el = e.currentTarget;
+                            if (el.scrollHeight - el.scrollTop - el.clientHeight < 48) chipSearch.loadMore();
+                          }}
+                          className="absolute z-10 top-full left-1/2 -translate-x-1/2 mt-1 w-56 max-w-[calc(100vw-2rem)] bg-panel border border-border rounded shadow-xl max-h-48 overflow-auto"
+                        >
+                          {chipSearch.items.map((s) => (
+                            <li
+                              key={s}
+                              onClick={() => {
+                                chipSelectedByIndex.current[i] = s;
+                                setExtraArtists(extraArtists.map((v, j) => (j === i ? s : v)));
+                                chipSearch.reset();
+                              }}
+                              className="px-2.5 py-1.5 text-xs text-text hover:bg-rowsel cursor-pointer"
+                            >
+                              {s}
+                            </li>
+                          ))}
+                          {(chipSearch.loading || chipSearch.hasMore) && (
+                            <li className="px-2.5 py-1.5 text-2xs text-faint">
+                              {chipSearch.loading ? "Loading…" : "Scroll for more"}
+                            </li>
+                          )}
+                        </ul>
+                      )}
+                    </span>
+                  ))}
+                  {extraArtists.length < 3 && (
                     <button
                       type="button"
-                      aria-label={`Remove artist ${i + 2}`}
-                      onClick={() => removeChip(i)}
-                      className="text-faint hover:text-text inline-flex items-center justify-center leading-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                      onClick={() => setExtraArtists([...extraArtists, ""])}
+                      className="text-xs text-faint hover:text-muted border border-dashed border-border rounded-full px-2.5 py-[3px] pointer-coarse:min-h-11"
                     >
-                      ×
+                      + Add artist
                     </button>
-                    {/* Chip autocomplete dropdown — same style as the primary input's,
-                        but narrower-anchored under this chip and width-capped so it
-                        stays readable without forcing horizontal page scroll. Center-anchored
-                        (left-1/2 + -translate-x-1/2) rather than left-0: a chip can sit
-                        anywhere in the wrapping row, including flush against the right edge
-                        on a narrow viewport, and there's no cheap CSS-only way to know which
-                        side has room without measuring the chip's position in JS. Centering
-                        halves the worst-case overflow on either side versus left-anchoring a
-                        wide dropdown off a narrow chip; max-w clamps it to the viewport. */}
-                    {activeChip === i && chipSearch.items.length > 0 && (
-                      <ul
-                        onScroll={(e) => {
-                          const el = e.currentTarget;
-                          if (el.scrollHeight - el.scrollTop - el.clientHeight < 48) chipSearch.loadMore();
-                        }}
-                        className="absolute z-10 top-full left-1/2 -translate-x-1/2 mt-1 w-56 max-w-[calc(100vw-2rem)] bg-panel border border-border rounded shadow-xl max-h-48 overflow-auto"
-                      >
-                        {chipSearch.items.map((s) => (
-                          <li
-                            key={s}
-                            onClick={() => {
-                              chipSelectedByIndex.current[i] = s;
-                              setExtraArtists(extraArtists.map((v, j) => (j === i ? s : v)));
-                              chipSearch.reset();
-                            }}
-                            className="px-2.5 py-1.5 text-xs text-text hover:bg-rowsel cursor-pointer"
-                          >
-                            {s}
-                          </li>
-                        ))}
-                        {(chipSearch.loading || chipSearch.hasMore) && (
-                          <li className="px-2.5 py-1.5 text-2xs text-faint">
-                            {chipSearch.loading ? "Loading…" : "Scroll for more"}
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                  </span>
-                ))}
-                {extraArtists.length < 3 && (
-                  <button
-                    type="button"
-                    onClick={() => setExtraArtists([...extraArtists, ""])}
-                    className="text-xs text-faint hover:text-muted border border-dashed border-border rounded-full px-2.5 py-[3px] pointer-coarse:min-h-11"
-                  >
-                    + Add artist
-                  </button>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
-          </Cell>
-        )}
+            </Cell>
+          )}
 
-        {/* Text input: genre mode — alias-aware canonical genre autocomplete
-            (picking a suggestion guarantees a real canonical name; see
-            GenreAutocomplete.tsx and /api/genres/search). */}
-        {mode === "genre" && (
-          <Cell className="flex-1 min-w-[220px]">
-            <div
-              className="w-full"
-              onKeyDown={(e) => {
-                // GenreAutocomplete's own onKeyDown preventDefault()s Enter only when
-                // it acts (a suggestion is open and gets picked). If it didn't act —
-                // no suggestions open, e.g. an exact canonical name was typed, or a
-                // suggestion was already picked — fall through to submit, restoring
-                // the "type + Enter" flow the shared artist/genre input used to have.
-                // Deliberately reads e.defaultPrevented rather than mirroring the
-                // component's internal suggestions state (would duplicate state).
-                if (e.key === "Enter" && !e.defaultPrevented) submit();
-              }}
-            >
-              <GenreAutocomplete
-                data-testid="seed-input"
-                value={seed}
-                onChange={setSeed}
-                onPick={(name) => setSeed(name)}
-                placeholder="Genre…"
-                className={inputClassName}
-              />
-            </div>
-          </Cell>
-        )}
-
-        {/* Seeds mode: show count badge */}
-        {mode === "seeds" && seedTrackIds.length > 0 && (
-          <Cell grow>
-            <span className="text-2xs text-faint">
-              {seedTrackIds.length} seed{seedTrackIds.length !== 1 ? "s" : ""} — manage below ↓
-            </span>
-          </Cell>
-        )}
+          {/* Text input: genre mode — alias-aware canonical genre autocomplete
+              (picking a suggestion guarantees a real canonical name; see
+              GenreAutocomplete.tsx and /api/genres/search). */}
+          {mode === "genre" && (
+            <Cell grow className="pl-2">
+              <div
+                className="w-full"
+                onKeyDown={(e) => {
+                  // GenreAutocomplete's own onKeyDown preventDefault()s Enter only when
+                  // it acts (a suggestion is open and gets picked). If it didn't act —
+                  // no suggestions open, e.g. an exact canonical name was typed, or a
+                  // suggestion was already picked — fall through to submit, restoring
+                  // the "type + Enter" flow the shared artist/genre input used to have.
+                  // Deliberately reads e.defaultPrevented rather than mirroring the
+                  // component's internal suggestions state (would duplicate state).
+                  if (e.key === "Enter" && !e.defaultPrevented) submit();
+                }}
+              >
+                <GenreAutocomplete
+                  data-testid="seed-input"
+                  value={seed}
+                  onChange={setSeed}
+                  onPick={(name) => setSeed(name)}
+                  placeholder="Genre…"
+                  className={inputClassName}
+                />
+              </div>
+            </Cell>
+          )}
+          {/* Seeds mode: show count badge */}
+          {!mobile && mode === "seeds" && seedTrackIds.length > 0 && (
+            <Cell grow>
+              <span className="text-2xs text-faint">
+                {seedTrackIds.length} seed{seedTrackIds.length !== 1 ? "s" : ""} — manage below ↓
+              </span>
+            </Cell>
+          )}
+        </div>
 
         {/* Tracks */}
         <Cell>
           <Lbl title="Number of tracks to generate.">tracks</Lbl>
           <input
+            aria-label="Tracks"
             type="number"
             inputMode="numeric"
             min={1}
             max={200}
             value={tracks}
             onChange={(e) => setTracks(Number(e.target.value))}
-            className="w-12 bg-well border border-border rounded text-xs text-text px-2 py-[3px] text-center [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+            className={`w-12 bg-well border border-border rounded text-xs text-text px-2 py-[3px] text-center [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${mobile ? "min-h-9" : ""}`}
           />
         </Cell>
 
-        {/* Artist-mode extras */}
+        {mode === "genre" && (
+          <Cell>
+            <select
+              aria-label="Genre selection"
+              value={genreStrategy}
+              onChange={(e) => setGenreStrategy(e.target.value === "related" ? "related" : "character")}
+              className={`${SEL} pointer-coarse:min-h-9`}
+              disabled={busy}
+            >
+              <option value="character">Sonic character</option>
+              <option value="related">Related genres</option>
+            </select>
+          </Cell>
+        )}
+        {!mobile && <Cell>{generate}</Cell>}
+        {(mode === "artist" || mode === "genre") && (
+          <Cell>
+            <button type="button" onClick={() => { setSeedEpoch((e) => e + 1); submit(seedEpoch + 1); }}
+              disabled={busy}
+              className={btnCompact}
+              title="Re-roll: same settings, fresh seed tracks.">
+              ↻ New Seeds
+            </button>
+          </Cell>
+        )}
+        <Cell className="@md:hidden">
+          <button
+            type="button"
+            data-testid="more-controls"
+            aria-expanded={showMore}
+            aria-controls="advanced-controls-region"
+            onClick={() => setShowMore((v) => !v)}
+            className={btnCompact}
+          >
+            {showMore ? "Less controls ▴" : "More controls ▾"}
+          </button>
+        </Cell>
+      </div>
+
+      <div className="bg-panel2 border-b border-hairline">
+        <Cell>
+          <RadioChannelControl value={radioChannel} onChange={setRadioChannel} selectClass={SEL}
+            onHistoryChange={() => setRadioRevision((n) => n + 1)} />
+        </Cell>
+        <RadioProgrammingSummary
+          channel={radioChannel}
+          seedTrackIds={mode === "seeds" ? seedTrackIds : []}
+          artists={mode === "artist" ? [seed, ...extraArtists].map((name) => name.trim()).filter(Boolean) : []}
+          freshnessEnabled={recencyEnabled}
+          revision={radioRevision}
+        />
+      </div>
+
+      <div id="advanced-controls-region" data-testid="advanced-controls" className={showMore ? "" : "@max-md:hidden"}>
         {mode === "artist" && (
-          <>
+          <div className="flex flex-wrap items-center bg-panel2 border-b border-hairline">
             <Cell>
               <Lbl title="Target share of the playlist from the seed artist. Very Low ≈ 5%, Low ≈ 10%, Medium ≈ 12%, High ≈ 20%, Very High ≈ 33%.">
                 artist presence
@@ -563,9 +650,11 @@ export function GenerateControls({
             </Cell>
             <Cell>
               <StylePopover
-                artistVariety={artistVariety}
-                onVarietyChange={setArtistVariety}
-                artistTags={artistTags}
+                key={String(showMore)}
+                artistTags={artistTags.map((t) => ({
+                  name: t.name,
+                  detail: `${t.release_count} release${t.release_count === 1 ? "" : "s"}`,
+                }))}
                 steeringTags={steeringTags}
                 onToggleTag={toggleSteeringTag}
                 tagsFetched={tagsFetched}
@@ -602,47 +691,10 @@ export function GenerateControls({
                 <option value="fire">🔥</option>
               </select>
             </Cell>
-          </>
+          </div>
         )}
 
-        {/* Generate */}
-        <Cell push>
-          <button
-            onClick={() => submit()}
-            disabled={busy}
-            className={`${btnPrimary} font-bold whitespace-nowrap`}
-          >
-            {busy ? "Generating…" : "▸ Generate"}
-          </button>
-        </Cell>
-        {(mode === "artist" || mode === "genre") && (
-          <Cell>
-            <button onClick={() => { setSeedEpoch((e) => e + 1); submit(seedEpoch + 1); }}
-              disabled={busy}
-              className="border border-accent text-accent text-xs px-3 py-1 pointer-coarse:min-h-11 rounded disabled:opacity-50 whitespace-nowrap"
-              title="Re-roll: same settings, fresh seed tracks.">
-              ↻ New Seeds
-            </button>
-          </Cell>
-        )}
-        <Cell>
-          <button
-            type="button"
-            data-testid="more-controls"
-            aria-expanded={showMore}
-            aria-controls="advanced-controls-region"
-            onClick={() => setShowMore((v) => !v)}
-            className="@md:hidden border border-border text-muted text-xs px-3 py-[4px] rounded whitespace-nowrap"
-          >
-            {showMore ? "Less controls ▴" : "More controls ▾"}
-          </button>
-        </Cell>
-      </div>
-
-      {/* ── Advanced controls: Rows 2–3 (collapse below @md container width) ── */}
-      <div id="advanced-controls-region" data-testid="advanced-controls" className={showMore ? "" : "@max-md:hidden"}>
-
-      {/* ── ROW 2: dials + matching ──────────────────────────────────────── */}
+      {/* ── Dials + matching ─────────────────────────────────────────────── */}
       <div className="flex flex-wrap items-center bg-panel2 border-b border-hairline">
         <Cell>
           <Lbl title="How far from home the music can come from — what's considered for the playlist.">range</Lbl>
@@ -674,6 +726,27 @@ export function GenerateControls({
               { v: "free", label: "Free", tip: "No tempo constraint." },
             ]} />
         </Cell>
+        {mode === "seeds" && (
+          <Cell>
+            <StylePopover
+              key={String(showMore)}
+              label="genre lean"
+              triggerTitle="Genre lean: nudge the tracks between your seeds toward up to three of the seeds' genres. A lean, not a filter."
+              emptyText={seedTrackIds.length
+                ? "No published genres for these seeds, so there is nothing to lean toward."
+                : "Add seed tracks to see their genres."}
+              artistTags={seedTags.map((t) => ({
+                name: t.name,
+                count: t.count,
+                detail: `${t.count} of ${seedTrackIds.length} seed${seedTrackIds.length === 1 ? "" : "s"}`,
+              }))}
+              steeringTags={steeringTags}
+              onToggleTag={toggleSteeringTag}
+              tagsFetched={seedTagsFetched}
+              onOpen={() => setTagEpoch((e) => e + 1)}
+            />
+          </Cell>
+        )}
         {dialsOffDefault && (
           <Cell>
             <button type="button" title="Reset dials to defaults"
@@ -692,7 +765,7 @@ export function GenerateControls({
         </Cell>
       </div>
 
-      {/* ── ROW 3: freshness + spacing ──────────────────────────────────────── */}
+      {/* ── Freshness + spacing ──────────────────────────────────────────── */}
       <div className="flex flex-wrap items-center bg-bg">
         <Cell>
           <label
@@ -778,19 +851,37 @@ export function GenerateControls({
           </select>
         </Cell>
         <Cell>
-          <Lbl title="Scoring bonus for picking tracks from artists not yet in the playlist. Higher = more variety across artists. 'One each' hard-caps each non-seed artist to one track.">
-            artist diversity
-          </Lbl>
-          <select value={diversityLevel} onChange={(e) => setDiversityLevel(Number(e.target.value))} className={SEL}
-            title="Scoring bonus for picking tracks from artists not yet in the playlist. Higher = more variety across artists. 'One each' hard-caps each non-seed artist to one track.">
-            {DIVERSITY_LABELS.map((label, i) => (
-              <option key={i} value={i}>{label}</option>
-            ))}
-          </select>
+          <label
+            className="flex items-center gap-1.5 cursor-pointer select-none"
+            title={ONE_EACH_TIP}
+          >
+            <input
+              type="checkbox"
+              checked={oneEach}
+              onChange={(e) => setOneEach(e.target.checked)}
+              className="accent-accent cursor-pointer"
+            />
+            <Lbl>one each</Lbl>
+          </label>
         </Cell>
       </div>
       </div>
 
     </div>
+  );
+
+  if (!mobile) return <>{options}{children}</>;
+
+  return (
+    <>
+      <div
+        data-testid="generate-scroll"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
+      >
+        {options}
+        {children}
+      </div>
+      <div className="shrink-0 border-t border-border bg-panel px-4 py-2">{generate}</div>
+    </>
   );
 }

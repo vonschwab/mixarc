@@ -8,13 +8,13 @@
     "golden_track_0077",
     "golden_track_0052",
     "golden_track_0083",
-    "golden_track_0096",
+    "golden_track_0078",
     "golden_track_0071"
   ],
   "track_count": 10,
   "metrics": {
-    "mean_transition": 0.05521401191620347,
-    "min_transition": 0.009279101362126367,
+    "mean_transition": 0.19221265587139544,
+    "min_transition": 0.12253208012033345,
     "artist_diversity": 1.0,
     "unique_artists": 10
   },

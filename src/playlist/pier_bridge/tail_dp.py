@@ -39,9 +39,13 @@ def _calibrate(ctx, arr: np.ndarray) -> np.ndarray:
     centered=True/False), which asserts batch_T exactly matches
     score_transition_edge's per-edge "T" for both branches -- keep it green.
     """
+    return _logistic(ctx, arr, ctx.calib_center, ctx.calib_scale)
+
+
+def _logistic(ctx, arr: np.ndarray, center: float, scale: float) -> np.ndarray:
     if not ctx.center_transitions:
         return np.asarray(arr, dtype=np.float64)
-    z = float(ctx.calib_gain) * (np.asarray(arr, dtype=np.float64) - float(ctx.calib_center)) / float(ctx.calib_scale)
+    z = float(ctx.calib_gain) * (np.asarray(arr, dtype=np.float64) - float(center)) / float(scale)
     return 1.0 / (1.0 + np.exp(-z))
 
 
@@ -49,21 +53,33 @@ def batch_T(ctx, src_indices: Sequence[int], dst_indices: Sequence[int]) -> np.n
     """Calibrated blended transition T from each src to each dst.
 
     Exactly mirrors score_transition_edge: per-component calibration THEN the
-    weighted blend. The end->start component falls back to full-full whenever
-    EITHER X_end or X_start is absent (not independently substituted); mid
-    falls back to full-full when X_mid is absent.
+    weighted blend. The end->start component has its own sigmoid; it falls back
+    to full-full on the shared sigmoid whenever either endpoint is absent,
+    unscanned (the row is a copy of the whole-track vector), or produces a
+    non-finite cosine. The same per-pair fallback applies to the mid component.
     """
     src = np.asarray(list(src_indices), dtype=int)
     dst = np.asarray(list(dst_indices), dtype=int)
     X_full = ctx.X_full
     ff = X_full[src] @ X_full[dst].T
+    es_calibrated = _calibrate(ctx, ff)
     if ctx.X_end is not None and ctx.X_start is not None:
         es = ctx.X_end[src] @ ctx.X_start[dst].T
+        scored = np.isfinite(es)
+        if ctx.end_scanned is not None:
+            scored &= ctx.end_scanned[src][:, None]
+        if ctx.start_scanned is not None:
+            scored &= ctx.start_scanned[dst][None, :]
+        with np.errstate(invalid="ignore", over="ignore"):
+            own = _logistic(ctx, es, ctx.endpoint_calib_center, ctx.endpoint_calib_scale)
+        es_calibrated = np.where(scored, own, es_calibrated)
+    if ctx.X_mid is not None:
+        mm = ctx.X_mid[src] @ ctx.X_mid[dst].T
+        mm = np.where(np.isfinite(mm), mm, ff)
     else:
-        es = ff
-    mm = ctx.X_mid[src] @ ctx.X_mid[dst].T if ctx.X_mid is not None else ff
+        mm = ff
     return (
-        float(ctx.weight_end_start) * _calibrate(ctx, es)
+        float(ctx.weight_end_start) * es_calibrated
         + float(ctx.weight_mid_mid) * _calibrate(ctx, mm)
         + float(ctx.weight_full_full) * _calibrate(ctx, ff)
     )

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 from src.features.artifacts import ArtifactBundle
-from src.playlist.artist_identity_resolver import ArtistIdentityConfig, resolve_artist_identity_keys
+from src.playlist.artist_identity_resolver import ArtistIdentityConfig, resolve_canonical_artist_keys
 from src.playlist.identity_keys import TrackIdentityKeys, identity_keys_for_index
 from src.playlist.title_quality import detect_title_artifacts
 from src.playlist.transition_metrics import (
@@ -103,25 +103,36 @@ def _all_edges_clear(
     )
 
 
-def _non_seed_artist_counts_after_replacement(
+def _candidate_exceeds_artist_cap(
     candidate: int,
     current_indices: Sequence[int],
     replace_position: int,
     bundle: ArtifactBundle,
-    seed_indices: set[int],
+    cap: int,
     artist_identity_cfg: Optional[ArtistIdentityConfig],
     memo: Optional[_IdentityMemo] = None,
-) -> dict[str, int]:
+) -> bool:
+    """Would putting ``candidate`` at ``replace_position`` push one of ITS artists
+    past the playlist-wide cap ("One Each")?
+
+    Every position counts -- seeds and piers included. Skipping seeds (the
+    behaviour until 2026-12-14) let the repair pass swap in a second track by a
+    seed's artist. Only the candidate's own identities are judged, so a playlist
+    that already carries repeated explicit seeds by one artist (over the cap by
+    the user's choice) does not veto unrelated replacements.
+    """
     if memo is None:  # standalone call: local memo keeps results identical, just unshared
         memo = _IdentityMemo()
+    cand_keys = {str(k) for k in memo.cap_keys(bundle, int(candidate), artist_identity_cfg)}
+    if not cand_keys:
+        return False
     counts: dict[str, int] = {}
     for pos, idx in enumerate(current_indices):
         track_idx = int(candidate) if int(pos) == int(replace_position) else int(idx)
-        if track_idx in seed_indices:
-            continue
         for artist_key in memo.cap_keys(bundle, track_idx, artist_identity_cfg):
-            counts[str(artist_key)] = counts.get(str(artist_key), 0) + 1
-    return counts
+            if str(artist_key) in cand_keys:
+                counts[str(artist_key)] = counts.get(str(artist_key), 0) + 1
+    return any(count > int(cap) for count in counts.values())
 
 
 def _cap_artist_keys_for_idx(
@@ -141,7 +152,7 @@ def _cap_artist_keys_for_idx(
             try:
                 return {
                     str(key)
-                    for key in resolve_artist_identity_keys(raw_artist, artist_identity_cfg)
+                    for key in resolve_canonical_artist_keys(raw_artist, artist_identity_cfg)
                     if str(key)
                 }
             except Exception:
@@ -241,17 +252,14 @@ def _candidate_refusal_reasons(
     if (
         max_non_seed_tracks_per_artist is not None
         and int(max_non_seed_tracks_per_artist) > 0
-        and any(
-            count > int(max_non_seed_tracks_per_artist)
-            for count in _non_seed_artist_counts_after_replacement(
-                candidate,
-                current_indices,
-                replace_position,
-                bundle,
-                seed_indices,
-                artist_identity_cfg,
-                memo=memo,
-            ).values()
+        and _candidate_exceeds_artist_cap(
+            candidate,
+            current_indices,
+            replace_position,
+            bundle,
+            int(max_non_seed_tracks_per_artist),
+            artist_identity_cfg,
+            memo=memo,
         )
     ):
         reasons.append("max_non_seed_artist_cap")
@@ -279,6 +287,38 @@ def _candidate_refusal_reasons(
         if isinstance(s_val, (int, float)) and float(s_val) > float(variety_guard_threshold):
             reasons.append("variety_guard")
     return reasons
+
+
+def replacement_rule_checker(
+    *,
+    bundle: ArtifactBundle,
+    playlist_indices: Sequence[int],
+    position: int,
+    metric_context: TransitionMetricContext,
+    artist_cap: Optional[int],
+    min_gap: int,
+    artist_identity_cfg: Optional[ArtistIdentityConfig],
+) -> Callable[[int], bool]:
+    """Would a manual swap at ``position`` keep the playlist's hard rules?
+
+    Same checks the repair pass applies to its own swaps, limited to the rules a
+    listener set or would notice: the per-artist cap, the artist gap, and the same
+    song twice. Repair-only preferences (title hygiene, variety) don't veto.
+    """
+    memo = _IdentityMemo()
+    hard = {"max_non_seed_artist_cap", "min_gap", "duplicate_track_key"}
+
+    def allowed(candidate: int) -> bool:
+        return hard.isdisjoint(_candidate_refusal_reasons(
+            candidate=candidate, current_indices=playlist_indices, replace_position=position,
+            bundle=bundle, seed_indices=set(), pier_indices=set(), allowed_indices=None,
+            disallowed_artist_keys=set(), metric_context=metric_context,
+            variety_guard_enabled=False, variety_guard_threshold=1.0,
+            max_non_seed_tracks_per_artist=artist_cap, artist_identity_cfg=artist_identity_cfg,
+            min_gap=min_gap, memo=memo,
+        ))
+
+    return allowed
 
 
 def repair_playlist_edges(

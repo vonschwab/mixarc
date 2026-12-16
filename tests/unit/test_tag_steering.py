@@ -162,6 +162,36 @@ def test_resolver_ignores_inferred_layer(tmp_path):
     assert rows is None and n == 0
 
 
+def _add_kind_column(db, kinds):
+    con = sqlite3.connect(db)
+    con.execute("ALTER TABLE genre_graph_canonical_genres ADD COLUMN kind TEXT")
+    for genre_id, kind in kinds.items():
+        con.execute("UPDATE genre_graph_canonical_genres SET kind=? WHERE genre_id=?", (kind, genre_id))
+    con.commit()
+    con.close()
+
+
+def test_resolver_counts_an_umbrella_genre_published_as_inferred_family(tmp_path):
+    # Publish files a broad genre under inferred_family even when it is the tag
+    # observed on the release ("ambient": 467 albums carry it only there). Those
+    # releases ARE the genre, so they must count; kind tells them from hub families.
+    db = _make_authority_db(tmp_path, name="umb.db", layer="inferred_family")
+    _add_kind_column(db, {"jangle_pop": "umbrella"})
+    t2r = {f"t{i}": i for i in range(40)}
+    rows, n, _ = resolve_tag_sonic_prototype_rows(
+        ["jangle pop"], metadata_db_path=db, track_id_to_row=t2r, min_support=1)
+    assert n == 40 and len(rows) == 40
+
+
+def test_resolver_still_ignores_a_hub_family_at_inferred_family(tmp_path):
+    db = _make_authority_db(tmp_path, name="fam.db", layer="inferred_family")
+    _add_kind_column(db, {"jangle_pop": "family"})
+    t2r = {f"t{i}": i for i in range(40)}
+    rows, n, _ = resolve_tag_sonic_prototype_rows(
+        ["jangle pop"], metadata_db_path=db, track_id_to_row=t2r, min_support=1)
+    assert rows is None and n == 0
+
+
 def test_resolver_warns_and_returns_none_below_support(tmp_path, caplog):
     db = _make_authority_db(tmp_path)
     t2r = {f"t{i}": i for i in range(40)}

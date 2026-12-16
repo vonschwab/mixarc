@@ -12,6 +12,7 @@ import pytest
 
 from src.playlist_gui.ui_state import UIStateModel
 from src.playlist_gui.policy import (
+    POLICY_OWNED_KEYS,
     SPACING_MAP,
     derive_runtime_config,
     merge_overrides,
@@ -48,10 +49,15 @@ class TestUIStateModel:
         assert state.artist_spacing == "normal"
         assert state.artist_queries == []
         assert state.artist_presence == "medium"
-        assert state.artist_variety == "balanced"
         assert state.history_window_days == 30
         assert state.seed_track_ids == []
         assert state.seed_auto_order is True
+
+    def test_removed_controls_are_not_fields(self):
+        """Spread and the gamma levels never acted; their fields are gone."""
+        fields = set(UIStateModel.__dataclass_fields__)
+        assert "artist_variety" not in fields
+        assert "diversity_gamma" not in fields
 
     def test_primary_artist_empty(self):
         """Test primary_artist returns None when no artists."""
@@ -234,28 +240,18 @@ class TestDJBridgingGating:
 class TestGenrePoolGating:
     """Tests for genre pool enable/disable rules."""
 
-    def test_genre_pool_requires_dj_bridging_for_effect(self):
-        """
-        Genre pool is desired at discover, but requires DJ bridging to work.
-
-        When DJ bridging is disabled, genre pool has no effect on pooling strategy.
-        """
-        # Discover + artist mode (no DJ bridging)
+    def test_genre_pool_decision_without_dj_bridging(self):
+        """Genre pool is desired at discover; without DJ bridging it is only a flag."""
         state = UIStateModel(mode="artist", cohesion_mode="discover", genre_mode="discover", sonic_mode="discover")
         decisions = derive_runtime_config(state)
 
         assert decisions.genre_pool_enabled is True
         assert decisions.dj_bridging_enabled is False
-        # Pooling strategy should be baseline (no dj_union without DJ bridging)
-        strategy = _get_nested(
-            decisions.overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy"
-        )
-        assert strategy == "baseline"
-        assert any("unavailable" in note.lower() for note in decisions.notes)
+        assert not _has_nested(decisions.overrides, "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling")
 
-    def test_genre_pool_with_dj_bridging_sets_dj_union(self):
-        """When both genre pool and DJ bridging are enabled, use dj_union strategy."""
+    def test_policy_never_emits_retired_dj_pooling_keys(self):
+        """pooling.strategy / pooling.k_genre are retired config keys: writing them
+        from policy made every GUI run warn about a key the user does not have."""
         state = UIStateModel(
             mode="seeds",
             cohesion_mode="discover",
@@ -270,17 +266,9 @@ class TestGenrePoolGating:
 
         assert decisions.genre_pool_enabled is True
         assert decisions.dj_bridging_enabled is True
-
-        strategy = _get_nested(
-            decisions.overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy"
-        )
-        k_genre = _get_nested(
-            decisions.overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre"
-        )
-        assert strategy == "dj_union"
-        assert k_genre == 80  # Default genre pool size
+        assert not _has_nested(decisions.overrides, "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling")
+        assert "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy" not in POLICY_OWNED_KEYS
+        assert "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre" not in POLICY_OWNED_KEYS
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -367,6 +355,43 @@ class TestArtistSpacing:
             "playlists.ds_pipeline.constraints.min_gap"
         ) == 12
 
+    def test_same_artist_seeds_keep_min_gap_and_set_exempt_keys(self):
+        """Regression (2026-09-21): a same-artist multi-seed playlist used to
+        zero min_gap GLOBALLY, which also stripped gap protection from every
+        unrelated bridge artist (e.g. two Smashing Pumpkins tracks landing 2
+        slots apart on a same-artist Radiohead seed run). min_gap must stay at
+        the normal resolved value; only the seed artist gets exempted via
+        min_gap_exempt_artist_keys.
+        """
+        state = UIStateModel(artist_spacing="normal")
+        decisions = derive_runtime_config(
+            state,
+            seed_artist_keys=["radiohead", "radiohead", "radiohead"],
+        )
+        assert decisions.min_gap == 6
+        assert _get_nested(
+            decisions.overrides, "playlists.ds_pipeline.constraints.min_gap"
+        ) == 6
+        assert _get_nested(
+            decisions.overrides,
+            "playlists.ds_pipeline.pier_bridge.min_gap_exempt_artist_keys",
+        ) == ["radiohead"]
+        assert any("min_gap_exempt_artist_keys" in note for note in decisions.notes)
+
+    def test_multi_artist_seeds_clear_exempt_keys(self):
+        """Different-artist seeds: min_gap unaffected, exempt list explicitly
+        empty (not omitted) so policy clears any stale Advanced-Panel value."""
+        state = UIStateModel(artist_spacing="normal")
+        decisions = derive_runtime_config(
+            state,
+            seed_artist_keys=["radiohead", "portishead"],
+        )
+        assert decisions.min_gap == 6
+        assert _get_nested(
+            decisions.overrides,
+            "playlists.ds_pipeline.pier_bridge.min_gap_exempt_artist_keys",
+        ) == []
+
 
 class TestArtistDiversity:
     """Tests for diversity slider hard artist-cap policy."""
@@ -380,7 +405,20 @@ class TestArtistDiversity:
             decisions.overrides,
             "playlists.ds_pipeline.pier_bridge.max_non_seed_tracks_per_artist",
         ) == 1
-        assert any("one track per non-seed artist" in note.lower() for note in decisions.notes)
+        # One Each is playlist-wide and seed artists count toward it (2026-12-14):
+        # the note must not describe it as a non-seed-only cap any more.
+        note = next(n for n in decisions.notes if n.lower().startswith("artist diversity"))
+        assert "one each" in note.lower()
+        assert "seed artists count toward the limit" in note.lower()
+        assert "non-seed" not in note.lower()
+
+    def test_diversity_never_emits_scoring_gamma(self):
+        """The levels' gamma was read by nothing; policy no longer writes or owns it."""
+        for mode in ("weighted", "one_per_artist"):
+            decisions = derive_runtime_config(UIStateModel(artist_diversity_mode=mode))
+            assert not _has_nested(decisions.overrides, "playlists.ds_pipeline.scoring.gamma")
+            assert not any("gamma" in n.lower() for n in decisions.notes)
+        assert "playlists.ds_pipeline.scoring.gamma" not in POLICY_OWNED_KEYS
 
     def test_weighted_diversity_does_not_emit_pier_bridge_cap_override(self):
         state = UIStateModel(artist_diversity_mode="weighted")
@@ -562,12 +600,9 @@ class TestIntegration:
         assert _get_nested(
             o, "playlists.ds_pipeline.pier_bridge.dj_bridging.seed_ordering"
         ) == "auto"
-        assert _get_nested(
-            o, "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy"
-        ) == "dj_union"
-        assert _get_nested(
-            o, "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre"
-        ) == 80
+        assert not _has_nested(
+            o, "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling"
+        )
 
     def test_artist_mode_strict_flow(self):
         """Test complete flow for artist mode with strict cohesion_mode."""

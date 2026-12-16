@@ -64,3 +64,24 @@ def test_clear_all_drops_running_when_keep_running_false():
     reg.create()
     assert reg.clear(keep_running=False) == 2
     assert reg.recent() == []
+
+
+def test_rejected_submission_does_not_evict_job_and_fast_result_survives_confirmation():
+    reg = JobRegistry(max_jobs=1)
+    first = reg.create()
+    rejected = reg.create(submitting=True)
+    assert reg.get(rejected) is None
+    reg.reject(rejected)
+    assert [job.job_id for job in reg.recent()] == [first]
+
+    accepted = reg.create(submitting=True)
+    for event in _gen_events(accepted):
+        reg.apply_event(event)
+    assert [job.job_id for job in reg.recent()] == [first]
+    reg.confirm(accepted)
+    summary, = reg.recent(summary=True)
+    assert summary.job_id == accepted
+    assert summary.status == "success"
+    assert summary.playlist is None
+    assert summary.playlist_summary.track_count == 1
+    assert reg.get(accepted).playlist.tracks[0].title == "T"

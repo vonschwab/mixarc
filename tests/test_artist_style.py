@@ -271,53 +271,78 @@ def test_seed_track_key_collision_excludes_duplicate_song():
     assert result.track_ids[1] == "x_song"
 
 
-def test_one_per_artist_cap_applies_across_segments_but_exempts_seeds():
-    from src.playlist.pier_bridge_builder import PierBridgeConfig, build_pier_bridge_playlist
-
+def _one_each_fixture():
     X = np.array([
         [1.0, 0.0],                   # seed A, artist seed-a
         [0.0, 1.0],                   # seed B, artist seed-b
         [-1.0, 0.0],                  # seed C, artist repeat
-        [np.sqrt(0.5), np.sqrt(0.5)], # repeat artist, segment A->B winner
-        [-0.6, 0.8],                  # repeat artist, segment B->C would win without global cap
+        [np.sqrt(0.5), np.sqrt(0.5)], # repeat artist, best bridge for A->B
+        [-0.6, 0.8],                  # repeat artist, best bridge for B->C
         [-0.4, 0.9],                  # other artist, valid fallback for B->C
+        [0.8, 0.6],                   # third artist, valid fallback for A->B
     ])
-    bundle = DummyBundle(
+    return DummyBundle(
         X_sonic=X,
-        artist_keys=np.array(["seed-a", "seed-b", "repeat", "repeat", "repeat", "other"]),
-        track_ids=np.array(["seed_a", "seed_b", "seed_c", "repeat_1", "repeat_2", "other_1"]),
-        track_artists=np.array(["Seed A", "Seed B", "Repeat", "Repeat", "Repeat", "Other"]),
-        track_titles=np.array(["A", "B", "C", "Repeat 1", "Repeat 2", "Other 1"]),
+        artist_keys=np.array(["seed-a", "seed-b", "repeat", "repeat", "repeat", "other", "third"]),
+        track_ids=np.array(["seed_a", "seed_b", "seed_c", "repeat_1", "repeat_2", "other_1", "third_1"]),
+        track_artists=np.array(["Seed A", "Seed B", "Repeat", "Repeat", "Repeat", "Other", "Third"]),
+        track_titles=np.array(["A", "B", "C", "Repeat 1", "Repeat 2", "Other 1", "Third 1"]),
     )
 
-    result = build_pier_bridge_playlist(
+
+def _one_each_build(cap):
+    from src.playlist.pier_bridge_builder import PierBridgeConfig, build_pier_bridge_playlist
+
+    return build_pier_bridge_playlist(
         seed_track_ids=["seed_a", "seed_b", "seed_c"],
         total_tracks=5,
-        bundle=bundle,
-        candidate_pool_indices=[3, 4, 5],
+        bundle=_one_each_fixture(),
+        candidate_pool_indices=[3, 4, 5, 6],
         cfg=PierBridgeConfig(
             transition_floor=0.0,
             bridge_floor=0.0,
             weight_bridge=1.0,
             weight_transition=0.0,
             eta_destination_pull=0.0,
-            max_non_seed_tracks_per_artist=1,
+            max_non_seed_tracks_per_artist=cap,
             # Phase 1 Task 8: corridor is the sole pooling path. bridge_floor=0.0
             # was this fixture's "admit everyone" sentinel under legacy's
             # fixed-floor gate; corridor's percentile-based membership needs
-            # the equivalent -- width_percentile=0.0 admits the full
-            # 3-candidate universe (repeat_1, repeat_2, other_1) into every
-            # segment's corridor so the cross-segment artist cap this test
-            # exists to demonstrate can actually be exercised.
+            # the equivalent -- width_percentile=0.0 admits the full candidate
+            # universe into every segment's corridor so the playlist-wide
+            # artist cap this test exists to demonstrate can be exercised.
             corridor_width_percentile=0.0,
         ),
-        allowed_track_ids_set={"seed_a", "seed_b", "seed_c", "repeat_1", "repeat_2", "other_1"},
+        allowed_track_ids_set={
+            "seed_a", "seed_b", "seed_c", "repeat_1", "repeat_2", "other_1", "third_1",
+        },
     )
 
+
+def test_one_per_artist_cap_is_playlist_wide_and_counts_seed_artists():
+    """One Each (cap=1): a seed's artist is spent by the seed itself.
+
+    Until 2026-12-14 this test pinned the opposite -- seeds were exempt from the
+    count, so "Repeat" (seed C's artist) was allowed one extra bridge track in
+    the non-adjacent A->B segment. That exemption is the Bummer Camp bug (Early
+    Day Miners: seed at 07, bridge pick at 20). The seed itself is never dropped.
+    """
+    result = _one_each_build(cap=1)
+
     assert result.success
-    assert result.track_ids == ["seed_a", "repeat_1", "seed_b", "other_1", "seed_c"]
-    assert result.stats["artist_counts"]["repeat"] == 2
-    assert result.stats["non_seed_artist_counts"]["repeat"] == 1
+    assert result.track_ids == ["seed_a", "third_1", "seed_b", "other_1", "seed_c"]
+    assert result.stats["artist_counts"]["repeat"] == 1
+    assert "repeat" not in result.stats["non_seed_artist_counts"]
+
+
+def test_no_artist_cap_still_lets_a_seed_artist_bridge_a_far_segment():
+    """Control: without the cap the fixture really does prefer the seed artist's
+    own track in A->B, so the capped test above is not passing vacuously."""
+    result = _one_each_build(cap=None)
+
+    assert result.success
+    assert result.track_ids[1] == "repeat_1"
+    assert result.stats["artist_counts"]["repeat"] >= 2
 
 
 # test_segment_pool_is_endpoint_local_not_global_seed_max deleted (Phase 1

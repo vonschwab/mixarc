@@ -1,3 +1,5 @@
+import math
+
 from src.playlist.pier_bridge.var_bridge import segment_bottleneck, choose_segment_length
 
 
@@ -58,3 +60,95 @@ def test_choose_no_flex_when_no_room_even_if_nominal_weak():
     assert chosen_l == 6 and path == [6]
     assert calls == [6]                        # only nominal built — no extra beam work
     assert flexed is False                     # no alternative length existed -> did NOT flex
+
+
+def test_stop_on_no_path_skips_longer_lengths():
+    # Nominal 5 finds a weak path; 6 finds none. 7 must never be built.
+    scores = {5: 0.03, 6: float("-inf"), 7: 0.90}
+    calls = []
+
+    def build(l):
+        calls.append(l)
+        return (None if not math.isfinite(scores[l]) else [l], scores[l])
+
+    chosen_l, path, flexed = choose_segment_length(
+        5, 5, 7, build, good_enough=0.30, eps=0.02, stop_on_no_path=True
+    )
+    assert calls == [5, 6]          # 7 skipped even though it would have scored 0.90
+    assert chosen_l == 5
+    assert path == [5]
+    assert flexed is True           # an alternative WAS evaluated
+
+
+def test_stop_on_no_path_skips_all_probes_when_nominal_has_no_path():
+    calls = []
+
+    def build(l):
+        calls.append(l)
+        return (None, float("-inf"))
+
+    chosen_l, path, flexed = choose_segment_length(
+        5, 5, 7, build, good_enough=0.30, eps=0.02, stop_on_no_path=True
+    )
+    assert calls == [5]             # zero probes
+    assert chosen_l == 5
+    assert path is None
+    assert flexed is False          # explored nothing -> must not consume the flex budget
+
+
+def test_stop_on_no_path_does_not_cross_the_nominal():
+    # lo < nominal: a failure while walking DOWN must not suppress walking UP.
+    scores = {4: float("-inf"), 5: 0.10, 6: 0.12, 7: 0.80}
+    calls = []
+
+    def build(l):
+        calls.append(l)
+        return (None if not math.isfinite(scores[l]) else [l], scores[l])
+
+    chosen_l, _, flexed = choose_segment_length(
+        6, 4, 7, build, good_enough=0.30, eps=0.02, stop_on_no_path=True
+    )
+    assert sorted(calls) == [4, 5, 6, 7]   # 4 failed, but 7 was still reached
+    assert chosen_l == 7
+    assert flexed is True
+
+
+def test_stop_on_no_path_off_builds_every_length():
+    # Regression guard for the byte-identical claim: knob off == today's behaviour,
+    # same chosen length AND same number of builds.
+    scores = {5: 0.03, 6: float("-inf"), 7: 0.90}
+    calls = []
+
+    def build(l):
+        calls.append(l)
+        return (None if not math.isfinite(scores[l]) else [l], scores[l])
+
+    chosen_l, _, flexed = choose_segment_length(
+        5, 5, 7, build, good_enough=0.30, eps=0.02, stop_on_no_path=False
+    )
+    assert sorted(calls) == [5, 6, 7]
+    assert chosen_l == 7
+    assert flexed is True
+
+
+def test_all_lengths_viable_is_unchanged_by_the_knob():
+    # When nothing fails, on and off must agree on choice AND call count.
+    scores = {5: 0.10, 6: 0.45, 7: 0.20}
+
+    def make():
+        calls = []
+
+        def build(l):
+            calls.append(l)
+            return ([l], scores[l])
+
+        return calls, build
+
+    on_calls, on_build = make()
+    off_calls, off_build = make()
+    on = choose_segment_length(5, 5, 7, on_build, good_enough=0.50, eps=0.02,
+                               stop_on_no_path=True)
+    off = choose_segment_length(5, 5, 7, off_build, good_enough=0.50, eps=0.02,
+                                stop_on_no_path=False)
+    assert on[0] == off[0] == 6
+    assert sorted(on_calls) == sorted(off_calls) == [5, 6, 7]
