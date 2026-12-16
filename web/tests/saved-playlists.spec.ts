@@ -167,5 +167,7 @@ test.describe("on a phone", () => {
     await expect(page.getByRole("alert").filter({ hasText: /couldn.t save/i })).toBeVisible();
     await page.screenshot({ path: `${SHOTS}/phone-save-problem.png` });
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    // A list refresh can still be inside the date-shifting route when the test ends.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 });
