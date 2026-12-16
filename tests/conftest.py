@@ -117,6 +117,22 @@ def _reset_artist_link_map(tmp_path, monkeypatch):
     aa.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_replacement_memory_store(tmp_path):
+    """Never let a test read the listener's real ``saved_playlists.db``.
+
+    Replacement memory leans generations away from tracks the listener replaced by hand; the
+    store it reads lives beside the metadata DB. Point it at a file that does not exist
+    (0 rows, the normal first-run state) unless a test sets its own fixture store with
+    ``set_store_path_for_testing``. This also keeps the golden / determinism tests
+    independent of whatever the listener has replaced."""
+    import src.playlist.replacement_memory as rm
+
+    rm.set_store_path_for_testing(tmp_path / "no_saved_playlists.db")
+    yield
+    rm.set_store_path_for_testing(None)
+
+
 def _build_artifact(tmp_path, seed: int = 0, include_segments: bool = True):
     """Build a synthetic artifact for testing."""
     rng = np.random.default_rng(seed)

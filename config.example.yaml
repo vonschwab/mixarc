@@ -295,6 +295,20 @@ playlists:
       alpha_end: 0.60         # Alpha at playlist end (if arc)
       arc_midpoint: 0.55      # Where midpoint falls in playlist (0.0-1.0)
 
+    # Replacement memory: a soft lean away from tracks you replaced by hand in a saved
+    # playlist, scaled by how close this run's seeds are to that playlist's seeds (cosine of
+    # the two seed centroids in the sonic space: 0 at/below similarity_floor, 1 at/above
+    # similarity_full). Penalty = weight * ramp, subtracted where the Instrumental lean acts
+    # (pool ranking + beam). Never a ban, never touches a seed/pier, a track you put IN gets
+    # no boost. Reads <data folder>/saved_playlists.db read-only; no file = nothing to do.
+    # Floor/full were calibrated on the five aired episodes (docs/PLAYLIST_ORDERING_TUNING.md,
+    # Knob 14): same or lightly changed seeds score 0.8-1.0, different channels -0.4..0.3.
+    replacement_memory:
+      enabled: true
+      weight: 0.50            # 0 = no effect (warns); bigger = harder lean away
+      similarity_floor: 0.55  # seed-closeness at/below which nothing leans
+      similarity_full: 0.85   # seed-closeness at/above which the lean is full strength
+
     # Constraint configuration
     constraints:
       min_gap: 6              # Min positions between same artist

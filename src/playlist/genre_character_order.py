@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any, cast
+from typing import Any, Iterable, cast
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from src.playlist.config import Mode, default_ds_config
 from src.playlist.instrumental_loader import instrumental_sidecar_path, resolve_instrumental_lean
 from src.playlist.mode_presets import resolve_pace_mode
 from src.playlist.pier_bridge.pace_gate import compute_instrumental_penalty
+from src.playlist.replacement_memory import ReplacementMemoryConfig, resolve_replacement_lean
 from src.playlist.pipeline.pier_bridge_overrides import apply_pier_bridge_overrides
 from src.playlist.spacing import make_spacing_key_getter
 from src.playlist.transition_metrics import (
@@ -79,14 +80,16 @@ def _pair_pace(ids, db_path, pace_mode, overrides, stability_min):
     return penalties, banned
 
 
-def _lean_choices(choices, voice_prob, weight, seed_epoch):
-    """Pick one track per artist and order the artists, leaning away from vocals.
+def _lean_choices(choices, voice_prob, weight, seed_epoch, replacement_penalty=None):
+    """Pick one track per artist and order the artists, leaning away from vocals and
+    from tracks the listener replaced by hand (replacement memory).
 
-    Rank counts from 1 (best) down to 0, less the penalty the pool and the beam
+    Rank counts from 1 (best) down to 0, less the penalties the pool and the beam
     subtract. With no penalty this is the shortlist order, unchanged.
     """
     def leaned(position, count, index):
-        return 1 - position / count - compute_instrumental_penalty(voice_prob, cand=index, weight=weight)
+        rank = 1 - position / count - compute_instrumental_penalty(voice_prob, cand=index, weight=weight)
+        return rank - (0.0 if replacement_penalty is None else float(replacement_penalty[index]))
 
     picks = []
     for rank, (keys, tracks) in enumerate(choices.items()):
@@ -109,6 +112,7 @@ def order_short_genre(
     pace_mode: str,
     overrides: dict,
     seed_epoch: int = 0,
+    seed_member_ids: Iterable[str] = (),
 ) -> tuple[list[dict], dict[str, Any]]:
     """Choose different artists by rank (and Instrumental, when on), then order the chosen tracks."""
     cfg = default_ds_config(cast(Mode, cohesion_mode), playlist_len=target, overrides=overrides)
@@ -139,7 +143,16 @@ def order_short_genre(
             weight=pb_cfg.instrumental_penalty_weight,
         )
     voice_prob = lean.voice_prob if lean is not None else None
-    for _, keys, track, index in _lean_choices(choices, voice_prob, pb_cfg.instrumental_penalty_weight, seed_epoch):
+    # Replacement memory: this run's seeds are the shortlist anchors the caller passes in.
+    memory = resolve_replacement_lean(
+        bundle,
+        [bundle.track_id_to_index[str(t)] for t in seed_member_ids if str(t) in bundle.track_id_to_index],
+        cfg=ReplacementMemoryConfig.from_overrides(overrides),
+        metadata_db_path=db_path,
+    )
+    for _, keys, track, index in _lean_choices(
+        choices, voice_prob, pb_cfg.instrumental_penalty_weight, seed_epoch, memory.penalty,
+    ):
         if used.isdisjoint(keys):
             selected.append(track)
             rows.append(index)
@@ -201,6 +214,8 @@ def order_short_genre(
     }
     if lean is not None:
         playlist_stats["instrumental"] = lean.receipt(rows[i] for i in order)
+    memory.log_summary(rows[i] for i in order)
+    playlist_stats["replacement_memory"] = memory.receipt(rows[i] for i in order)
     report = {
         "metrics": metrics,
         "requested_len": requested,

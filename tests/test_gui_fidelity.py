@@ -100,3 +100,18 @@ def test_instrumental_flag_reaches_pier_bridge_overrides():
     ov_off = resolve_gui_overrides(gui_ui_state(instrumental=False))
     assert ov_on["pier_bridge"]["instrumental_enabled"] is True
     assert ov_off["pier_bridge"].get("instrumental_enabled") in (False, None)
+
+
+@_requires_example
+def test_replacement_memory_reaches_ds_overrides():
+    """Replacement memory is read straight off the ds overrides (no PierBridgeConfig field),
+    so build_ds_overrides' whitelist must carry it or the knob is silently inert."""
+    ov = resolve_gui_overrides(gui_ui_state(), config_path=EXAMPLE_CONFIG)
+    section = ov["replacement_memory"]
+    assert section["enabled"] is True
+    assert 0.0 < section["weight"] and section["similarity_floor"] < section["similarity_full"]
+    tuned = resolve_gui_overrides(
+        gui_ui_state(), config_path=EXAMPLE_CONFIG,
+        config_overrides={"playlists": {"ds_pipeline": {"replacement_memory": {"weight": 0.42}}}},
+    )
+    assert tuned["replacement_memory"]["weight"] == 0.42

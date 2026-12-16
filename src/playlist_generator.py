@@ -64,6 +64,9 @@ def build_ds_overrides(ds_cfg: Dict[str, Any]) -> Dict[str, Any]:
         "genre_graph": ds_cfg.get("genre_graph", {}),
         "genre_source": ds_cfg.get("genre_source", "legacy"),
         "embedding": ds_cfg.get("embedding", {}),
+        # Replacement memory (soft lean away from tracks the listener replaced by hand).
+        # Read straight off the overrides by the pipeline (no PierBridgeConfig field).
+        "replacement_memory": ds_cfg.get("replacement_memory", {}),
     }
 
     # Merge legacy overrides (if any) on top
@@ -3563,7 +3566,7 @@ class PlaylistGenerator:
                 requested=track_count, artifact_path=artifact_path, db_path=db_path,
                 cohesion_mode=cohesion_mode_effective,
                 pace_mode=str(playlists_cfg.get("pace_mode") or "dynamic"), overrides=overrides,
-                seed_epoch=int(seed_epoch or 0),
+                seed_epoch=int(seed_epoch or 0), seed_member_ids=seed_member_ids,
             )
             if not tracks:
                 return None

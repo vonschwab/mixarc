@@ -151,6 +151,12 @@ from src.playlist.transition_metrics import (
     score_transition_edge,
 )
 from src.playlist.pier_bridge.tail_dp import optimize_segment_tail
+from src.playlist.replacement_memory import (
+    ReplacementLean,
+    drop_full_strength,
+    full_strength_indices,
+    propagate_same_song,
+)
 from src.playlist.pier_bridge.repair_triggers import compute_relative_trigger_floor
 
 # Phase 1 Task 3: corridor segment pooling (dev flag, default off -- see
@@ -282,6 +288,8 @@ def _greedy_terminal_path(
     artist_key_fn: "Optional[Callable[[int], Set[str]]]" = None,
     blocked_artist_keys: Optional[Set[str]] = None,
     artist_allowance_fn: "Optional[Callable[[str], int]]" = None,
+    replacement_penalty: Optional[np.ndarray] = None,
+    replacement_weight: float = 0.0,
 ) -> Optional[list[int]]:
     """Last-resort placement that cannot fail while >= interior_len usable tracks exist.
 
@@ -314,6 +322,9 @@ def _greedy_terminal_path(
     """
     if interior_len <= 0:
         return []
+    # Replacement memory: a full-strength replaced track is not used while another
+    # candidate exists (this fill cannot score, so it skips instead).
+    candidates = drop_full_strength(candidates, replacement_penalty, weight=replacement_weight)
     n = int(X_full_norm.shape[0])
     a_vec = X_full_norm[pier_a]
     b_vec = X_full_norm[pier_b]
@@ -513,6 +524,9 @@ def build_pier_bridge_playlist(
     onset_rate: Optional[np.ndarray] = None,
     energy_matrix: Optional[np.ndarray] = None,
     voice_prob: Optional[np.ndarray] = None,
+    # Replacement memory (spec 2026-12-16, Part C): the soft lean away from tracks the
+    # listener replaced by hand. Inert when None / not active.
+    replacement_lean: Optional[ReplacementLean] = None,
     popularity_values: Optional[np.ndarray] = None,
     albums_by_index: Optional[Dict[int, str]] = None,
     min_gap: int = 1,
@@ -997,6 +1011,20 @@ def build_pier_bridge_playlist(
                 corridor_artist_keys.append("")
                 corridor_track_keys.append(("", ""))
 
+    # Replacement memory: other versions of a replaced song (the exact dedupe key
+    # computed just above, no extra pass) carry the same lean; seeds/piers never do.
+    replacement_penalty: Optional[np.ndarray] = None
+    replacement_weight = 0.0
+    if replacement_lean is not None and replacement_lean.active:
+        replacement_weight = float(replacement_lean.weight)
+        replacement_penalty = propagate_same_song(
+            replacement_lean,
+            universe_indices=corridor_universe.indices.tolist() if corridor_universe is not None else [],
+            track_keys=corridor_track_keys,
+            key_of=lambda i: identity_keys_for_index(bundle, int(i)).track_key,
+            protected=seed_indices,
+        )
+
     # Get sonic matrices (raw beat3tower space)
     X_full_raw = bundle.X_sonic
     X_start_raw = bundle.X_sonic_start
@@ -1470,6 +1498,11 @@ def build_pier_bridge_playlist(
             }
             exclude_base = frozenset(int(i) for i in candidate_pool_indices
                                      if _waypoint_spacing_keys(int(i)) & _pier_artist_keys)
+            # A generated waypoint becomes a pier, which no later pass scores: keep a
+            # full-strength replaced track out of that seat.
+            exclude_base = exclude_base | frozenset(
+                int(i) for i in full_strength_indices(replacement_penalty, replacement_weight)
+            )
             _waypoint_fraction = min(1.0, max(0.0, float(tag_steering_waypoint_top_fraction)))
             _waypoint_prefer = sonic_tag_affinity if _waypoint_fraction < 1.0 else None
             ordered_seeds = plan_pier_sequence(
@@ -2273,6 +2306,7 @@ def build_pier_bridge_playlist(
                         pair_sim_provider=pair_sim_provider,
                         energy_matrix=energy_matrix,
                         voice_prob=voice_prob,
+                        replacement_penalty=replacement_penalty,
                         duration_penalty_values=corridor_duration_penalty_values,
                         roam_detour_sonic=_roam_detour_sonic,
                         roam_dev_energy=_roam_dev_energy,
@@ -3211,6 +3245,8 @@ def build_pier_bridge_playlist(
                         genre_idf=genre_idf,
                         transition_metric_context=transition_metric_context,
                         popularity_values=popularity_values,
+                        replacement_penalty=replacement_penalty,
+                        replacement_weight=replacement_weight,
                     )
                     if micro_path is not None and len(micro_path) == interior_len:
                         segment_path = micro_path
@@ -3255,6 +3291,8 @@ def build_pier_bridge_playlist(
                     genre_idf=genre_idf,
                     transition_metric_context=transition_metric_context,
                     popularity_values=popularity_values,
+                    replacement_penalty=replacement_penalty,
+                    replacement_weight=replacement_weight,
                 )
                 if micro_path is not None and len(micro_path) == interior_len:
                     segment_path = micro_path
@@ -3286,6 +3324,7 @@ def build_pier_bridge_playlist(
                     X_genre_norm=X_genre_norm, genre_weight=_greedy_genre_w,
                     artist_key_fn=_greedy_key_fn, blocked_artist_keys=_greedy_blocked,
                     artist_allowance_fn=_greedy_allowance,
+                    replacement_penalty=replacement_penalty, replacement_weight=replacement_weight,
                 )
                 if _greedy is None:
                     _greedy = _greedy_terminal_path(
@@ -3294,6 +3333,7 @@ def build_pier_bridge_playlist(
                         X_genre_norm=X_genre_norm, genre_weight=_greedy_genre_w,
                         artist_key_fn=_greedy_key_fn, blocked_artist_keys=_greedy_blocked,
                         artist_allowance_fn=_greedy_allowance,
+                        replacement_penalty=replacement_penalty, replacement_weight=replacement_weight,
                     )
                 if _greedy is not None:
                     segment_path = _greedy
@@ -3534,6 +3574,8 @@ def build_pier_bridge_playlist(
                     epsilon=float(getattr(cfg, "tail_dp_epsilon", 0.02)),
                     is_allowed_pair=_tail_dp_is_allowed_pair,
                     floor=float(td_trigger.effective_floor),
+                    candidate_penalty=replacement_penalty,
+                    penalty_weight=replacement_weight,
                 )
                 if td_swap is not None:
                     td_old_tail = tuple(int(i) for i in segment_path[-td_window:])
@@ -3976,6 +4018,8 @@ def build_pier_bridge_playlist(
             min_gap=int(min_gap),
             trigger_floor_source=er_trigger.source,
             relative_threshold=float(er_trigger.relative_threshold),
+            replacement_penalty=replacement_penalty,
+            replacement_weight=replacement_weight,
         )
         logger.info("Playlist edge repair completed in %.3fs", time.perf_counter() - repair_started_at)
         edge_repair_swap_log = list(repair_result.swap_log)

@@ -653,6 +653,9 @@ def build_candidate_pool(
     # Instrumental lean (Task 8): per-track vocal-presence probability, same
     # array threaded to the beam (Task 7). None / disabled -> no-op.
     voice_prob: Optional[np.ndarray] = None,
+    # Replacement memory: bundle-aligned (N,) penalty (weight x seed-closeness already
+    # baked in) for tracks the listener replaced by hand. Soft; seeds are exempt.
+    replacement_penalty: Optional[np.ndarray] = None,
 ) -> CandidatePoolResult:
     """
     Implement current experiments behavior with optional genre gating:
@@ -748,6 +751,18 @@ def build_candidate_pool(
                 instrumental_penalty_count,
                 _instr_w,
             )
+
+    # Replacement memory: demote tracks the listener replaced by hand in a similar-seeded
+    # playlist, in the same admission ranking and for the same reason as the instrumental
+    # lean above. Soft (a thin pool still admits them); seeds are exempt.
+    replacement_penalty_count = 0
+    if replacement_penalty is not None:
+        seed_sim_all = seed_sim_all.copy()
+        for i in np.flatnonzero(np.asarray(replacement_penalty) > 0.0).tolist():
+            if i >= len(seed_sim_all) or seed_mask[i]:
+                continue
+            seed_sim_all[i] -= float(replacement_penalty[i])
+            replacement_penalty_count += 1
 
     # Optional sonic-only similarity (for hard floor)
     sonic_seed_sim = None
@@ -1488,6 +1503,8 @@ def build_candidate_pool(
         stats["duration_cutoff_excluded"] = duration_cutoff_count
     if instrumental_penalty_count:
         stats["instrumental_penalty_applied"] = instrumental_penalty_count
+    if replacement_penalty_count:
+        stats["replacement_penalty_applied"] = replacement_penalty_count
     if layered_genre_admission_summary is not None:
         stats["layered_genre_admission"] = layered_genre_admission_summary
     if sonic_sim_pool is not None:

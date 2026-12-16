@@ -1265,6 +1265,68 @@ absolute worst-edge floor above).
 
 ---
 
+## Knob 14: Replacement memory (`playlists.ds_pipeline.replacement_memory`)
+
+When you replace a track in a saved playlist, the web app records which track went out and the
+seeds of that playlist (`<data folder>/saved_playlists.db`, table `replacements`; generation only
+reads it). A later run leans away from that track, by how much depending on how close its seeds are
+to the seeds of the playlist you replaced it in. Spec:
+`docs/superpowers/specs/2026-12-16-saved-playlists-replacement-memory-design.md`, Part C.
+
+```
+closeness = cosine(centroid of the stored seeds, centroid of this run's seeds)   # MuQ, unit-normalized
+ramp      = 0 at/below similarity_floor, 1 at/above similarity_full, linear between
+penalty   = weight * (largest ramp over that track's rows)
+```
+
+The stored seeds are looked up in the whole library, not in this run's pool: Radio history and
+Freshness exclude recent tracks, and a recent playlist's seeds are among them.
+
+The penalty is subtracted where the Instrumental lean acts: the candidate pool ranking and every beam
+step. It is a preference, never a ban. A seed or pier is never penalized, and a track you put IN gets
+no boost. Other versions of a replaced song (same exact dedupe key as the same-song guard, no fuzzy
+title matching) carry the same lean in the corridor path. Passes that cannot score a candidate skip a
+full-strength replaced track while another candidate exists, and use it only when nothing else will
+do: tail-DP, edge repair, the micro-pier and terminal-greedy fallbacks, and generated mini-pier
+waypoints. Genre mode's short playlist applies it when it picks each artist's track.
+
+| Key | Shipped | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false` turns it off. |
+| `weight` | `0.50` | Largest penalty, on the beam's score scale (a bridge or transition term is about 0.3 to 0.8). 0 does nothing and logs a WARNING. |
+| `similarity_floor` | `0.55` | Seed closeness at or below which nothing leans. |
+| `similarity_full` | `0.85` | Seed closeness at or above which the lean is full strength. |
+| `store_path` | none | Only to point at a store somewhere other than beside `metadata.db`. |
+
+**How the floor and full were chosen** (centroid cosine on the five aired Radio episodes' seeds):
+two disjoint 5-track subsets of one channel's tracklist sit at a median of 0.80 to 0.95, dropping a
+seed gives 0.94 to 0.99, swapping one seed for a random track 0.82 to 0.95, while different channels
+sit at -0.37 to 0.28 (Hip Pocket against Cut Class -0.24, Room Tone against Cut Class -0.29). Two
+unrelated random seed sets reach 0.41 at the 95th percentile and 0.55 at the 99th, so the floor is
+0.55. Bummer Camp against Reasonable Expectations is 0.74 (sibling indie-pop channels), so it
+leans at about 0.6 strength rather than 0 or 1.
+
+**How the weight was chosen** (real artifact, seeds mode through `generate_like_gui`; the stored
+seeds equal this run's, closeness 1). Reasonable Expectations with "Disarm" replaced: the track
+stays at 0.3 and 0.4, and leaves at 0.5 (also 0.6 and 1.0, identical output) with the weakest
+handoff 0.393 to 0.499 (p10 0.587 to 0.527, mean 0.785 to 0.775). Cut Class with four tracks of
+its baseline replaced: two leave at 0.3 and the weakest handoff is unchanged at every weight from
+0.3 to 0.6. The same stored rows with Hip Pocket's seeds (closeness -0.24) gave output identical to
+no memory.
+
+**Limits.** The beam picks each segment's path by its weakest edge first and total score second
+(Knob 3), so the lean cannot displace a replaced track that carries a segment's weakest handoff.
+That is intended: a replaced track beside a pier that no other candidate can bridge stays, and the
+log line says how many of the leaned tracks are still in the playlist. Tag-anchor selection in
+artist mode is unchanged: an anchor becomes a pier, which is exempt.
+
+**Diagnostics.** One INFO line per run: rows read, rows ignored (no stored seed in the artifact),
+tracks leaned away from, the strongest by name, and how many of them are still in the playlist. No
+store file is 0 rows at INFO; an unreadable store is a WARNING. The receipt is
+`playlist.stats["replacement_memory"]`. Tests: `tests/unit/test_replacement_memory*.py`.
+
+---
+
 ## The four mode axes and per-cohesion-mode knobs
 
 Cohesion-vs-discovery is exposed as four independent axes (`ARCHITECTURE.md` §"The four mode

@@ -457,6 +457,7 @@ def generate_playlist_ds(
             sonic_weight, genre_weight, min_genre_similarity, genre_method
         )
 
+    library_bundle = bundle  # unrestricted; replacement memory looks up old seeds in it
     # Restrict bundle to allowed_track_ids / excluded_track_ids when provided.
     bundle, seed_idx, allowed_track_ids_set = restrict_bundle(
         bundle,
@@ -915,6 +916,25 @@ def generate_playlist_ds(
         )
         voice_prob = instrumental_lean.voice_prob
 
+    # Replacement memory (spec 2026-12-16, Part C): a soft lean away from tracks the listener
+    # replaced by hand in a playlist seeded like this one. Resolved here, against the
+    # (already restricted) bundle and this run's actual seeds/piers, because the pool is built
+    # before the piers are resolved. Reads the web store read-only; never raises.
+    from src.playlist.replacement_memory import ReplacementMemoryConfig, resolve_replacement_lean
+    _rm_seed_indices = {int(seed_idx)} | {
+        int(bundle.track_id_to_index[str(t)])
+        for t in anchor_seed_ids
+        if str(t) in bundle.track_id_to_index
+    }
+    replacement_lean = resolve_replacement_lean(
+        bundle,
+        sorted(_rm_seed_indices),
+        cfg=ReplacementMemoryConfig.from_overrides(overrides),
+        metadata_db_path=_meta_db,
+        library=library_bundle,
+    )
+    replacement_penalty: Optional[np.ndarray] = replacement_lean.penalty
+
     def _build_pool(candidate_cfg: Any, genre_gate: Optional[float],
                     popularity_rank_cutoff: Optional[int] = _banger_cutoff):
         started_at = time.perf_counter()
@@ -964,6 +984,7 @@ def generate_playlist_ds(
             on_tag_guarantee_max=_guar_max,
             on_tag_guarantee_per_artist=_guar_per_artist,
             voice_prob=voice_prob,
+            replacement_penalty=replacement_penalty,
         )
         logger.info("Candidate pool completed in %.3fs", time.perf_counter() - started_at)
         return candidate_pool
@@ -1263,6 +1284,7 @@ def generate_playlist_ds(
                     onset_rate=onset_rate_arr,
                     energy_matrix=energy_matrix,
                     voice_prob=voice_prob,
+                    replacement_lean=replacement_lean,
                     popularity_values=popularity_values,
                     albums_by_index=_pool_albums,
                     min_gap=int(getattr(cfg.construct, "min_gap", 1) or 1),
@@ -1415,6 +1437,7 @@ def generate_playlist_ds(
                 len(pb_result.segment_diagnostics),
                 pb_result.success,
             )
+            replacement_lean.log_summary(pb_result.track_indices)
             if not pb_result.success:
                 logger.warning("Pier bridge did not fully succeed: %s", pb_result.failure_reason)
 
@@ -1532,6 +1555,7 @@ def generate_playlist_ds(
             )
             if instrumental_stat is not None:
                 playlist.stats["instrumental"] = instrumental_stat
+            playlist.stats["replacement_memory"] = replacement_lean.receipt(pb_track_indices.tolist())
 
     # Legacy paths (anchor_builder, standard construct_playlist) have been removed.
     # All playlist construction now goes through pier-bridge.

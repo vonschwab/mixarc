@@ -84,7 +84,7 @@ def test_short_order_keeps_distinct_artist_identities():
     assert len(report["playlist_stats"]["playlist"]["edge_scores"]) == 1
 
 
-def _short_order(tmp_path, tracks, *, target, voice=None, instrumental=True, seed_epoch=0):
+def _short_order(tmp_path, tracks, *, target, voice=None, instrumental=True, seed_epoch=0, seed_member_ids=(), extra_overrides=None):
     """Run the short fallback over ``(track_id, artist)`` rows, in shortlist order."""
     ids = np.array([tid for tid, _ in tracks])
     artists = np.array([artist for _, artist in tracks])
@@ -108,7 +108,8 @@ def _short_order(tmp_path, tracks, *, target, voice=None, instrumental=True, see
     chosen, report = order_short_genre(
         bundle=bundle, candidates=[{"rating_key": tid} for tid in ids], target=target, requested=20,
         artifact_path=str(tmp_path / "artifact.npz"), db_path="unused", cohesion_mode="dynamic", pace_mode="off",
-        overrides={"pier_bridge": {"instrumental_enabled": instrumental}}, seed_epoch=seed_epoch,
+        overrides={"pier_bridge": {"instrumental_enabled": instrumental}, **(extra_overrides or {})}, seed_epoch=seed_epoch,
+        seed_member_ids=seed_member_ids,
     )
     return {track["rating_key"] for track in chosen}, report["playlist_stats"]["playlist"]
 
@@ -182,3 +183,28 @@ def test_web_generation_queues_genre_strategy(monkeypatch, tmp_path):
     assert submit.await_args.args[0]["args"]["genre_strategy"] == "related"
     with pytest.raises(ValidationError):
         GenerateRequestBody.model_validate({"mode": "genre", "genre": "slowcore", "genre_strategy": "unknown"})
+
+
+def test_short_order_leans_away_from_a_track_the_listener_replaced(tmp_path):
+    """Replacement memory in the short genre fallback: the shortlist anchors are this run's seeds,
+    a replaced track at full strength loses its artist's seat to the other track, and an anchor
+    is never penalized."""
+    from src.playlist import replacement_memory as rm
+    from tests.support.replacement_store import make_store, row
+
+    store = tmp_path / "saved_playlists.db"
+    make_store(store, [row("bedhead-sung", ["labradford-inst"], artist="Bedhead", title="sung")])
+    rm.set_store_path_for_testing(store)
+
+    base, _ = _short_order(tmp_path, SHORT_POOL, target=2, instrumental=False)
+    assert "bedhead-sung" in base                                   # control: it is the natural pick
+    # a rank step inside an artist's two tracks is 0.5 here, so a lean must outweigh that to flip it
+    heavy = {"replacement_memory": {"weight": 0.9}}
+    leaned, stats = _short_order(tmp_path, SHORT_POOL, target=2, instrumental=False,
+                                 seed_member_ids=("labradford-inst",), extra_overrides=heavy)
+    assert "bedhead-sung" not in leaned and "bedhead-inst" in leaned
+    assert stats["replacement_memory"]["leaned"] == 1
+    # the replaced track is itself an anchor: the listener asked for it, never penalized
+    seeded, _ = _short_order(tmp_path, SHORT_POOL, target=2, instrumental=False,
+                             seed_member_ids=("bedhead-sung",), extra_overrides=heavy)
+    assert "bedhead-sung" in seeded

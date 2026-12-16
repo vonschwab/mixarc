@@ -208,6 +208,7 @@ def _beam_search_segment(
     pair_sim_provider: Optional[Any] = None,
     energy_matrix: Optional[np.ndarray] = None,
     voice_prob: Optional[np.ndarray] = None,
+    replacement_penalty: Optional[np.ndarray] = None,  # bundle-aligned (N,) replacement-memory lean, weight baked in
     duration_penalty_values: Optional[np.ndarray] = None,
     roam_detour_sonic: Optional[np.ndarray] = None,
     roam_dev_genre: Optional[np.ndarray] = None,
@@ -1259,6 +1260,13 @@ def _beam_search_segment(
                     _pace_penalty += compute_instrumental_penalty(
                         voice_prob, cand=int(cand), weight=_instr_w
                     )
+
+                # Replacement memory: additive demotion of a track the listener replaced
+                # by hand in a similar-seeded playlist (weight x seed-closeness ramp is
+                # already baked into the array; piers are never scored here, so a seed or
+                # pier cannot be penalized). Soft: the track stays a valid candidate.
+                if replacement_penalty is not None:
+                    _pace_penalty += float(replacement_penalty[int(cand)])
 
                 # Duration soft penalty (Phase-1 corridor pooling, C1 rehome):
                 # additive demotion of over-length candidates. Corridor's

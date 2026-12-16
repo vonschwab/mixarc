@@ -18,6 +18,7 @@ from src.playlist.identity_keys import identity_keys_for_index
 from src.playlist.pier_bridge.beam import _beam_search_segment
 from src.playlist.pier_bridge.config import PierBridgeConfig
 from src.playlist.pier_bridge.genre_targets import _build_genre_targets
+from src.playlist.replacement_memory import drop_full_strength
 from src.playlist.transition_metrics import TransitionMetricContext
 
 
@@ -192,7 +193,12 @@ def _attempt_micro_pier_split(
     genre_idf: Optional[np.ndarray] = None,
     transition_metric_context: Optional[TransitionMetricContext] = None,
     popularity_values: Optional[np.ndarray] = None,
+    replacement_penalty: Optional[np.ndarray] = None,
+    replacement_weight: float = 0.0,
 ) -> Optional[list[int]]:
+    # Replacement memory: this is a last-resort recovery, so a full-strength replaced track
+    # is skipped as a micro-pier and the two half-beams lean away from it like any beam.
+    candidates = drop_full_strength(candidates, replacement_penalty, weight=replacement_weight)
     if interior_length < 2 or not candidates:
         return None
     max_micro = max(1, int(cfg.dj_micro_piers_max))
@@ -295,6 +301,7 @@ def _attempt_micro_pier_split(
             g_targets_override=left_g_targets,
             transition_metric_context=transition_metric_context,
             popularity_values=popularity_values,
+            replacement_penalty=replacement_penalty,
         )
         if left_path is None:
             continue
@@ -331,6 +338,7 @@ def _attempt_micro_pier_split(
             g_targets_override=right_g_targets,
             transition_metric_context=transition_metric_context,
             popularity_values=popularity_values,
+            replacement_penalty=replacement_penalty,
         )
         if right_path is None:
             continue

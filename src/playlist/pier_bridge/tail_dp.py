@@ -14,6 +14,8 @@ from typing import Callable, Optional, Sequence
 
 import numpy as np
 
+from src.playlist.replacement_memory import drop_full_strength
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,6 +98,8 @@ def optimize_segment_tail(
     is_allowed_pair: Callable[[int, int], bool],
     max_pairs_checked: int = 50,
     floor: Optional[float] = None,
+    candidate_penalty: Optional[np.ndarray] = None,
+    penalty_weight: float = 0.0,
 ) -> Optional[TailSwap]:
     """Best allowed re-fill of the last min(2, len(path)) interior slots.
 
@@ -107,10 +111,15 @@ def optimize_segment_tail(
     Otherwise, when the existing window's min-edge (``old_min``) is already
     >= floor, the landing is considered good enough and this returns None
     without searching candidates -- leaving the beam's own choice in place.
+
+    ``candidate_penalty`` / ``penalty_weight`` (replacement memory): a track the listener
+    replaced by hand, at full strength, is not offered as a re-fill while any other
+    candidate exists (it stays usable when it is the only one).
     """
     try:
         path = [int(i) for i in segment_path]
         cand = [int(c) for c in candidates if int(c) != int(pier_b) and int(c) != int(pier_a)]
+        cand = drop_full_strength(cand, candidate_penalty, weight=float(penalty_weight))
         if not path or not cand:
             return None
         window = min(2, len(path))

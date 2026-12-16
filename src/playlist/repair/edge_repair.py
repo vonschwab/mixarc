@@ -4,9 +4,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional, Sequence
 
+import numpy as np
+
 from src.features.artifacts import ArtifactBundle
 from src.playlist.artist_identity_resolver import ArtistIdentityConfig, resolve_canonical_artist_keys
 from src.playlist.identity_keys import TrackIdentityKeys, identity_keys_for_index
+from src.playlist.replacement_memory import drop_full_strength
 from src.playlist.title_quality import detect_title_artifacts
 from src.playlist.transition_metrics import (
     TransitionMetricContext,
@@ -343,6 +346,8 @@ def repair_playlist_edges(
     min_gap: int = 0,
     trigger_floor_source: str = "absolute",
     relative_threshold: Optional[float] = None,
+    replacement_penalty: Optional[np.ndarray] = None,
+    replacement_weight: float = 0.0,
 ) -> EdgeRepairResult:
     """Best-effort swap of interior tracks to lift weak/broken adjacent transitions.
 
@@ -360,6 +365,12 @@ def repair_playlist_edges(
     ``relative_threshold`` are diagnostic-only passthroughs for the summary
     log, so the measurability rule (state WHICH trigger fired) is satisfied
     without this module needing to know about segment/playlist means itself.
+
+    ``replacement_penalty`` / ``replacement_weight`` (replacement memory): a track the
+    listener replaced by hand is not brought back at full strength while any other
+    candidate exists, and a partially leaned one ranks by ``worst-T - penalty``. The
+    acceptance test (a swap must lift the slot's worst edge by ``margin``) still reads the
+    raw worst-T.
     """
 
     indices = [int(i) for i in final_indices]
@@ -372,7 +383,7 @@ def repair_playlist_edges(
     pier_idx_set = {int(indices[pos]) for pos in pier_pos_set if 0 <= int(pos) < len(indices)}
     allowed_set = _as_int_set(allowed_indices) if allowed_indices is not None else None
     disallowed_artist_set = {str(v) for v in (disallowed_artist_keys or []) if str(v)}
-    candidates = [int(c) for c in candidate_indices]
+    candidates = drop_full_strength(candidate_indices, replacement_penalty, weight=float(replacement_weight))
     identity_memo = _IdentityMemo()  # per-pass memo: pure-per-index identity lookups
 
     if repair_edge_position is not None:
@@ -427,6 +438,7 @@ def repair_playlist_edges(
         old_edges = _adjacent_edges(metric_context, indices, replace_pos)
         old_worst = _worst_t(old_edges)
         best: Optional[tuple[float, int, list[dict]]] = None
+        best_lean = 0.0
 
         for cand in candidates:
             reasons = _candidate_refusal_reasons(
@@ -471,8 +483,10 @@ def repair_playlist_edges(
             new_worst = _worst_t(new_edges)
             if new_worst < old_worst + float(margin):
                 continue
-            if best is None or new_worst > best[0]:
+            lean = float(replacement_penalty[int(cand)]) if replacement_penalty is not None else 0.0
+            if best is None or new_worst - lean > best[0] - best_lean:
                 best = (float(new_worst), int(cand), new_edges)
+                best_lean = lean
 
         if best is None:
             continue
