@@ -15,7 +15,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
 
@@ -25,6 +25,10 @@ from src.playlist.live_albums import LiveAlbumRegistry
 from src.playlist.pier_bridge.audit_summary import _compute_bridgeability_score
 
 logger = logging.getLogger(__name__)
+
+# With seed locks the free seeds are ordered exactly (dynamic programming over
+# subsets) up to this many; above it a greedy fill that still honors every lock.
+_MAX_EXACT_FREE_SEEDS_WITH_LOCKS = 10
 
 
 def _segment_far_stats(
@@ -78,14 +82,13 @@ def _select_connector_candidates(
 def _order_seeds_by_bridgeability(
     seed_indices: List[int],
     X_full_norm: np.ndarray,
-    X_start_norm: Optional[np.ndarray],
-    X_end_norm: Optional[np.ndarray],
     X_genre_norm: Optional[np.ndarray] = None,
     *,
     weight_sonic: float = 0.0,
     weight_genre: float = 0.0,
     weight_bridge: float = 1.0,
     min_bottleneck: bool = False,
+    locked_slots: Optional[Mapping[int, int]] = None,
 ) -> List[int]:
     """
     Order seed indices to maximize bridgeability.
@@ -97,6 +100,10 @@ def _order_seeds_by_bridgeability(
     scored by the MIN consecutive pair score (the weakest link) — the smoothest
     sequence, so one bad seam can't be averaged away. The greedy path (n>6) is
     nearest-neighbour either way (per-step max approximates both objectives).
+
+    ``locked_slots`` ({seed index: absolute slot}, already validated) pins those
+    seeds to their slot; the rest are arranged for the best score under the same
+    objective. Without locks the paths below are untouched.
     """
     n = len(seed_indices)
     if n <= 1:
@@ -119,14 +126,17 @@ def _order_seeds_by_bridgeability(
     def _pair_score(a: int, b: int) -> float:
         score = 0.0
         if weight_bridge > 0:
-            score += weight_bridge * _compute_bridgeability_score(
-                a, b, X_full_norm, X_start_norm, X_end_norm
-            )
+            score += weight_bridge * _compute_bridgeability_score(a, b, X_full_norm)
         if weight_sonic > 0:
             score += weight_sonic * float(np.dot(X_full_norm[a], X_full_norm[b]))
         if weight_genre > 0 and X_genre_norm is not None:
             score += weight_genre * float(np.dot(X_genre_norm[a], X_genre_norm[b]))
         return score
+
+    if locked_slots:
+        return _order_with_locks(
+            seed_indices, locked_slots, _pair_score, min_bottleneck=min_bottleneck
+        )
 
     if n <= 6:
         # Exhaustive search for small seed counts
@@ -169,6 +179,105 @@ def _order_seeds_by_bridgeability(
 
         logger.info("Seed ordering: greedy heuristic for %d seeds", n)
         return ordered
+
+
+def _order_with_locks(
+    seed_indices: List[int],
+    locked_slots: Mapping[int, int],
+    pair_score,
+    *,
+    min_bottleneck: bool,
+) -> List[int]:
+    """Order ``seed_indices`` with some seeds pinned to slots.
+
+    Exact (DP over subsets of the free seeds, slot by slot) up to
+    ``_MAX_EXACT_FREE_SEEDS_WITH_LOCKS`` free seeds; above that a greedy fill that
+    looks one step ahead to a locked neighbour. Objective: sum of consecutive pair
+    scores, or their minimum when ``min_bottleneck``.
+    """
+    n = len(seed_indices)
+    fixed: Dict[int, int] = {int(slot): int(idx) for idx, slot in locked_slots.items()}
+    free = [int(i) for i in seed_indices if int(i) not in locked_slots]
+    m = len(free)
+    if m == 0:
+        return [fixed[t] for t in range(n)]
+
+    cache: Dict[Tuple[int, int], float] = {}
+
+    def _s(a: int, b: int) -> float:
+        key = (a, b)
+        if key not in cache:
+            cache[key] = float(pair_score(a, b))
+        return cache[key]
+
+    if m > _MAX_EXACT_FREE_SEEDS_WITH_LOCKS:
+        order: List[Optional[int]] = [None] * n
+        used: Set[int] = set()
+        for t in range(n):
+            if t in fixed:
+                order[t] = fixed[t]
+                continue
+            prev = order[t - 1] if t > 0 else None
+            nxt = fixed.get(t + 1)
+            best_c, best_sc = None, -float("inf")
+            for cand in free:
+                if cand in used:
+                    continue
+                sc = 0.0
+                if prev is not None:
+                    sc += _s(int(prev), cand)
+                if nxt is not None:
+                    sc += _s(cand, nxt)
+                if sc > best_sc:
+                    best_c, best_sc = cand, sc
+            order[t] = best_c
+            used.add(int(best_c))  # type: ignore[arg-type]
+        logger.info("Seed ordering: greedy fill for %d seeds (%d locked)", n, n - m)
+        return [int(i) for i in order]  # type: ignore[arg-type]
+
+    def _combine(value: float, score: float) -> float:
+        return min(value, score) if min_bottleneck else value + score
+
+    start_value = float("inf") if min_bottleneck else 0.0
+    # layers[t]: {(mask, last): (value, previous_key)}
+    layers: List[Dict[Tuple[int, int], Tuple[float, Optional[Tuple[int, int]]]]] = []
+    if 0 in fixed:
+        layers.append({(0, fixed[0]): (start_value, None)})
+    else:
+        layers.append({(1 << j, free[j]): (start_value, None) for j in range(m)})
+    for t in range(1, n):
+        nxt_layer: Dict[Tuple[int, int], Tuple[float, Optional[Tuple[int, int]]]] = {}
+        for (mask, last), (value, _prev) in layers[-1].items():
+            if t in fixed:
+                key = (mask, fixed[t])
+                cand_value = _combine(value, _s(last, fixed[t]))
+                if key not in nxt_layer or cand_value > nxt_layer[key][0]:
+                    nxt_layer[key] = (cand_value, (mask, last))
+                continue
+            for j in range(m):
+                if mask & (1 << j):
+                    continue
+                key = (mask | (1 << j), free[j])
+                cand_value = _combine(value, _s(last, free[j]))
+                if key not in nxt_layer or cand_value > nxt_layer[key][0]:
+                    nxt_layer[key] = (cand_value, (mask, last))
+        layers.append(nxt_layer)
+
+    best_key = None
+    best_value = -float("inf")
+    for key, (value, _prev) in layers[-1].items():
+        if value > best_value:
+            best_key, best_value = key, value
+    order_rev: List[int] = []
+    key = best_key
+    for t in range(n - 1, -1, -1):
+        order_rev.append(int(key[1]))  # type: ignore[index]
+        key = layers[t][key][1]  # type: ignore[index]
+    logger.info(
+        "Seed ordering: exact over %d free seed(s), %d locked, best_score=%.4f",
+        m, n - m, best_value,
+    )
+    return order_rev[::-1]
 
 
 def _dedupe_candidate_pool(

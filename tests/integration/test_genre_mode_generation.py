@@ -106,14 +106,17 @@ def _exact_genre_member_ids(genre_id: str, db_path: str) -> set[str]:
 @pytest.mark.integration
 @pytest.mark.slow
 @_requires_artifact
-@pytest.mark.parametrize("genre,expected_genre_id,expected_name,min_tracks", [
-    ("shoegaze", "shoegaze", "shoegaze", 25),      # fat genre, 89% Last.fm coverage
-    ("funk", "funk", "funk", 25),                  # fat genre, 29% coverage -- exercises uncached fallback
-    ("hauntology", "hauntology", "hauntology", 12),  # 9 artists -- diversity binds before track count
-    ("dub_techno", "dub_techno", "dub techno", 8),   # 71 tracks / 15 artists -- exercises relaxation
+@pytest.mark.parametrize("genre,expected_genre_id,expected_name,min_tracks,short", [
+    ("shoegaze", "shoegaze", "shoegaze", 25, False),      # fat genre, 89% Last.fm coverage
+    ("funk", "funk", "funk", 25, False),                  # fat genre, 29% coverage -- exercises uncached fallback
+    # 9 artists: too thin for the bridge path, so the default `character` strategy
+    # returns the short artist-distinct playlist (capped by `short_length`) and says so.
+    ("hauntology", "hauntology", "hauntology", 4, True),
+    # 47 usable tracks, under 30 artists: also thin, so it takes the same short path.
+    ("dub_techno", "dub_techno", "dub techno", 8, True),
 ])
 def test_genre_mode_generates_and_respects_diversity(
-    genre, expected_genre_id, expected_name, min_tracks,
+    genre, expected_genre_id, expected_name, min_tracks, short,
 ):
     generator = _genre_generator()
     result = generator.create_playlist_for_genre(
@@ -133,6 +136,20 @@ def test_genre_mode_generates_and_respects_diversity(
     assert len(tracks) >= min_tracks, (
         f"genre '{genre}' produced only {len(tracks)} tracks (need >= {min_tracks})"
     )
+    character = result["ds_report"]["playlist_stats"]["playlist"].get("genre_character") or {}
+    if short:
+        from src.playlist.genre_character import CharacterSettings
+        gp_cfg = (generator.config.config.get("playlists", {}) or {}).get("genre_playlist", {}) or {}
+        cap = CharacterSettings.from_config(gp_cfg.get("character") or {}).short_length
+        assert len(tracks) <= cap
+        assert character.get("short_playlist") is True and character.get("requested") == 30, (
+            f"genre '{genre}' returned {len(tracks)} of 30 tracks without recording the "
+            f"shortfall the receipt reports: {character}"
+        )
+    else:
+        assert not character.get("short_playlist"), (
+            f"genre '{genre}' unexpectedly fell back to the short playlist: {character}"
+        )
     artists = [t.get("artist") for t in tracks]
     assert len(set(artists)) >= max(4, len(tracks) // 4), (
         f"genre '{genre}' artist diversity too low: {len(set(artists))} distinct "

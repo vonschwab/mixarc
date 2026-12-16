@@ -80,3 +80,60 @@ def test_balance_gaps_on_equalizes_all_seed_gaps(monkeypatch):
     assert max(per_gap) - min(per_gap) == 0
     # 7 piers over 30 tracks -> interiors [4,4,4,4,4,3]; still within max_interior.
     assert len(piers) == 7
+
+
+# ── One Each: generated waypoints are artist-unique across the whole playlist ──
+# min_gap only spaces waypoints; with the playlist-wide artist cap on, two
+# waypoints by one artist are a violation however far apart they sit.
+
+def _artist_of_factory(repeated: set[int]):
+    def _keys(idx: int) -> frozenset[str]:
+        return frozenset({"same artist"} if int(idx) in repeated else {f"artist {int(idx)}"})
+    return _keys
+
+
+def test_waypoints_may_repeat_an_artist_without_a_cap(monkeypatch):
+    """Control: the stub hands out 100, 101, ... and they share an artist."""
+    seeds = [0, 1, 2, 3]
+    pool = list(range(100, 400))
+    X = np.zeros((400, 4), dtype=np.float32)
+    monkeypatch.setattr(mini_pier_select, "select_waypoint", _always_fresh_select(pool))
+    piers = plan_pier_sequence(
+        seeds, 30, pool, X, max_interior=5, margin=0.12, k_broad=150, max_waypoints=7,
+        balance_gaps=True, artist_keys_of=_artist_of_factory(set(range(100, 120))),
+        artist_cap=None,
+    )
+    assert [p for p in piers if p >= 100] == [100, 101, 102]
+
+
+def test_waypoints_are_artist_unique_under_the_artist_cap(monkeypatch):
+    seeds = [0, 1, 2, 3]
+    pool = list(range(100, 400))
+    X = np.zeros((400, 4), dtype=np.float32)
+    keys_of = _artist_of_factory(set(range(100, 120)))
+    monkeypatch.setattr(mini_pier_select, "select_waypoint", _always_fresh_select(pool))
+    piers = plan_pier_sequence(
+        seeds, 30, pool, X, max_interior=5, margin=0.12, k_broad=150, max_waypoints=7,
+        balance_gaps=True, artist_keys_of=keys_of, artist_cap=1,
+    )
+    waypoints = [p for p in piers if p >= 100]
+    assert len(waypoints) == 3
+    artists = [next(iter(keys_of(p))) for p in waypoints]
+    assert len(set(artists)) == len(artists), artists
+
+
+def test_waypoint_spacing_repair_respects_the_artist_cap(monkeypatch):
+    """The spacing repair picks REPLACEMENT waypoints; those obey the cap too."""
+    seeds = [0, 1, 2, 3]
+    pool = list(range(100, 400))
+    X = np.zeros((400, 4), dtype=np.float32)
+    repeated = set(range(100, 120))
+    keys_of = _artist_of_factory(repeated)
+    monkeypatch.setattr(mini_pier_select, "select_waypoint", _always_fresh_select(pool))
+    piers = plan_pier_sequence(
+        seeds, 30, pool, X, max_interior=5, margin=0.12, k_broad=150, max_waypoints=7,
+        balance_gaps=True, artist_keys_of=keys_of, artist_cap=1,
+        spacing_keys_of=keys_of, min_gap=3,
+    )
+    waypoints = [p for p in piers if p >= 100]
+    assert sum(1 for p in waypoints if p in repeated) <= 1, waypoints

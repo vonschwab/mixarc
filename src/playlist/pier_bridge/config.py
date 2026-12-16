@@ -12,11 +12,12 @@ Extracted from pier_bridge_builder.py. This module owns:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from src.playlist.config import DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
 from src.playlist.config import resolve_pier_bridge_tuning as _resolve_pier_bridge_tuning_cfg
 from src.playlist.pier_bridge_diagnostics import (
     SegmentDiagnostics as _SegmentDiagnosticsExtracted,
@@ -62,7 +63,7 @@ class PierBridgeConfig:
     # Instrumental lean (soft, continuous on voice_prob; never a hard gate).
     # enabled is per-request (policy override); penalty_weight is static (config.yaml).
     instrumental_enabled: bool = False
-    instrumental_penalty_weight: float = 0.0
+    instrumental_penalty_weight: float = DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
     # Energy (arousal) steering: soft penalty terms (never hard gates).
     # All default to 0.0 (disabled/no-op); presets enable per-mode.
     energy_step_cap: float = 0.0  # max z-std jump between adjacent tracks (soft cap)
@@ -78,16 +79,23 @@ class PierBridgeConfig:
     max_beam_width: int = 100
     max_expansion_attempts: int = 4
     eta_destination_pull: float = 0.10
-    # Transition scoring weights
-    weight_end_start: float = 0.70
-    weight_mid_mid: float = 0.15
-    weight_full_full: float = 0.15
+    # Transition scoring weights (end->start, mid, full). Live default
+    # 0.20/0.40/0.40 since 2026-12-15 (transition_metrics.DEFAULT_TRANSITION_WEIGHTS);
+    # tune via pier_bridge.transition_scoring.endpoint_weight.
+    weight_end_start: float = 0.20
+    weight_mid_mid: float = 0.40
+    weight_full_full: float = 0.40
     # Calibrated-sigmoid transition rescale params (used when center_transitions=True).
     # Single source of truth: vec._calibrate_transition_cos; fixed constants from
     # the library cosine band (scripts/research/calibrate_transition_sigmoid.py).
     transition_calib_center: float = 0.594
     transition_calib_scale: float = 0.092
     transition_calib_gain: float = 1.0
+    # The end->start term's own sigmoid. None = the active sonic variant's
+    # entry in transition_metrics.ENDPOINT_TRANSITION_CALIB_BY_VARIANT; set both
+    # via pier_bridge.transition_scoring.endpoint_calib_center/scale.
+    transition_endpoint_calib_center: Optional[float] = None
+    transition_endpoint_calib_scale: Optional[float] = None
     # Bridge scoring weights
     weight_bridge: float = 0.6
     weight_transition: float = 0.4
@@ -188,10 +196,6 @@ class PierBridgeConfig:
     local_sonic_edge_penalty_scale: float = 1.0
     """Multiplier used in 'scaled' mode. Typical values 1.0-3.0. Ignored in 'legacy' mode."""
     local_sonic_edge_floor: Optional[float] = None
-    # Segment candidate pool strategy:
-    # - "segment_scored": score candidates jointly vs (pierA,pierB) and take top-K
-    # - "legacy": neighbors(A) ∪ neighbors(B) ∪ helpers (debug/compat only)
-    segment_pool_strategy: str = "segment_scored"
     segment_pool_max: int = 400
     max_segment_pool_max: int = 1200
     # If True (legacy default), collapse the segment pool to one track per artist
@@ -208,7 +212,26 @@ class PierBridgeConfig:
     # Interior artist policies (configured/wired by pipeline for legacy --artist runs).
     disallow_pier_artists_in_interiors: bool = False
     disallow_seed_artist_in_interiors: bool = False
+    # Playlist-wide artist cap (GUI "Artist diversity: One Each" = 1; None = no
+    # cap). EVERY track counts toward it, explicit seeds and piers included --
+    # the "non_seed" in the name is historical (until 2026-12-14 only bridge
+    # picks were counted, which let a seed artist reappear in a distant bridge).
+    # Seeds are never removed to satisfy it; it only limits what the generator
+    # adds. Enforced by pier_bridge/artist_cap.py::ArtistCapLedger, independent
+    # of the two disallow_* flags above (which are segment-local).
     max_non_seed_tracks_per_artist: Optional[int] = None
+    # Artist identity keys exempt from min_gap's proximity-based blocking (the
+    # cross-segment forward-pier/backward-boundary windows, tail-DP's recent-key
+    # window, and the choke-point adjacent-pair check) -- NOT from
+    # disallow_pier_artists_in_interiors/disallow_seed_artist_in_interiors, which
+    # are unrelated and still apply. Wired from policy.py's same-artist-seed case
+    # (2026-09-21 fix): a same-artist multi-seed playlist used to zero min_gap
+    # GLOBALLY to keep the seed artist reachable near its own piers, which also
+    # stripped gap protection from every unrelated bridge artist (e.g. two
+    # Smashing Pumpkins tracks landing 2 slots apart). Scoping the exemption to
+    # just the seed artist's identity keys keeps min_gap enforced for everyone
+    # else.
+    min_gap_exempt_artist_keys: Tuple[str, ...] = ()
     # Experiment-only bridge scoring (dry-run/audit only; production disabled).
     experiment_bridge_scoring_enabled: bool = False
     experiment_bridge_min_weight: float = 0.25
@@ -609,6 +632,39 @@ def _compute_genre_idf(X_genre_raw: np.ndarray, cfg: PierBridgeConfig) -> np.nda
     )
 
 
+def resolve_transition_scoring(cfg: PierBridgeConfig, variant: Optional[str]) -> PierBridgeConfig:
+    """Stamp the active variant's transition sigmoids onto ``cfg``.
+
+    The middle sigmoid always follows the variant table. The end->start sigmoid
+    follows its own table unless config set both of its values. An unregistered
+    variant raises -- a sonic space the rescale can't calibrate is a startup
+    error, not a silent fallback that would saturate every edge.
+    """
+    from src.playlist.transition_metrics import resolve_endpoint_transition_calib, resolve_transition_calib
+
+    center, scale, gain = resolve_transition_calib(variant)
+    endpoint_center, endpoint_scale = resolve_endpoint_transition_calib(
+        variant, override=(cfg.transition_endpoint_calib_center, cfg.transition_endpoint_calib_scale),
+    )
+    return replace(
+        cfg,
+        transition_calib_center=center,
+        transition_calib_scale=scale,
+        transition_calib_gain=gain,
+        transition_endpoint_calib_center=endpoint_center,
+        transition_endpoint_calib_scale=endpoint_scale,
+    )
+
+
+def _endpoint_calib(cfg: PierBridgeConfig) -> tuple[float, float]:
+    """Concrete end->start sigmoid for the config-driven scorers below."""
+    from src.playlist.transition_metrics import resolve_endpoint_transition_calib
+
+    return resolve_endpoint_transition_calib(
+        None, override=(cfg.transition_endpoint_calib_center, cfg.transition_endpoint_calib_scale),
+    )
+
+
 def _compute_transition_score(
     idx_a: int,
     idx_b: int,
@@ -628,6 +684,8 @@ def _compute_transition_score(
         calib_center=float(cfg.transition_calib_center),
         calib_scale=float(cfg.transition_calib_scale),
         calib_gain=float(cfg.transition_calib_gain),
+        endpoint_calib_center=_endpoint_calib(cfg)[0],
+        endpoint_calib_scale=_endpoint_calib(cfg)[1],
     )
 
 
@@ -650,6 +708,8 @@ def _compute_transition_score_raw_and_transformed(
         calib_center=float(cfg.transition_calib_center),
         calib_scale=float(cfg.transition_calib_scale),
         calib_gain=float(cfg.transition_calib_gain),
+        endpoint_calib_center=_endpoint_calib(cfg)[0],
+        endpoint_calib_scale=_endpoint_calib(cfg)[1],
     )
 
 

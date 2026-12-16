@@ -25,7 +25,7 @@ def test_sum_objective_default_finds_max_sum_order():
     seeds = [0, 1, 2, 3, 4]
     best_sum = max(sum(_consecutive(X, p)) for p in itertools.permutations(seeds))
     order = _order_seeds_by_bridgeability(
-        seeds, X, None, None, weight_sonic=1.0, weight_genre=0.0, weight_bridge=0.0
+        seeds, X, weight_sonic=1.0, weight_genre=0.0, weight_bridge=0.0
     )
     assert abs(sum(_consecutive(X, order)) - best_sum) < 1e-9
 
@@ -35,7 +35,7 @@ def test_min_bottleneck_finds_max_min_order():
     seeds = [0, 1, 2, 3, 4]
     best_min = max(min(_consecutive(X, p)) for p in itertools.permutations(seeds))
     order = _order_seeds_by_bridgeability(
-        seeds, X, None, None,
+        seeds, X,
         weight_sonic=1.0, weight_genre=0.0, weight_bridge=0.0, min_bottleneck=True,
     )
     assert abs(min(_consecutive(X, order)) - best_min) < 1e-9
@@ -48,10 +48,10 @@ def test_min_bottleneck_weakest_link_at_least_as_good_as_sum_order():
         X = _unit_rows(6, 8, seed=seed)
         seeds = [0, 1, 2, 3, 4, 5]
         sum_order = _order_seeds_by_bridgeability(
-            seeds, X, None, None, weight_sonic=1.0, weight_bridge=0.0
+            seeds, X, weight_sonic=1.0, weight_bridge=0.0
         )
         min_order = _order_seeds_by_bridgeability(
-            seeds, X, None, None, weight_sonic=1.0, weight_bridge=0.0, min_bottleneck=True
+            seeds, X, weight_sonic=1.0, weight_bridge=0.0, min_bottleneck=True
         )
         assert min(_consecutive(X, min_order)) >= min(_consecutive(X, sum_order)) - 1e-9
 
@@ -59,8 +59,8 @@ def test_min_bottleneck_weakest_link_at_least_as_good_as_sum_order():
 def test_default_is_sum_objective():
     X = _unit_rows(4, 6, seed=1)
     seeds = [0, 1, 2, 3]
-    default = _order_seeds_by_bridgeability(seeds, X, None, None, weight_sonic=1.0, weight_bridge=0.0)
+    default = _order_seeds_by_bridgeability(seeds, X, weight_sonic=1.0, weight_bridge=0.0)
     explicit = _order_seeds_by_bridgeability(
-        seeds, X, None, None, weight_sonic=1.0, weight_bridge=0.0, min_bottleneck=False
+        seeds, X, weight_sonic=1.0, weight_bridge=0.0, min_bottleneck=False
     )
     assert default == explicit

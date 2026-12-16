@@ -1,7 +1,7 @@
 """
 Playlist Generator - Core logic for creating Data Science-powered playlists
 """
-from typing import List, Dict, Any, Optional, Set, Sequence
+from typing import List, Dict, Any, Optional, Set, Sequence, Tuple
 from collections import Counter
 from dataclasses import replace
 import random
@@ -29,6 +29,7 @@ from src.playlist.pier_bridge_builder import PierBridgeConfig, resolve_pier_brid
 from src.playlist.pier_bridge.config import roam_kwargs_from_dict
 from src.playlist.config import default_ds_config, get_min_sonic_similarity, resolve_cohesion_mode
 from src.playlist.genre_ds_params import resolve_genre_ds_params
+from src.playlist.final_metrics import finalize_playlist_report
 # Phase 2: Import utilities from refactored module
 from src.playlist import utils
 # Phase 3: Import filtering from refactored module
@@ -116,18 +117,28 @@ def _build_edge_audit_rows(
     tracks: List[Dict[str, Any]],
     transition_floor: float = 0.20,
     beam_components: Optional[List[Dict[str, Any]]] = None,
+    artifact_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Build per-edge audit row dicts for emit_selected_edge_audit.
 
     Zips the enriched edge_scores_list with the track list to populate
     from_artist, from_title, to_artist, to_title, and below_transition_floor.
-    When beam_components is provided, merges per-edge component dicts by
-    position so beam-internal fields (bridge_score, trans_score_in_beam,
-    progress_t, progress_jump, local_sonic_raw_cos, penalties) are populated
-    instead of rendering as 'n/a' in the audit table.
+    When beam_components is provided, merges per-edge component dicts by the
+    (from, to) pair of tracks so beam-internal fields (bridge_score,
+    trans_score_in_beam, progress_t, progress_jump, local_sonic_raw_cos,
+    penalties) are populated instead of rendering as 'n/a' in the audit table.
+    An edge the beam never scored (a repair or deletion made it) stays 'n/a'.
+    With artifact_path, each row also carries genre_pair_sim: the tag-level
+    taxonomy similarity the beam's genre floor acts on, shown next to G.
     """
     if not edge_scores_list or not tracks:
         return []
+    pair_sims = reporter.edge_genre_pair_sims(artifact_path, edge_scores_list)
+    beam_by_pair = {
+        (int(bc["from_idx"]), int(bc["to_idx"])): bc
+        for bc in (beam_components or [])
+        if isinstance(bc, dict) and bc.get("from_idx") is not None and bc.get("to_idx") is not None
+    }
     rows: List[Dict[str, Any]] = []
     for i, edge in enumerate(edge_scores_list):
         if not isinstance(edge, dict):
@@ -139,12 +150,10 @@ def _build_edge_audit_rows(
         below_floor = (
             isinstance(t_val, (int, float)) and t_val == t_val and t_val < float(transition_floor)
         )
-        # Merge beam-captured component dict for this edge position (if available)
+        # Merge the beam-captured component dict for this pair of tracks (if the beam scored it)
         beam_comp: Dict[str, Any] = {}
-        if beam_components is not None and i < len(beam_components):
-            bc = beam_components[i]
-            if isinstance(bc, dict):
-                beam_comp = bc
+        if edge.get("prev_idx") is not None and edge.get("cur_idx") is not None:
+            beam_comp = beam_by_pair.get((int(edge["prev_idx"]), int(edge["cur_idx"])), {})
         to_title = str(to_track.get("title") or "?")
         row = {
             "from_idx": edge.get("prev_idx"),
@@ -157,6 +166,7 @@ def _build_edge_audit_rows(
             "T_centered_cos": edge.get("T_centered_cos"),
             "S": edge.get("S"),
             "G": edge.get("G"),
+            "genre_pair_sim": pair_sims.get((edge.get("prev_idx"), edge.get("cur_idx"))),
             # Beam-captured fields: prefer beam_comp values, fall back to edge dict
             "bridge_score": beam_comp.get("bridge_score") if beam_comp else edge.get("bridge_score"),
             "trans_score_in_beam": beam_comp.get("trans_score_in_beam") if beam_comp else edge.get("trans_score_in_beam"),
@@ -296,6 +306,8 @@ def _build_artist_pier_config(
 class PlaylistGenerator:
     """Generates playlists based on listening history and similarity"""
 
+    radio_excluded_track_ids: frozenset[str] = frozenset()
+
     def __init__(
         self,
         library_client=None,
@@ -342,6 +354,29 @@ class PlaylistGenerator:
                 logger.warning("Metadata DB unavailable (%s)", exc)
                 return None
         return self.metadata
+
+    def _radio_eligible_tracks(self, tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not self.radio_excluded_track_ids:
+            return tracks
+        return [track for track in tracks if str(track.get("rating_key") or track.get("track_id"))
+                not in self.radio_excluded_track_ids]
+
+    def _radio_eligible_anchor_bundle(self, artifact_path):
+        bundle = load_artifact_bundle(artifact_path)
+        if not self.radio_excluded_track_ids:
+            return bundle
+        from src.playlist.pipeline.bundle_restrict import _slice_bundle
+
+        keep = [i for i, key in enumerate(bundle.track_ids) if str(key) not in self.radio_excluded_track_ids]
+        return _slice_bundle(bundle, keep) if len(keep) != len(bundle.track_ids) else bundle
+
+    def _assert_radio_seeds(self, seed_ids) -> None:
+        if self.radio_excluded_track_ids and self.radio_excluded_track_ids.intersection(str(key) for key in seed_ids):
+            raise ValueError(
+                "A seed track is excluded by this Radio channel's programming history: it has already aired "
+                "within the channel's track cooldown, or its artist is still in the channel's artist rotation. "
+                "Choose a different seed, or allow explicit seed overrides for the channel."
+            )
 
     def _get_blacklisted_track_ids(self) -> Set[str]:
         """Fetch blacklisted track ids from the metadata database."""
@@ -445,10 +480,17 @@ class PlaylistGenerator:
         pools cannot collapse onto a single artist the same way (spec
         2026-07-25-genre-mode-pass1-invariants.md §2).
 
-        ``degraded`` means the playlist is still usable but broke a stated guarantee;
-        it never withholds the result.
+        ``degraded`` means the playlist is still usable but broke a stated guarantee
+        or had to score transitions with a weaker signal than usual (see
+        ``reporter.endpoint_scoring_warning``); it never withholds the result.
         """
         warnings = list(getattr(self, "_last_invariant_warnings", []) or [])
+        # A transition-scoring fallback is surfaced on the same channel: the
+        # playlist is usable but its ordering used a weaker signal than usual.
+        _playlist_stats = ((getattr(self, "_last_ds_report", None) or {}).get("playlist_stats") or {}).get("playlist") or {}
+        endpoint_warning = reporter.endpoint_scoring_warning(_playlist_stats.get("endpoint_scoring"))
+        if endpoint_warning:
+            warnings.append(endpoint_warning)
         return {"warnings": warnings, "degraded": bool(warnings)}
 
     def _filter_title_excluded_tracks(
@@ -568,6 +610,7 @@ class PlaylistGenerator:
         center_transitions: bool = False,
         verbose: bool = False,
         transition_weights: Optional[tuple[float, float, float]] = None,
+        transition_endpoint_calib: Optional[Sequence[Optional[float]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Compute per-edge scores (T/S/G) for the final playlist order using artifact matrices.
@@ -583,7 +626,53 @@ class PlaylistGenerator:
             verbose=verbose,
             last_ds_report=getattr(self, "_last_ds_report", None),
             transition_weights=transition_weights,
+            transition_endpoint_calib=transition_endpoint_calib,
         )
+
+    def _seed_lock_label(self, key: str) -> str:
+        try:
+            track = self.library.get_track_by_key(key)
+        except Exception:
+            track = None
+        return f"{track.get('artist')} - {track.get('title')}" if track else key
+
+    def _translate_seed_locks(
+        self,
+        seed_locks: Dict[str, int],
+        id_map: Dict[str, str],
+        resolved_ids: Optional[List[str]],
+        *,
+        requested_seed_count: int,
+    ) -> Tuple[Optional[Dict[str, int]], List[str]]:
+        """Re-key seed locks from library ids to the bundle ids the pipeline sees.
+
+        A lock whose seed did not survive resolution (no match in the analyzed
+        library, blacklisted) is dropped with a WARNING and a notice that rides
+        out in the playlist's warnings. The builder validates positions.
+        """
+        resolved = {str(r) for r in (resolved_ids or [])}
+        if len(resolved) < 2 and requested_seed_count <= 1:
+            return None, []  # a single seed has nothing to order
+        out: Dict[str, int] = {}
+        notices: List[str] = []
+        for key, pos in seed_locks.items():
+            bundle_id = id_map.get(str(key)) or (str(key) if str(key) in resolved else None)
+            if bundle_id is None or bundle_id not in resolved:
+                notices.append(
+                    f"Seed lock ignored: {self._seed_lock_label(str(key))} was not used as a seed (it could not "
+                    "be matched in the analyzed library or is blacklisted)."
+                )
+                continue
+            if bundle_id in out:
+                notices.append(
+                    f"Seed lock ignored: {self._seed_lock_label(str(key))} resolves to "
+                    "the same track as an earlier lock, which was kept."
+                )
+                continue
+            out[bundle_id] = pos
+        for notice in notices:
+            logger.warning("Seed locks: %s", notice)
+        return (out or None), notices
 
     def _maybe_generate_ds_playlist(
         self,
@@ -609,12 +698,17 @@ class PlaylistGenerator:
         tag_anchor_track_ids: Optional[Set[str]] = None,
         seed_artist_keys_override: Optional[Sequence[str]] = None,
         multi_artist_group_count: int = 1,
+        seed_locks: Optional[Dict[str, int]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Run DS pipeline and return ordered track dicts; raise on failure.
+
+        ``seed_locks`` ({library seed id: position in the final seed order}) is
+        seeds-mode only; ids are translated to the bundle ids the pipeline sees.
         """
         if not seed_track_id:
             raise ValueError("DS pipeline requires a seed track id; none provided.")
+        self._assert_radio_seeds([seed_track_id, *(anchor_seed_ids or [])])
 
         ds_cfg = self.config.get('playlists', 'ds_pipeline', default={}) or {}
         artifact_path = ds_cfg.get('artifact_path')
@@ -643,6 +737,7 @@ class PlaylistGenerator:
 
         seed_to_use = str(seed_track_id)
         anchor_seed_ids_resolved: Optional[List[str]] = None
+        _lock_id_map: Dict[str, str] = {}
         try:
             bundle = load_artifact_bundle(artifact_path)
             if seed_track_id not in bundle.track_id_to_index and seed_artist:
@@ -650,7 +745,8 @@ class PlaylistGenerator:
                 # try track_artists match
                 if bundle.track_artists is not None:
                     for idx, artist in enumerate(bundle.track_artists):
-                        if normalize_artist_key(str(artist)) == artist_norm:
+                        if (normalize_artist_key(str(artist)) == artist_norm
+                                and str(bundle.track_ids[idx]) not in self.radio_excluded_track_ids):
                             seed_to_use = str(bundle.track_ids[idx])
                             logger.info(
                                 "DS pipeline seed not found; falling back to artist match %s -> %s",
@@ -759,6 +855,8 @@ class PlaylistGenerator:
                         matched_idx = candidate_indices[0]
 
                     anchor_seed_ids_resolved.append(str(bundle.track_ids[matched_idx]))
+                    if seed_track_id_hash:
+                        _lock_id_map[seed_track_id_hash] = str(bundle.track_ids[matched_idx])
 
                 if anchor_seed_ids_resolved:
                     logger.info(
@@ -769,6 +867,7 @@ class PlaylistGenerator:
                 else:
                     logger.debug("No anchor seeds resolved by title+artist match")
 
+            self._assert_radio_seeds([seed_to_use, *(anchor_seed_ids_resolved or [])])
             blacklist_ids = self._get_blacklisted_track_ids()
 
             # Live-album ban (song-scoped; live-only songs rescued). Separate
@@ -805,7 +904,7 @@ class PlaylistGenerator:
                         for idx, artist in enumerate(bundle.track_artists):
                             candidate_id = str(bundle.track_ids[idx])
                             if (normalize_artist_key(str(artist)) == artist_norm and
-                                candidate_id not in blacklist_ids):
+                                candidate_id not in blacklist_ids and candidate_id not in self.radio_excluded_track_ids):
                                 alternative_seed = candidate_id
                                 logger.info(
                                     "Found alternative non-blacklisted seed: %s (artist: %s)",
@@ -842,6 +941,13 @@ class PlaylistGenerator:
                 if allowed_track_ids is not None and not allowed_track_ids:
                     raise ValueError("All allowed tracks were blacklisted; aborting DS run.")
 
+            # Episode history remains a hard exclusion even when Last.fm recency is relaxed.
+            if self.radio_excluded_track_ids:
+                excluded_track_ids = set(excluded_track_ids or ()) | self.radio_excluded_track_ids
+                if allowed_track_ids is not None:
+                    allowed_track_ids = [key for key in allowed_track_ids if str(key) not in self.radio_excluded_track_ids]
+                    if not allowed_track_ids:
+                        raise ValueError("No tracks in this candidate pool are eligible for the selected Radio channel.")
             seed_ids_for_duration = [str(seed_to_use)]
             if anchor_seed_ids_resolved:
                 seed_ids_for_duration.extend([str(sid) for sid in anchor_seed_ids_resolved])
@@ -861,6 +967,14 @@ class PlaylistGenerator:
 
         self._last_ds_report = None
         self._last_invariant_warnings: List[str] = []
+
+        seed_locks_resolved: Optional[Dict[str, int]] = None
+        seed_lock_notices: List[str] = []
+        if seed_locks:
+            seed_locks_resolved, seed_lock_notices = self._translate_seed_locks(
+                seed_locks, _lock_id_map, anchor_seed_ids_resolved,
+                requested_seed_count=len(anchor_seed_tracks or []),
+            )
 
         # Read genre similarity configuration
         playlists_cfg = self.config.config.get('playlists', {})
@@ -895,7 +1009,7 @@ class PlaylistGenerator:
         # allowed_track_ids=None (unrestricted -- see create_playlist_for_artist
         # / _create_playlists_from_single_artists) once clustering has
         # resolved real piers, exactly the pool-starvation "amputated
-        # manifold" fix docs/POOL_STARVATION_RESEARCH_2026-07-12.md (M1)
+        # manifold" fix docs/archive/research/POOL_STARVATION_RESEARCH_2026-07-12.md (M1)
         # describes. Only an EXPLICIT EMPTY LIST (a caller that tried to
         # build a restriction and got nothing) is still the real failure
         # this guard exists to catch; None means "intentionally unrestricted."
@@ -1021,6 +1135,7 @@ class PlaylistGenerator:
             tag_anchor_track_ids=tag_anchor_track_ids,
             seed_artist_keys_override=seed_artist_keys_override,
             multi_artist_group_count=multi_artist_group_count,
+            seed_locks=seed_locks_resolved,
         )
 
         tracks: List[Dict[str, Any]] = []
@@ -1034,7 +1149,7 @@ class PlaylistGenerator:
         # Hard-invariant warnings from post-order validation (Pass 1).
         self._last_invariant_warnings = list(
             playlist_stats_only.get("invariant_warnings") or []
-        )
+        ) + seed_lock_notices
         pool_seed_sonic = (ds_stats.get("candidate_pool") or {}).get("seed_sonic_sim_track_ids") or {}
         if hasattr(self.library, "get_tracks_by_ids"):
             fetched = getattr(self.library, "get_tracks_by_ids")(ds_result.track_ids)  # type: ignore[attr-defined]
@@ -1073,7 +1188,9 @@ class PlaylistGenerator:
             "transition_gamma": playlist_stats_only.get("transition_gamma"),
             "transition_centered": bool(playlist_stats_only.get("transition_centered")),
             "transition_weights": playlist_stats_only.get("transition_weights"),
+            "transition_endpoint_calib": playlist_stats_only.get("transition_endpoint_calib"),
             "random_seed": random_seed,
+            "cohesion_mode": mode,
         }
         # Log candidate pool stats for diagnostics
         pool_stats = ds_stats.get("candidate_pool", {})
@@ -1210,6 +1327,23 @@ class PlaylistGenerator:
             after_tracks=after_tracks,
         )
 
+    def _freshness_enabled(self) -> bool:
+        """Is the personal listening-history ("Freshness") filter switched on?
+
+        `playlists.recently_played_filter.enabled` is the ONLY switch. The
+        lookback window and play-count threshold are stored settings that are
+        submitted on every request whether or not Freshness is ticked -- they
+        configure the filter, they never turn it on.
+        """
+        return bool(getattr(self.config, "recently_played_filter_enabled", False))
+
+    def _freshness_settings_label(self) -> str:
+        """The stored Freshness thresholds, for log lines."""
+        return "window=%sd plays>=%s" % (
+            getattr(self.config, "recently_played_lookback_days", "?"),
+            max(1, int(getattr(self.config, "recently_played_min_playcount", 0) or 0)),
+        )
+
     def _compute_excluded_from_scrobbles(
         self, candidates: List[Dict[str, Any]], scrobbles: List[Dict[str, Any]], lookback_days: int, seed_id: Optional[str]
     ) -> Set[str]:
@@ -1217,8 +1351,23 @@ class PlaylistGenerator:
         Return rating_keys to exclude based on scrobbles, preserving seed_id if present.
         Uses artist::title matching (ignoring mbid) for consistency between Last.fm and library.
 
+        This is the single chokepoint for personal Last.fm recency exclusions
+        (every mode -- artist, seeds, genre, history -- comes through here), so
+        the Freshness switch is enforced HERE and not left to each caller. Until
+        2026-12-14 the only guard was `lookback_days <= 0`; five of six callers
+        did not check the switch themselves, so a disabled Freshness filter still
+        excluded every track scrobbled inside the saved window (Bummer Camp run
+        284c768a: 1,412 tracks). The play-count threshold was ignored outright.
+
         Phase 3: Delegates to filtering.filter_by_scrobbles() and converts result to excluded IDs
         """
+        if not self._freshness_enabled():
+            logger.info(
+                "Freshness filter disabled: no personal listening-history exclusions applied "
+                "(stored %s kept, inactive)",
+                self._freshness_settings_label(),
+            )
+            return set()
         if not scrobbles or lookback_days <= 0:
             return set()
 
@@ -1237,6 +1386,7 @@ class PlaylistGenerator:
             exempt_tracks=exempt_tracks,
             sample_limit=0,  # Disable logging samples here
             stage="candidate_pool",
+            min_playcount=int(getattr(self.config, "recently_played_min_playcount", 0) or 0),
         )
 
         # Convert filtered tracks to excluded IDs (tracks that were removed)
@@ -1310,22 +1460,34 @@ class PlaylistGenerator:
             for tid in ordered_ids
             if tid in excluded_track_ids and tid not in exempt_pier_track_ids
         ]
+        radio_excluded = set(getattr(self, "radio_excluded_track_ids", None) or ())
+        radio_overlap = [
+            tid for tid in ordered_ids
+            if tid in radio_excluded and tid not in exempt_pier_track_ids
+        ]
         logger.info(
-            "stage=post_order_validation | recency_overlap=%d | final_size=%d | expected=%d",
+            "stage=post_order_validation | recency_overlap=%d | final_size=%d | expected=%d | "
+            "freshness=%s (%s) personal_recency_exclusions=%d | "
+            "radio_history_exclusions=%d radio_overlap=%d",
             len(overlap),
             len(ordered_ids),
             int(expected_length),
+            "enabled" if self._freshness_enabled() else "disabled",
+            self._freshness_settings_label(),
+            len(excluded_track_ids or ()),
+            len(radio_excluded),
+            len(radio_overlap),
         )
 
         errors: List[str] = []
         if expected_length > 0 and len(ordered_ids) != int(expected_length):
             # Exact-N length is no longer enforced — variable bridge length lets the
             # total land in a band (Dylan's call, 2026-06-27; retired alongside the
-            # builder assembly check and post_validation.py). Soft-warn instead of
-            # failing; the recency/title guards below still raise. Pathologically
+            # builder assembly check and post_validation.py). Record it at INFO;
+            # the recency/title guards below still raise. Pathologically
             # small pools are caught upstream by pool-size checks + the band bound.
-            logger.warning(
-                "post_order_validation: length_mismatch final=%d expected=%d (allowed: variable bridge length)",
+            logger.info(
+                "post_order_validation: length_in_band final=%d expected=%d (allowed: variable bridge length)",
                 len(ordered_ids), int(expected_length),
             )
 
@@ -1459,6 +1621,8 @@ class PlaylistGenerator:
             logger.warning("No listening history found")
             return []
 
+        history = self._radio_eligible_tracks(history)
+
         # We need exactly 'count' artists (one per playlist)
         artists_needed = count
 
@@ -1557,7 +1721,7 @@ class PlaylistGenerator:
         logger.info(f"Creating playlist for artist: {artist_name}")
 
         # Get all tracks by this artist from local library
-        all_library_tracks = self.library.get_all_tracks()
+        all_library_tracks = self._radio_eligible_tracks(self.library.get_all_tracks())
 
         # Filter to just this artist (normalized key match)
         artist_key = normalize_artist_key(artist_name)
@@ -1779,6 +1943,7 @@ class PlaylistGenerator:
         if anchor_seed_ids:
             fixed_anchor_ids = [str(tid) for tid in anchor_seed_ids if str(tid).strip()]
             if fixed_anchor_ids:
+                self._assert_radio_seeds(fixed_anchor_ids)
                 if track_title:
                     logger.info("Both track_title and anchor_seed_ids provided; using anchor_seed_ids.")
                 if track_titles:
@@ -2073,7 +2238,7 @@ class PlaylistGenerator:
 
         if style_cfg.enabled and artifact_path and (not artist_only) and (not track_title) and not fixed_seed_tracks:
             try:
-                bundle = load_artifact_bundle(artifact_path)
+                bundle = self._radio_eligible_anchor_bundle(artifact_path)
 
                 # Tag steering (artist mode): resolve the user's selected tags once per run.
                 _pb_cfg_dict = ds_cfg.get("pier_bridge", {}) or {}
@@ -2760,7 +2925,7 @@ class PlaylistGenerator:
                 # external pool, which used to be the bulk of this list)
                 # amputated the manifold corridor is supposed to scan in
                 # full -- exactly the M1 pattern
-                # docs/POOL_STARVATION_RESEARCH_2026-07-12.md diagnoses.
+                # docs/archive/research/POOL_STARVATION_RESEARCH_2026-07-12.md diagnoses.
                 # None = unrestricted; corridor's own eligible universe +
                 # genre-mode-keyed relevance mask + duration/title hygiene
                 # are the admission mechanism now. Piers still flow in via
@@ -3094,58 +3259,12 @@ class PlaylistGenerator:
         else:
             final_tracks = self._ensure_seed_tracks_present(seed_tracks, ds_tracks, track_count)
 
-        # Recompute edge scores for the final track order
+        # Reuse final DS edges/identities when the order is unchanged; refresh
+        # through the same canonical contract if content actually changed.
         if getattr(self, "_last_ds_report", None):
-            recomputed_edges = self._compute_edge_scores_from_artifact(
-                final_tracks,
-                self._last_ds_report.get("artifact_path"),
-                transition_floor=self._last_ds_report.get("transition_floor"),
-                transition_gamma=self._last_ds_report.get("transition_gamma"),
-                center_transitions=bool(self._last_ds_report.get("transition_centered")),
-                embedding_random_seed=self._last_ds_report.get("random_seed"),
-                verbose=verbose,
-                transition_weights=(
-                    ((self._last_ds_report.get("playlist_stats") or {}).get("playlist") or {}).get("transition_weights")
-                ),
+            finalize_playlist_report(
+                self._last_ds_report, final_tracks, edge_scorer=self._compute_edge_scores_from_artifact, verbose=verbose,
             )
-            self._last_ds_report["edge_scores"] = recomputed_edges
-            playlist_stats = self._last_ds_report.get("playlist_stats") or {}
-            playlist_stats_playlist = playlist_stats.get("playlist") or {}
-            playlist_stats_playlist["edge_scores"] = recomputed_edges
-            t_values = [
-                float(edge.get("T"))
-                for edge in recomputed_edges
-                if isinstance(edge, dict)
-                and isinstance(edge.get("T"), (int, float))
-                and edge.get("T") == edge.get("T")
-            ]
-            transition_floor = self._last_ds_report.get("transition_floor")
-            if transition_floor is None:
-                transition_floor = playlist_stats_playlist.get("transition_floor")
-            if t_values:
-                playlist_stats_playlist["min_transition"] = min(t_values)
-                playlist_stats_playlist["mean_transition"] = sum(t_values) / len(t_values)
-                if transition_floor is not None:
-                    playlist_stats_playlist["below_floor_count"] = sum(
-                        1 for value in t_values if value < float(transition_floor)
-                    )
-            artist_counts: Dict[str, int] = {}
-            for track in final_tracks:
-                artist = str(track.get("artist") or "Unknown")
-                artist_counts[artist] = artist_counts.get(artist, 0) + 1
-            playlist_stats_playlist["artist_counts"] = artist_counts
-            playlist_stats_playlist["distinct_artists"] = len(artist_counts)
-            playlist_stats_playlist["edge_metric_source"] = "final_emitted_playlist"
-            playlist_stats["playlist"] = playlist_stats_playlist
-            self._last_ds_report["playlist_stats"] = playlist_stats
-            metrics = self._last_ds_report.get("metrics") or {}
-            metrics["below_floor"] = playlist_stats_playlist.get("below_floor_count")
-            metrics["min_transition"] = playlist_stats_playlist.get("min_transition")
-            metrics["mean_transition"] = playlist_stats_playlist.get("mean_transition")
-            metrics["artist_counts"] = artist_counts
-            metrics["distinct_artists"] = len(artist_counts)
-            metrics["edge_metric_source"] = "final_emitted_playlist"
-            self._last_ds_report["metrics"] = metrics
             if os.environ.get("PLAYLIST_DIAG_RECENCY"):
                 logger.info("Recency diag: post-order filtering disabled; no edge diff computed.")
         title = f"Auto: {artist_name}"
@@ -3178,6 +3297,7 @@ class PlaylistGenerator:
                 tracks=final_tracks,
                 transition_floor=float(self._last_ds_report.get("transition_floor") or 0.20),
                 beam_components=_beam_comps or None,
+                artifact_path=self._last_ds_report.get("artifact_path"),
             )
             _emit_edge_audit(
                 _audit_rows,
@@ -3209,6 +3329,46 @@ class PlaylistGenerator:
         }.get(cohesion_mode or "dynamic", 0.35)
         return float(gp_cfg.get(key, default))
 
+    def _eligible_character_tracks(self, shortlist, db_path, ds_cfg):
+        """Apply hard library and recency exclusions before choosing automatic anchors."""
+        from src.playlist.live_albums import compute_live_ban, get_active_registry
+
+        track_ids = shortlist.track_ids
+        tracks = [
+            track for start in range(0, len(track_ids), 900)
+            for track in self.library.get_tracks_by_ids(list(track_ids[start:start + 900]))
+        ]
+        tracks = self._filter_title_excluded_tracks(tracks, context="genre_character_candidates")
+        if (ds_cfg.get("candidate_pool") or {}).get("exclude_live_albums", True):
+            banned = compute_live_ban(db_path, get_active_registry()).banned_track_ids
+            tracks = [track for track in tracks if str(track["rating_key"]) not in banned]
+        if self.lastfm and self.config.recently_played_filter_enabled:
+            try:
+                scrobbles = self._get_lastfm_scrobbles_raw(use_cache=True)
+            except Exception as exc:
+                logger.warning("Last.FM scrobble fetch failed; skipping genre recency filter (%s)", exc)
+            else:
+                excluded = self._compute_excluded_from_scrobbles(
+                    tracks, scrobbles, self.config.recently_played_lookback_days, seed_id=None,
+                )
+                tracks = [track for track in tracks if str(track["rating_key"]) not in excluded]
+        return tracks
+
+    def _finish_genre_playlist(self, resolution, tracks, *, dynamic, verbose):
+        logger.info("Generated %d tracks for genre '%s'", len(tracks), resolution.name)
+        self._print_playlist_report(tracks, artist_name=None, dynamic=dynamic, verbose_edges=verbose)
+        title = f"Auto: {resolution.name.title()}"
+        return {
+            "title": title,
+            "name": title,
+            "artists": tuple(set(t.get("artist") for t in tracks if t.get("artist"))),
+            "genres": [resolution.name],
+            "tracks": tracks,
+            "track_ids": [str(t.get("rating_key") or t.get("track_id") or "") for t in tracks],
+            "ds_report": self._last_ds_report,
+            **self._invariant_result_fields(),
+        }
+
     def create_playlist_for_genre(
         self,
         genre_name: Optional[str] = None,
@@ -3222,16 +3382,13 @@ class PlaylistGenerator:
         mode: Optional[str] = None,
         random_seed: Optional[int] = None,
         seed_epoch: int = 0,
+        genre_strategy: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create a single playlist for a specific genre without requiring listening history.
 
-        Resolves the genre against the authority (release_effective_genres via
-        src/genre/authority.py), builds a similarity-thresholded bridge pool with
-        relaxation, clusters the genre's exact members across artists in sonic
-        space, and selects one pier per cluster with a composite seed score
-        (prominence/canonicity/centrality/typicality/investment) plus artist
-        diversity. See spec 2026-07-24-genre-mode-design.md.
+        Selects for the requested genre's sonic character by default. The
+        related-genre strategy uses the taxonomy-similarity pool.
 
         Args:
             genre_name: Name of the genre to create playlist for
@@ -3242,12 +3399,15 @@ class PlaylistGenerator:
             cohesion_mode_override: Override cohesion mode (strict/narrow/dynamic/discover)
             seed_epoch: Rotates each cluster's ranked pier candidates ("give me
                 another one") while staying reproducible per (genre, epoch).
+            genre_strategy: Optional per-request override, "character" or "related".
 
         Returns:
             Playlist dictionary with tracks and metadata, or None if unable to create
         """
         import re
         import sqlite3
+        from contextlib import closing
+        from pathlib import Path
 
         from src.analyze.popularity_runner import artist_prominence, popularity_cache_db_path
         from src.playlist import genre_mode
@@ -3281,9 +3441,22 @@ class PlaylistGenerator:
         gp_cfg = self.config.get("playlists", "genre_playlist", default={}) or {}
         ds_cfg = self.config.get('playlists', 'ds_pipeline', default={}) or {}
         db_path = resolve_database_path(self.config)
+        strategy = genre_strategy or gp_cfg.get("strategy", "character")
+        if strategy not in ("character", "related"):
+            raise ValueError("playlists.genre_playlist.strategy must be 'character' or 'related'.")
+        if track_count < 1:
+            raise ValueError("A genre playlist needs a positive track count.")
+        self._last_ds_report = None
+        self._last_invariant_warnings = []
+        min_duration = int(self.config.get(
+            "playlists", "min_track_duration_seconds", default=DEFAULT_MIN_TRACK_DURATION_SECONDS,
+        ))
+        max_duration = int(self.config.get("playlists", "max_track_duration_seconds", default=720))
+        threshold_used = None
+        _sims = {}
 
-        # --- Resolution + bridge-pool relaxation (spec §3.1, §3.5) ---
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        # Resolve the published family before any audio scoring.
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
         try:
             resolution = genre_mode.resolve_genre_query(conn, genre_name)
             if resolution is None:
@@ -3310,21 +3483,25 @@ class PlaylistGenerator:
             )
 
             seed_member_ids = genre_mode.seed_member_track_ids(conn, family_ids)
-            if len(seed_member_ids) < 4:
+            if self.radio_excluded_track_ids:
+                seed_member_ids = seed_member_ids - self.radio_excluded_track_ids
+            if not seed_member_ids or (strategy == "related" and len(seed_member_ids) < 4):
                 logger.warning(
-                    "Genre '%s' has only %d published tracks; need at least 4.",
-                    resolution.name, len(seed_member_ids),
+                    "Genre '%s' has only %d published tracks for strategy=%s.",
+                    resolution.name, len(seed_member_ids), strategy,
                 )
                 return None
 
-            steering = get_taxonomy_steering()
-            threshold = self._genre_pool_threshold(gp_cfg, cohesion_mode_effective)
-            pool_ids, _sims, threshold_used = genre_mode.resolve_pool_with_relaxation(
-                conn, steering, family_ids, resolution.name,
-                start_threshold=threshold,
-                steps=gp_cfg.get("relaxation_steps", [0.35, 0.20, 0.10]),
-                min_tracks=max(int(track_count) * 8, 200),
-            )
+            pool_ids = seed_member_ids
+            if strategy == "related":
+                pool_ids, _sims, threshold_used = genre_mode.resolve_pool_with_relaxation(
+                    conn, get_taxonomy_steering(), family_ids, resolution.name,
+                    start_threshold=self._genre_pool_threshold(gp_cfg, cohesion_mode_effective),
+                    steps=gp_cfg.get("relaxation_steps", [0.35, 0.20, 0.10]),
+                    min_tracks=max(int(track_count) * 8, 200),
+                )
+                if self.radio_excluded_track_ids:
+                    pool_ids = pool_ids - self.radio_excluded_track_ids
         finally:
             conn.close()
 
@@ -3336,7 +3513,70 @@ class PlaylistGenerator:
                 "requires the sonic artifact to cluster and score seeds."
             )
         bundle = load_artifact_bundle(artifact_path)
-        index_by_track_id = {str(t): i for i, t in enumerate(bundle.track_ids)}
+        shortlist = None
+        character_tracks = []
+        if strategy == "character":
+            from src.playlist.genre_character import CharacterSettings, load_character_profile
+            from src.playlist.genre_character_order import order_short_genre
+
+            settings = CharacterSettings.from_config(gp_cfg.get("character") or {})
+            profile = load_character_profile(
+                db_path, artifact_path, self.config.get("artifacts", "sonic_variant_override", default=None),
+                family_ids, resolution.name, min_seconds=max(47, min_duration), max_seconds=max_duration,
+            )
+            shortlist = profile.shortlist(track_count, settings, excluded_track_ids=self.radio_excluded_track_ids)
+            character_tracks = self._eligible_character_tracks(shortlist, db_path, ds_cfg)
+            pool_ids = {str(t["rating_key"]) for t in character_tracks}
+            seed_member_ids = pool_ids.intersection(shortlist.anchors(track_count))
+            scope = shortlist.diagnostics(pool_ids)
+            logger.info(
+                "stage=genre_character | genre=%s refs=%d ref_artists=%d held_out_auc=%s"
+                " pool=%d tagged=%d established_artist=%d discovery=%d fallback=%s",
+                resolution.genre_id, profile.reference_tracks, profile.reference_artists, profile.validation_auc,
+                len(pool_ids), scope["tagged"], scope["established_artist"], scope["discovery"], profile.fallback_reason,
+            )
+            if not pool_ids:
+                logger.warning("Genre '%s' has no playable character candidates after filters.", resolution.name)
+                return None
+
+        def finish_character(tracks, *, short=False):
+            if shortlist is not None:
+                report = self._last_ds_report or {}
+                stats = report.setdefault("playlist_stats", {}).setdefault("playlist", {})
+                selected = shortlist.diagnostics(str(t["rating_key"]) for t in tracks)
+                stats["genre_character"] = {
+                    **selected, "short_playlist": short and len(tracks) < track_count, "requested": track_count,
+                    "published_only": profile.fallback_reason is not None,
+                }
+                report["replacement_track_ids"] = [str(t["rating_key"]) for t in character_tracks]
+                logger.info("stage=genre_character | genre=%s emitted=%d coverage=%s short=%s",
+                            resolution.genre_id, len(tracks), selected, short)
+                self._last_ds_report = report
+            return self._finish_genre_playlist(resolution, tracks, dynamic=dynamic, verbose=verbose)
+
+        def short_character():
+            if shortlist is None:
+                return None
+            overrides = build_ds_overrides(ds_cfg)
+            tracks, report = order_short_genre(
+                bundle=bundle, candidates=character_tracks, target=min(settings.short_length, track_count),
+                requested=track_count, artifact_path=artifact_path, db_path=db_path,
+                cohesion_mode=cohesion_mode_effective,
+                pace_mode=str(playlists_cfg.get("pace_mode") or "dynamic"), overrides=overrides,
+                seed_epoch=int(seed_epoch or 0),
+            )
+            if not tracks:
+                return None
+            self._last_ds_report = report
+            self._last_invariant_warnings = []
+            return finish_character(tracks, short=True)
+
+        if shortlist is not None:
+            thin = len(pool_ids) < track_count * 3 and scope["distinct_artists"] < track_count
+            if thin or track_count < 3:
+                return short_character()
+
+        index_by_track_id = bundle.track_id_to_index
         member_indices = [
             index_by_track_id[t] for t in seed_member_ids if t in index_by_track_id
         ]
@@ -3344,10 +3584,8 @@ class PlaylistGenerator:
         # seeds-mode seed, which keeps its duration exemption), so they must obey
         # the same duration window the bridge pool enforces below — otherwise an
         # outlier like a 77:42 DJ mix can seat as an anchor pier.
-        _min_dur = int(self.config.get(
-            "playlists", "min_track_duration_seconds", default=DEFAULT_MIN_TRACK_DURATION_SECONDS
-        ))
-        _max_dur = int(self.config.get("playlists", "max_track_duration_seconds", default=720))
+        _min_dur = min_duration
+        _max_dur = max_duration
         member_indices, _dur_removed = genre_mode.filter_member_indices_by_duration(
             member_indices, bundle.durations_ms,
             min_seconds=_min_dur, max_seconds=_max_dur,
@@ -3363,7 +3601,7 @@ class PlaylistGenerator:
                 "Genre '%s': only %d of %d published tracks are in the artifact; "
                 "cannot seed.", resolution.name, len(member_indices), len(seed_member_ids),
             )
-            return None
+            return short_character()
 
         # --- Cluster the genre's exact members across artists (spec §3.2) ---
         style_cfg_raw = ds_cfg.get("artist_style", {}) or {}
@@ -3519,7 +3757,7 @@ class PlaylistGenerator:
                 "Genre '%s': only %d eligible piers after clustering + veto.",
                 resolution.name, len(pier_indices),
             )
-            return None
+            return short_character()
 
         pier_track_ids = [str(bundle.track_ids[i]) for i in pier_indices]
         seed_tracks = self.library.get_tracks_by_ids(pier_track_ids)
@@ -3528,7 +3766,7 @@ class PlaylistGenerator:
                 "Genre '%s': only %d/%d piers resolved in the library after id lookup.",
                 resolution.name, len(seed_tracks), len(pier_track_ids),
             )
-            return None
+            return short_character()
         for t in seed_tracks:
             t['play_count'] = 0
 
@@ -3575,104 +3813,120 @@ class PlaylistGenerator:
             _pier_conn.close()
 
         # --- DS candidate pool: the relaxed bridge pool, duration/title-filtered ---
-        pool_track_dicts = self.library.get_tracks_by_ids(list(pool_ids))
-        pool_track_dicts = [
-            t for t in pool_track_dicts if is_valid_duration(t, min_seconds=47, max_seconds=720)
-        ]
-        pool_track_dicts = self._filter_title_excluded_tracks(
-            pool_track_dicts,
-            context="genre_pool_candidates",
-        )
-
-        scrobbles: List[Dict[str, Any]] = []
-        if self.lastfm:
-            try:
-                scrobbles = self._get_lastfm_scrobbles_raw(use_cache=True)
-            except Exception as exc:
-                logger.warning("Last.FM scrobble fetch failed; skipping scrobble recency filter (%s)", exc, exc_info=True)
-
         excluded_ids: Set[str] = set()
-        if scrobbles:
-            excluded_ids = self._compute_excluded_from_scrobbles(
-                pool_track_dicts,
-                scrobbles,
-                lookback_days=self.config.recently_played_lookback_days,
-                seed_id=seed_tracks[0].get('rating_key') if seed_tracks else None,
+        pool_track_dicts = character_tracks
+        if shortlist is None:
+            pool_track_dicts = self.library.get_tracks_by_ids(list(pool_ids))
+            pool_track_dicts = self._filter_title_excluded_tracks(
+                [t for t in pool_track_dicts if is_valid_duration(t, min_seconds=47, max_seconds=720)],
+                context="genre_pool_candidates",
             )
-            logger.info(
-                "stage=candidate_pool | Last.fm recency exclusions: before=%d after=%d excluded=%d",
-                len(pool_track_dicts), len(pool_track_dicts) - len(excluded_ids), len(excluded_ids),
-            )
+            scrobbles: List[Dict[str, Any]] = []
+            if self.lastfm:
+                try:
+                    scrobbles = self._get_lastfm_scrobbles_raw(use_cache=True)
+                except Exception as exc:
+                    logger.warning("Last.FM scrobble fetch failed; skipping scrobble recency filter (%s)", exc)
+            if scrobbles:
+                excluded_ids = self._compute_excluded_from_scrobbles(
+                    pool_track_dicts, scrobbles, lookback_days=self.config.recently_played_lookback_days,
+                    seed_id=seed_tracks[0].get("rating_key"),
+                )
+                logger.info(
+                    "stage=candidate_pool | Last.fm recency exclusions: before=%d after=%d excluded=%d",
+                    len(pool_track_dicts), len(pool_track_dicts) - len(excluded_ids), len(excluded_ids),
+                )
 
         allowed_track_ids = [
             t.get("rating_key") for t in pool_track_dicts
             if t.get("rating_key") and str(t.get("rating_key")) not in excluded_ids
         ]
+        if not allowed_track_ids:
+            logger.warning("Genre '%s' has no eligible bridge tracks after filtering.", resolution.name)
+            return None
 
-        # Pool composition: which genres actually filled the pool. Without this the
-        # log cannot distinguish "the taxonomy pulled in the wrong neighbours" from
-        # "the target genre itself is contaminated" (spec §4.4).
-        try:
-            _bd_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        if shortlist is None:
             try:
-                _breakdown = genre_mode.pool_genre_breakdown(_bd_conn, set(_sims))
-            finally:
-                _bd_conn.close()
-            # Core = the whole is_a FAMILY, not the queried id alone. The veto fix
-            # bites in proportion to the core's share of its own pool (reggae 35% ->
-            # fixed, soul 5% -> unchanged), so counting only the exact id would
-            # under-report the core for every umbrella genre and make that ratio
-            # unreadable — which is the one number this line exists to show.
-            _direct = sum(n for g, n in _breakdown if g in family_ids)
-            logger.info(
-                "stage=genre_pool | target=%s threshold=%.3f pool_tracks=%d | "
-                "direct_core=%d (family of %d) neighbour_contrib=%d | top_genres=%s",
-                resolution.genre_id, threshold_used, len(pool_ids),
-                _direct, len(family_ids),
-                sum(n for g, n in _breakdown if g not in family_ids),
-                [f"{g}:{n}" for g, n in _breakdown[:10]],
-            )
-        except Exception as exc:  # diagnostics must never break generation
-            logger.debug("genre pool breakdown unavailable: %s", exc)
-
-        logger.info(
-            "DS scope: genre (threshold=%.3f allowed_ids=%d)", threshold_used, len(allowed_track_ids)
-        )
+                with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+                    breakdown = genre_mode.pool_genre_breakdown(reader, set(_sims))
+                logger.info(
+                    "stage=genre_pool | target=%s threshold=%.3f pool_tracks=%d | "
+                    "direct_core=%d (family of %d) neighbour_contrib=%d | top_genres=%s",
+                    resolution.genre_id, threshold_used, len(pool_ids),
+                    sum(n for g, n in breakdown if g in family_ids), len(family_ids),
+                    sum(n for g, n in breakdown if g not in family_ids),
+                    [f"{g}:{n}" for g, n in breakdown[:10]],
+                )
+            except Exception as exc:  # diagnostics must never break generation
+                logger.debug("genre pool breakdown unavailable: %s", exc)
+        logger.info("DS scope: genre (strategy=%s allowed_ids=%d)", strategy, len(allowed_track_ids))
 
         # cohesion_mode_effective was already resolved near the top of this method
         # (before the pool threshold was computed) so the pool and the beam agree.
         logger.info(f"Running pipeline with mode={cohesion_mode_effective}")
 
-        style_seed_track_id = seed_tracks[0].get('rating_key') if seed_tracks else None
-        anchor_seed_ids = [s.get('rating_key') for s in seed_tracks if s.get('rating_key')]
-
-        # Call DS pipeline
-        # Note: Pier-bridge may drop 1-2 tracks for cross-segment gap enforcement (quality control)
-        # Accept results within tolerance rather than requiring exact match
-        ds_tracks = None
-
-        try:
-            ds_tracks = self._maybe_generate_ds_playlist(
-                seed_track_id=style_seed_track_id,
-                target_length=track_count,
+        def run_bridge(anchors, target, *, attempt=0):
+            ids = [str(track["rating_key"]) for track in anchors]
+            return self._maybe_generate_ds_playlist(
+                seed_track_id=ids[0],
+                target_length=target,
                 mode_override=cohesion_mode_effective,
                 allowed_track_ids=allowed_track_ids,
                 excluded_track_ids=excluded_ids,
-                anchor_seed_tracks=seed_tracks,  # Pass full seed track info
-                anchor_seed_ids=anchor_seed_ids,
-                artist_style_enabled=False,  # No artist clustering inside the DS call itself
-                artist_playlist=False,  # Genre mode, not artist mode
+                anchor_seed_tracks=anchors,
+                anchor_seed_ids=ids,
+                artist_style_enabled=False,
+                artist_playlist=False,
                 pool_source="genre_mode",
                 dry_run=bool(dry_run),
                 audit_context_extra={
                     "genre": resolution.genre_id,
                     "seed_mode": "genre",
+                    "genre_strategy": strategy,
                     "threshold": threshold_used,
+                    "anchor_attempt": attempt,
+                    "adjusted_target": target != track_count,
                 },
                 internal_connector_ids=None,
                 internal_connector_max_per_segment=0,
                 internal_connector_priority=False,
             )
+
+        if shortlist is not None:
+            # A bridge can breach spacing even with a deep pool. Try two
+            # other sets of automatic anchors before falling back to a short set.
+            by_id = {str(t["rating_key"]): t for t in character_tracks}
+            tried = set()
+            for attempt in range(3):
+                anchors = seed_tracks
+                if attempt:
+                    indices = genre_mode.select_piers_from_clusters(
+                        candidate_lists, scores, artist_key_by_index,
+                        min_cluster_size=1, bridgeable=None, epoch=int(seed_epoch or 0) + attempt,
+                    )
+                    indices = self._filter_title_excluded_bundle_indices(
+                        bundle, indices, context="genre_pier_retry",
+                    )
+                    anchors = [dict(by_id[str(bundle.track_ids[i])], play_count=0) for i in indices]
+                anchor_ids = tuple(str(t["rating_key"]) for t in anchors)
+                if len(anchor_ids) < 2 or anchor_ids in tried:
+                    continue
+                tried.add(anchor_ids)
+                try:
+                    tracks = run_bridge(anchors, track_count, attempt=attempt)
+                except ValueError as exc:
+                    if "length_mismatch" not in str(exc):
+                        raise
+                    logger.info("stage=genre_character | bridge attempt=%d length failure: %s", attempt, exc)
+                    continue
+                if tracks and not self._last_invariant_warnings:
+                    return finish_character(tracks)
+                logger.info("stage=genre_character | bridge attempt=%d warnings=%s",
+                            attempt, self._last_invariant_warnings)
+            return short_character()
+
+        try:
+            ds_tracks = run_bridge(seed_tracks, track_count)
         except ValueError as e:
             error_msg = str(e)
             if "length_mismatch" in error_msg and "final=" in error_msg:
@@ -3697,28 +3951,7 @@ class PlaylistGenerator:
                             f"Genre mode: Pier-bridge produced {actual_length} tracks (target {track_count}), "
                             f"accepting result (within tolerance)"
                         )
-                        ds_tracks = self._maybe_generate_ds_playlist(
-                            seed_track_id=style_seed_track_id,
-                            target_length=actual_length,  # Use actual achievable length
-                            mode_override=cohesion_mode_effective,
-                            allowed_track_ids=allowed_track_ids,
-                            excluded_track_ids=excluded_ids,
-                            anchor_seed_tracks=seed_tracks,
-                            anchor_seed_ids=anchor_seed_ids,
-                            artist_style_enabled=False,
-                            artist_playlist=False,
-                            pool_source="genre_mode",
-                            dry_run=bool(dry_run),
-                            audit_context_extra={
-                                "genre": resolution.genre_id,
-                                "seed_mode": "genre",
-                                "threshold": threshold_used,
-                                "adjusted_target": True,
-                            },
-                            internal_connector_ids=None,
-                            internal_connector_max_per_segment=0,
-                            internal_connector_priority=False,
-                        )
+                        ds_tracks = run_bridge(seed_tracks, actual_length)
                     else:
                         logger.error(
                             f"Genre '{resolution.name}': Pier-bridge produced {actual_length} tracks "
@@ -3734,25 +3967,7 @@ class PlaylistGenerator:
         if not ds_tracks:
             logger.warning(f"DS pipeline returned no tracks for genre '{resolution.name}'")
             return None
-
-        final_tracks = ds_tracks
-
-        logger.info(f"Generated {len(final_tracks)} tracks for genre '{resolution.name}'")
-
-        # Print summary
-        title = f"Auto: {resolution.name.title()}"
-        self._print_playlist_report(final_tracks, artist_name=None, dynamic=dynamic, verbose_edges=verbose)
-
-        return {
-            'title': title,
-            'name': title,
-            'artists': tuple(set(t.get('artist') for t in final_tracks if t.get('artist'))),
-            'genres': [resolution.name],
-            'tracks': final_tracks,
-            'track_ids': [str(t.get('rating_key') or t.get('track_id') or '') for t in final_tracks],
-            'ds_report': getattr(self, "_last_ds_report", None),
-            **self._invariant_result_fields(),
-        }
+        return self._finish_genre_playlist(resolution, ds_tracks, dynamic=dynamic, verbose=verbose)
 
     def _generate_playlist_title(self, artist1: str, artist2: str, genres: List[str]) -> str:
         """
@@ -3978,7 +4193,7 @@ class PlaylistGenerator:
             )
             if style_cfg.enabled and artifact_path:
                 try:
-                    bundle = load_artifact_bundle(artifact_path)
+                    bundle = self._radio_eligible_anchor_bundle(artifact_path)
 
                     # Calculate medoid_top_k based on presence setting (max_artist_fraction)
                     max_artist_fraction = ds_cfg.get("candidate_pool", {}).get("max_artist_fraction", 0.125)
@@ -4225,9 +4440,12 @@ class PlaylistGenerator:
         cohesion_mode_override: Optional[str] = None,
         seed_track_ids: Optional[List[str]] = None,
         popularity_mode: str = "off",
+        seed_positions: Optional[Dict[str, int]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create a playlist from explicit seed tracks without requiring an artist name.
+        ``seed_positions`` ({seed track id: position in the final seed order}, 0 first,
+        -1 last) pins those seeds; the rest float to the best order.
         Seed tracks should be provided in "Title - Artist" format (autocomplete default).
         If seed_track_ids are provided, they will be used for exact track matching.
         """
@@ -4326,6 +4544,8 @@ class PlaylistGenerator:
         if not resolved_seeds:
             raise ValueError("No valid seed tracks resolved from selection.")
 
+        self._assert_radio_seeds(t.get("rating_key") for t in resolved_seeds)
+
         seed_titles = [t.get("title") for t in resolved_seeds]
         logger.info("Seeds (%d): %s", len(resolved_seeds), ", ".join(seed_titles))
 
@@ -4369,6 +4589,7 @@ class PlaylistGenerator:
                 excluded_track_ids=excluded_ids or None,
                 artist_playlist=False,
                 pool_source="seeded",
+                seed_locks=seed_positions,
             )
         except ValueError as e:
             error_msg = str(e)
@@ -4396,6 +4617,7 @@ class PlaylistGenerator:
                         excluded_track_ids=excluded_ids or None,
                         artist_playlist=False,
                         pool_source="seeded",
+                        seed_locks=seed_positions,
                     )
                     logger.info("✓ Fallback 1 succeeded (pier artists allowed, min_gap=3)")
                     try:
@@ -4422,6 +4644,7 @@ class PlaylistGenerator:
                                 excluded_track_ids=excluded_ids or None,
                                 artist_playlist=False,
                                 pool_source="seeded",
+                                seed_locks=seed_positions,
                             )
                             logger.info("✓ Fallback 2 succeeded (pier artists allowed, min_gap=0)")
                         except ValueError as e3:
@@ -4441,6 +4664,7 @@ class PlaylistGenerator:
                                 excluded_track_ids=excluded_ids or None,
                                 artist_playlist=False,
                                 pool_source="seeded",
+                                seed_locks=seed_positions,
                             )
                             logger.info("✓ Fallback 3 succeeded (20 tracks, pier artists allowed, min_gap=0)")
                         except ValueError as e4:
@@ -4460,6 +4684,7 @@ class PlaylistGenerator:
                                 excluded_track_ids=None,  # Disable recency exclusions
                                 artist_playlist=False,
                                 pool_source="seeded",
+                                seed_locks=seed_positions,
                             )
                             logger.info("✓ Fallback 4 succeeded (no recency filter, 20 tracks, pier artists allowed, min_gap=0)")
                         except ValueError as e5:
@@ -4524,7 +4749,7 @@ class PlaylistGenerator:
             )
 
         title = "Auto: Seeded"
-        self._print_playlist_report(final_tracks, artist_name="Seeded", dynamic=dynamic)
+        self._print_playlist_report(final_tracks, artist_name=None, dynamic=dynamic)
 
         _swap_log = (
             (self._last_ds_report.get("playlist_stats") or {})
@@ -4550,6 +4775,7 @@ class PlaylistGenerator:
                 tracks=final_tracks,
                 transition_floor=float(self._last_ds_report.get("transition_floor") or 0.20),
                 beam_components=_beam_comps or None,
+                artifact_path=self._last_ds_report.get("artifact_path"),
             )
             _emit_edge_audit(
                 _audit_rows,
@@ -4798,8 +5024,20 @@ class PlaylistGenerator:
         return aggregated
 
     def _get_lastfm_scrobbles_raw(self, use_cache: bool = True) -> List[Dict[str, Any]]:
-        """Get raw Last.FM scrobbles without library matching (for recency exclusion only)."""
+        """Get raw Last.FM scrobbles without library matching (for recency exclusion only).
+
+        Returns nothing -- and makes no network call -- while the Freshness
+        filter is disabled: these scrobbles have no other consumer, and a
+        disabled filter must not reach Last.fm at all.
+        """
         if not self.lastfm:
+            return []
+        if not self._freshness_enabled():
+            logger.info(
+                "Freshness filter disabled: skipping Last.fm scrobble fetch; no personal "
+                "listening-history exclusions will be applied (stored %s kept, inactive)",
+                self._freshness_settings_label(),
+            )
             return []
         history_days = self.config.lastfm_history_days
         scrobbles = self.lastfm.get_recent_tracks(days=history_days, use_cache=use_cache)
@@ -4927,8 +5165,6 @@ class PlaylistGenerator:
             dynamic=dynamic,
             verbose_edges=verbose_edges,
             last_ds_report=getattr(self, "_last_ds_report", None),
-            last_scope=getattr(self, "_last_scope", None),
-            last_cohesion_mode=getattr(self, "_last_cohesion_mode", None),
             seed_artist_names=seed_artist_names,
             artist_identity_cfg=artist_identity_cfg,
         )

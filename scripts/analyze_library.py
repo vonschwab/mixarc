@@ -69,6 +69,12 @@ ENRICHMENT_DB_PATH = ROOT_DIR / "data" / "ai_genre_enrichment.db"
 # worker via request_models. `enrich` stays runnable via `--stages enrich` but is
 # not in the default run (the Sonnet `adjudicate`+`apply` path replaced it).
 STAGE_ORDER_DEFAULT = list(ANALYZE_LIBRARY_STAGE_ORDER)
+# Every runnable stage in dependency order: the default stages plus the two
+# opt-in ones (`mbid` after scan, `enrich` after apply). `--stages` is sorted to
+# this order whatever order it was typed in.
+STAGE_RUN_ORDER = list(STAGE_ORDER_DEFAULT)
+STAGE_RUN_ORDER.insert(STAGE_RUN_ORDER.index("scan") + 1, "mbid")
+STAGE_RUN_ORDER.insert(STAGE_RUN_ORDER.index("apply") + 1, "enrich")
 
 # Substrings that identify a TRANSIENT Claude failure (rate limit / usage window).
 # These are resumable: the cache already persists whatever was adjudicated before
@@ -275,6 +281,11 @@ def set_last_fingerprint(conn: sqlite3.Connection, stage: str, fingerprint: str)
         """,
         (stage, fingerprint, now),
     )
+    conn.commit()
+
+
+def clear_last_fingerprint(conn: sqlite3.Connection, stage: str) -> None:
+    conn.execute("DELETE FROM analyze_state WHERE stage_name=?", (stage,))
     conn.commit()
 
 
@@ -746,6 +757,14 @@ def _extract_processed_and_errors(stage: str, result: Any) -> Tuple[Optional[int
     errors = 0
     top_err = None
     if isinstance(result, dict):
+        if stage == "muq":
+            endpoints = result.get("endpoints") or {}
+            errors = int(result.get("failed", 0)) + int(endpoints.get("failed", 0))
+            return int(result.get("pending", 0)) + int(endpoints.get("scanned", 0)), errors, "audio_errors" if errors else None
+        if stage == "energy":
+            # total describes the persisted sidecar, including earlier scans.
+            errors = int(result.get("error") or 0)
+            return result.get("processed"), errors, "sidecar_track_errors" if errors else None
         for key in ("total", "scan_total", "pending", "hits", "updated"):
             if result.get(key) is not None:
                 try:
@@ -1055,21 +1074,26 @@ def stage_genres(ctx: Dict) -> Dict:
         }
 
     updater = NormalizedGenreUpdater(config_path=ctx["config_path"], db_path=db_path)
-    updater.update_artist_genres(
+    pass_kwargs = dict(
         limit=limit,
         progress=getattr(args, "progress", True),
         progress_interval=getattr(args, "progress_interval", 15.0),
         progress_every=getattr(args, "progress_every", 500),
         verbose_each=bool(getattr(args, "verbose", False)),
+        cancellation_check=ctx.get("cancellation_check"),
     )
-    updater.update_album_genres(
-        limit=limit,
-        progress=getattr(args, "progress", True),
-        progress_interval=getattr(args, "progress_interval", 15.0),
-        progress_every=getattr(args, "progress_every", 500),
-        verbose_each=bool(getattr(args, "verbose", False)),
-    )
-    updater.close()
+    try:
+        artist_stats = updater.update_artist_genres(**pass_kwargs)
+        if artist_stats.get("aborted"):
+            logger.warning("Skipping the album genre pass: MusicBrainz is unavailable.")
+            album_stats = {"total": 0, "failed": 0, "rejected": 0, "aborted": True}
+        else:
+            album_stats = updater.update_album_genres(**pass_kwargs)
+    finally:
+        updater.close()
+    request_failures = artist_stats["failed"] + album_stats["failed"]
+    # A request MusicBrainz refused outright (HTTP 400) cannot succeed on a retry.
+    retryable_failures = request_failures - artist_stats.get("rejected", 0) - album_stats.get("rejected", 0)
 
     cur = conn.cursor()
     cur.execute(
@@ -1127,6 +1151,10 @@ def stage_genres(ctx: Dict) -> Dict:
         "added_artist_genres": max(0, artist_genres_after - artist_genres_before),
         "added_album_genres": max(0, album_genres_after - album_genres_before),
         "skipped": False,
+        "errors": request_failures,
+        # Failed lookups were not recorded as "no genres"; leave the stage unrecorded so the
+        # next run tries them again instead of skipping on an unchanged fingerprint.
+        "retry_next_run": retryable_failures > 0,
     }
 
 
@@ -1895,30 +1923,14 @@ def stage_apply(ctx: Dict) -> Dict:
             "pruned_orphan_adjudications": pruned, "total": summary.materialized}
 
 
-def _release_effective_genres_exists(db_path: str) -> bool:
-    """True if metadata.db already has the published release_effective_genres table."""
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='release_effective_genres'"
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return False
-
-
 def stage_publish(ctx: Dict) -> Dict:
     """Publish authoritative genres into metadata.db (release_effective_genres).
 
-    First publish (table absent) takes a timestamped metadata.db backup; later
-    runs write directly (publish is atomic + idempotent and scoped to derived
-    genre tables — it never touches tracks/sonic/track_genres). Dry-run rolls back.
+    The run-level pre-write backup (see `_backup_before_first_write`) has already
+    been taken before this stage runs. Publish is atomic + idempotent and scoped
+    to derived genre tables — it never touches tracks/sonic/track_genres.
+    Dry-run rolls back.
     """
-    import shutil
     from src.genre.genre_publish import publish as publish_genres
     from scripts.validate_published_genres import validate as validate_published
 
@@ -1930,14 +1942,6 @@ def stage_publish(ctx: Dict) -> Dict:
         return {"skipped": True, "reason": "no_sidecar"}
 
     dry_run = bool(getattr(args, "dry_run", False))
-    backed_up = False
-    if not dry_run and not _release_effective_genres_exists(db_path):
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        backup_path = f"{db_path}.bak.{ts}"
-        shutil.copy2(db_path, backup_path)
-        backed_up = True
-        logger.info("First publish — backed up metadata.db to %s", backup_path)
-
     stats = publish_genres(db_path, sidecar, dry_run=dry_run)
     stats_dict = stats.as_dict()
 
@@ -1949,9 +1953,9 @@ def stage_publish(ctx: Dict) -> Dict:
             logger.warning("publish stage: validation reported problems (rc=%d)", rc)
 
     logger.info(
-        "publish stage: graph_albums=%d legacy_albums=%d total=%d backed_up=%s dry_run=%s",
+        "publish stage: graph_albums=%d legacy_albums=%d total=%d dry_run=%s",
         stats_dict.get("graph_albums", 0), stats_dict.get("legacy_albums", 0),
-        stats_dict.get("total_albums", 0), backed_up, dry_run,
+        stats_dict.get("total_albums", 0), dry_run,
     )
     # SP4: when the artifact builder consumes the published graph genres
     # (genre_source=graph), a real publish dirties the genre inputs so the
@@ -1959,7 +1963,7 @@ def stage_publish(ctx: Dict) -> Dict:
     # publish does not touch, so they deliberately stay clean.
     if not dry_run and _configured_genre_source(ctx) == "graph":
         ctx["genres_dirty"] = True
-    return {"skipped": False, "backed_up": backed_up, "dry_run": dry_run,
+    return {"skipped": False, "dry_run": dry_run,
             "validation_ok": validation_ok, "stats": stats_dict,
             "total": stats_dict.get("total_albums", 0),
             "errors": 0 if validation_ok else 1}
@@ -2246,6 +2250,18 @@ def stage_verify(ctx: Dict) -> Dict:
         issues.append("row_mismatch")
     if np.any([k == "" for k in bundle.artist_keys]):
         issues.append("empty_artist_keys")
+    # Transition scoring weights the outro->intro match; a track without a real
+    # intro/outro scan silently falls back to middle-of-track similarity.
+    endpoint_coverage = getattr(bundle, "endpoint_coverage", None)
+    if endpoint_coverage is not None:
+        endpoint_level, endpoint_message = endpoint_coverage.verdict()
+        if endpoint_level != "pass":
+            logger.warning("Verify: %s", endpoint_message)
+        if endpoint_level == "fail":
+            issues.append(
+                "muq_endpoints_unusable" if endpoint_coverage.status == "unreadable"
+                else "muq_endpoints_coverage_low"
+            )
     # Dense genre embedding sidecar (the "new genre system") must exist and be
     # aligned to the exact sparse genre inputs used to build it.
     sidecar_path = artifact_path.parent / f"{artifact_path.stem}_genre_emb_dim64.npz"
@@ -2302,17 +2318,17 @@ def stage_verify(ctx: Dict) -> Dict:
 
 
 def stage_muq(ctx: Dict) -> Dict:
-    """Extract MuQ-MuLan sonic embeddings into muq_sidecar.npz (incremental, resumable).
-    No-ops when muq is not the active sonic variant (Approach-1 variant gate)."""
+    """Update the independent MuQ middle-clip and intro/outro caches."""
     _gate = _variant_gate(ctx["config_path"], "muq")
     if _gate:
         logger.info("stage_muq: %s", _gate)
         return {"skipped": True, "pending": 0, "reason": _gate}
 
     import yaml
-    from datetime import datetime
+    from src.analyze.muq_endpoint_scan import scan_catalog
     from src.analyze.track_paths import load_paths
     from src.analyze.muq_runner import build_muq_embedder, pending_muq, run_muq_extraction
+    from src.features.muq_endpoints import muq_endpoints_path
 
     args = ctx["args"]
     force = bool(args.force)
@@ -2322,7 +2338,8 @@ def stage_muq(ctx: Dict) -> Dict:
 
     device, torch_threads = "cpu", 0
     try:
-        _cfg = yaml.safe_load(open(ctx["config_path"], "r", encoding="utf-8")) or {}
+        with open(ctx["config_path"], "r", encoding="utf-8") as stream:
+            _cfg = yaml.safe_load(stream) or {}
         _mcfg = (_cfg.get("analyze") or {}).get("muq") or {}
         device = str(_mcfg.get("device", "cpu"))
         torch_threads = int(_mcfg.get("torch_threads", 0))
@@ -2336,39 +2353,55 @@ def stage_muq(ctx: Dict) -> Dict:
         return {"skipped": True, "pending": 0, "reason": str(exc)}
 
     universe = list(db_paths.keys())
+    if not universe:
+        logger.info("stage_muq: no catalog tracks with audio files")
+        return {"skipped": True, "pending": 0}
     if force:
         pending = universe
     else:
         pending, _done = pending_muq(sidecar_path, universe)
     if limit is not None:
         pending = pending[:limit]
-    if not pending:
-        logger.info("stage_muq: nothing pending (sidecar complete); skipping")
-        return {"skipped": True, "pending": 0}
+    result = {"ok": 0, "failed": 0, "fails": []}
+    if pending:
+        logger.info("stage_muq: %d middle clips pending (device=%s); loading MuQ-MuLan "
+                    "(cold cache can take a minute)...", len(pending), device)
+        started = time.time()
+        embed_fn = build_muq_embedder(device, torch_threads)
+        logger.info("stage_muq: MuQ-MuLan loaded in %.1fs", time.time() - started)
+        items = [(t, db_paths[t]) for t in pending]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        progress = None
+        if getattr(args, "progress", True):
+            progress = ProgressLogger(
+                logger, total=len(pending), label="muq", unit="tracks",
+                interval_s=float(getattr(args, "progress_interval", 15.0)),
+                every_n=int(getattr(args, "progress_every", 500)),
+                verbose_each=bool(getattr(args, "verbose", False)),
+            )
+        result = run_muq_extraction(items, embed_fn, sidecar_path, backup_stamp=stamp, progress=progress)
+        logger.info("stage_muq: embedded middle clips ok=%d failed=%d -> %s",
+                    result["ok"], result["failed"], sidecar_path)
+    else:
+        logger.info("stage_muq: middle clips up to date; checking intros/outros separately")
 
-    logger.info("stage_muq: %d track(s) pending (device=%s); loading MuQ-MuLan "
-                "(cold cache can take a minute)...", len(pending), device)
-    _load_t0 = time.time()
-    embed_fn = build_muq_embedder(device, torch_threads)
-    logger.info("stage_muq: MuQ-MuLan loaded in %.1fs", time.time() - _load_t0)
-    items = [(t, db_paths.get(t)) for t in pending]
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    progress = None
-    if getattr(args, "progress", True):
-        from src.logging_utils import ProgressLogger
-        progress = ProgressLogger(
-            logger,
-            total=len(pending),
-            label="muq",
-            unit="tracks",
-            interval_s=float(getattr(args, "progress_interval", 15.0)),
-            every_n=int(getattr(args, "progress_every", 500)),
-            verbose_each=bool(getattr(args, "verbose", False)),
-        )
-    result = run_muq_extraction(items, embed_fn, sidecar_path, backup_stamp=stamp, progress=progress)
-    logger.info("stage_muq: embedded ok=%d failed=%d -> %s",
-                result["ok"], result["failed"], sidecar_path)
-    return {"skipped": False, "pending": len(pending), **result}
+    # Adopt the completed library scan in the default installation. Custom
+    # output directories keep their own checkpoints and export companions.
+    endpoint_parent = out_dir.parent if out_dir.resolve() == DEFAULT_OUT_DIR.resolve() else out_dir
+    endpoint_output = endpoint_parent / "muq_endpoints_10s"
+    endpoint_db = endpoint_output / "endpoints.sqlite3"
+    metadata = Path(ctx["db_path"])
+    if endpoint_db.resolve() == metadata.resolve() or (
+        endpoint_db.exists() and metadata.exists() and endpoint_db.samefile(metadata)
+    ):
+        raise ValueError("MuQ endpoint checkpoints must be separate from the metadata database")
+    endpoints = scan_catalog(
+        db_paths, endpoint_output, device=device, torch_threads=torch_threads, limit=limit,
+        companion=muq_endpoints_path(out_dir / "data_matrices_step1.npz"),
+        cancellation_check=ctx.get("cancellation_check"), log=logger,
+    )
+    return {"skipped": not (pending or endpoints["scanned"] or endpoints["published"]),
+            "pending": len(pending), **result, "endpoints": endpoints}
 
 
 def _energy_pending(out_dir):
@@ -2587,7 +2620,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--stages",
         default=",".join(STAGE_ORDER_DEFAULT),
-        help="Comma-separated stages to run (default: scan,genres,discogs,sonic,genre-sim,artifacts,verify)",
+        help=(
+            f"Comma-separated stages to run, sorted to canonical order "
+            f"(default: all {len(STAGE_ORDER_DEFAULT)}: {','.join(STAGE_ORDER_DEFAULT)}; "
+            f"opt-in: {','.join(s for s in STAGE_RUN_ORDER if s not in STAGE_ORDER_DEFAULT)})"
+        ),
     )
     parser.add_argument(
         "--workers",
@@ -2684,16 +2721,61 @@ def _run_preflight(cfg, args: argparse.Namespace, stages: List[str]) -> None:
     logger.info("pre-flight OK (%d services)", len(services))
 
 
+# Stages that can write metadata.db (everything else writes the enrichment sidecar,
+# caches or artifacts only).
+METADATA_WRITING_STAGES = frozenset({"scan", "mbid", "genres", "discogs", "sonic", "publish"})
+PRERUN_BACKUP_TAG = "analyze_prerun"
+PRERUN_BACKUP_KEEP = 3
+
+
+def _backup_before_first_write(ctx: Dict, stage: str) -> None:
+    """Take one verified atomic metadata.db backup before the first stage that can write it.
+
+    Raises RuntimeError (stopping the run before anything is written) if the backup
+    fails or the snapshot is not integrity-clean. No-op for non-writing stages, dry
+    runs, repeat calls, and a database that does not exist yet.
+    """
+    from src.db_backup import DatabaseBackupError, rotating_backup
+
+    if ctx.get("prerun_backup") is not None or stage not in METADATA_WRITING_STAGES:
+        return
+    if getattr(ctx["args"], "dry_run", False):
+        return
+    db_file = Path(ctx["db_path"])
+    if not db_file.is_file() or db_file.stat().st_size == 0:
+        ctx["prerun_backup"] = ""
+        logger.info("No existing metadata.db at %s; nothing to back up", db_file)
+        return
+    logger.info("Backing up %s before stage '%s' writes to it", db_file.name, stage)
+    try:
+        result = rotating_backup(db_file, tag=PRERUN_BACKUP_TAG, keep=PRERUN_BACKUP_KEEP)
+    except DatabaseBackupError as exc:
+        logger.error("Pre-run metadata.db backup failed; stopping before any write: %s", exc)
+        raise RuntimeError(
+            f"Analyze Library stopped before writing metadata.db: {exc}"
+        ) from exc
+    ctx["prerun_backup"] = str(result.dest)
+    logger.info("metadata.db backed up (integrity ok) -> %s", result.dest)
+    ctx["cancellation_check"]()
+
+
+def _normalize_stages(raw: str) -> List[str]:
+    """Validate a comma-separated stage list and return it de-duplicated in canonical order."""
+    requested = [s.strip() for s in raw.split(",") if s.strip()]
+    for s in requested:
+        if s not in STAGE_FUNCS:
+            raise ValueError(f"Unknown stage: {s}")
+    rank = {name: i for i, name in enumerate(STAGE_RUN_ORDER)}
+    return sorted(set(requested), key=lambda name: (rank.get(name, len(rank)), name))
+
+
 def run_pipeline(
     args: argparse.Namespace,
     cancellation_check: Optional[Callable[[], None]] = None,
     console_logging: bool = True,
 ) -> int:
     global logger
-    stages_requested = [s.strip() for s in args.stages.split(",") if s.strip()]
-    for s in stages_requested:
-        if s not in STAGE_FUNCS:
-            raise ValueError(f"Unknown stage: {s}")
+    stages_requested = _normalize_stages(args.stages)
 
     out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2817,7 +2899,9 @@ def run_pipeline(
             stage_start = time.time()
             fingerprint_before = compute_stage_fingerprint(ctx, stage)
             last_fp = get_last_fingerprint(conn, stage)
-            allow_skip = stage not in ("scan",)
+            # MuQ checks its independent caches even if the track IDs are the same.
+            # Audio can change in place, or a track can have a middle clip but no endpoints.
+            allow_skip = stage not in ("scan", "muq")
             ctx["force_stage"] = bool(last_fp and fingerprint_before != last_fp)
             pending_count, pending_label = estimate_stage_units(ctx, stage)
             pending_msg = ""
@@ -2859,6 +2943,7 @@ def run_pipeline(
                 run_reason,
                 pending_val if pending_msg else "unknown",
             )
+            _backup_before_first_write(ctx, stage)
             result = func(ctx)
             _check_cancelled()
             duration = time.time() - stage_start
@@ -2879,7 +2964,10 @@ def run_pipeline(
                 )
                 break
             fingerprint_after = compute_stage_fingerprint(ctx, stage)
-            set_last_fingerprint(conn, stage, fingerprint_after)
+            if isinstance(result, dict) and result.get("retry_next_run"):
+                clear_last_fingerprint(conn, stage)
+            else:
+                set_last_fingerprint(conn, stage, fingerprint_after)
             items = summarize_items(result)
             processed_count, errors_count, top_err = _extract_processed_and_errors(stage, result)
             rate = None
@@ -2940,6 +3028,8 @@ def run_pipeline(
             elif stage == "sonic":
                 if result.get("updated", 0) > 0:
                     ctx["sonic_dirty"] = True
+            elif stage == "muq" and result.get("ok", 0) > 0:
+                ctx["sonic_dirty"] = True
     except Exception:
         conn.close()
         raise

@@ -57,8 +57,8 @@ def place_anchors_in_gaps(
     ``anchors`` must be in SELECTION-RANK order (best first): rank decides who
     survives the ``K <= P-1`` clamp.
 
-    ``pair_score(a, b)`` is the directed bridgeability of playing ``a`` then ``b``
-    (the builder passes ``_compute_bridgeability_score``). A gap's score for an
+    ``pair_score(a, b)`` is the bridgeability of playing ``a`` then ``b``
+    (the builder passes the whole-track cosine, ``_compute_bridgeability_score``). A gap's score for an
     anchor is the MINIMAX over its two flanking edges --
     ``min(pair_score(p_i, a), pair_score(a, p_{i+1}))`` -- because the weaker
     flank is what the listener hears, consistent with roam corridors' switch from

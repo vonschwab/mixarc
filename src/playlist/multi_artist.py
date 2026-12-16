@@ -10,7 +10,7 @@ Everything here is pier SELECTION. The beam, the bridges, and the candidate pool
 are untouched -- piers in the shared region mean the beam bridges through the
 shared region for free. (Biasing the pool as well is what manufactured starvation
 in the pre-corridor per-cluster external pool; see
-docs/POOL_STARVATION_RESEARCH_2026-07-12.md.)
+docs/archive/research/POOL_STARVATION_RESEARCH_2026-07-12.md.)
 """
 from __future__ import annotations
 

@@ -7,6 +7,7 @@ including edge score computation and comprehensive statistics.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import Counter
 from typing import List, Dict, Any, Optional, Sequence, Tuple
 import logging
 import os
@@ -17,11 +18,12 @@ from src.playlist.artist_identity_resolver import (
     resolve_artist_identity_keys,
 )
 from src.playlist.utils import sanitize_for_logging
+from src.playlist.identity_keys import normalize_primary_artist_key
 from src.features.artifacts import load_artifact_bundle
 from src.playlist.transition_metrics import (
     build_transition_metric_context,
-    resolve_transition_calib,
     score_transition_edge,
+    transition_scoring_kwargs,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,6 +132,36 @@ def diagnose_t_mismatch(
     return issues
 
 
+def edge_genre_pair_sims(
+    artifact_path: Optional[str], edges: Sequence[Dict[str, Any]],
+) -> Dict[Tuple[int, int], Optional[float]]:
+    """Tag-level taxonomy similarity per (prev_idx, cur_idx) edge.
+
+    The same provider and values the beam's pairwise genre floor reads; ``None``
+    where either track has no usable tag. The reported G is the cosine of smoothed
+    genre vectors, which blurs a genre jump this number shows. Empty (with a
+    warning) when the artifact or taxonomy cannot be read.
+    """
+    if not artifact_path or not edges:
+        return {}
+    try:
+        from src.playlist.pier_bridge.taxonomy_steering import (
+            build_taxonomy_pair_provider,
+            get_taxonomy_steering,
+        )
+
+        bundle = load_artifact_bundle(artifact_path)
+        provider = build_taxonomy_pair_provider(get_taxonomy_steering(), bundle.X_genre_raw, bundle.genre_vocab)
+        return {
+            (int(e["prev_idx"]), int(e["cur_idx"])): provider.sim(int(e["prev_idx"]), int(e["cur_idx"]))
+            for e in edges
+            if isinstance(e, dict) and e.get("prev_idx") is not None and e.get("cur_idx") is not None
+        }
+    except Exception as exc:
+        logger.warning("Genre pair similarity unavailable for the edge audit: %s", exc)
+        return {}
+
+
 def emit_selected_edge_audit(edge_rows: list[dict], *, transition_floor: float = 0.20) -> None:
     """Emit one log row per selected edge with full scoring breakdown.
 
@@ -137,7 +169,9 @@ def emit_selected_edge_audit(edge_rows: list[dict], *, transition_floor: float =
     populated in beam scoring (bridge_score, trans_score_in_beam,
     progress_t/jump, local_sonic_raw_cos, local_sonic_penalty_applied,
     genre_penalty_applied, below_transition_floor) plus the final-emitted
-    edge metrics (T, T_centered_cos, S, G). Missing fields render as 'n/a'.
+    edge metrics (T, T_centered_cos, S, G) and genre_pair_sim, the tag-level
+    taxonomy similarity the beam's genre floor acts on. Missing fields render
+    as 'n/a'.
     """
     if not edge_rows:
         return
@@ -171,8 +205,8 @@ def emit_selected_edge_audit(edge_rows: list[dict], *, transition_floor: float =
         flags = row.get("to_title_flags") or set()
         flag_str = ",".join(sorted(flags)) if flags else "-"
         logger.info(
-            "  T=%s T_centered_cos=%s S=%s G=%s | bridge=%s trans_beam=%s title_flags=%s",
-            _f(row, "T"), _f(row, "T_centered_cos"), _f(row, "S"), _f(row, "G"),
+            "  T=%s T_centered_cos=%s S=%s G=%s pair_sim=%s | bridge=%s trans_beam=%s title_flags=%s",
+            _f(row, "T"), _f(row, "T_centered_cos"), _f(row, "S"), _f(row, "G"), _f(row, "genre_pair_sim"),
             _f(row, "bridge_score"), _f(row, "trans_score_in_beam"), flag_str,
         )
         logger.info(
@@ -206,8 +240,15 @@ def emit_edge_repair_log(swap_log: list[dict]) -> None:
     if not swap_log:
         return
     logger.info("=" * 80)
-    logger.info("Edge repair swap log (%d entries)", len(swap_log))
+    entries = [entry for entry in swap_log if isinstance(entry, dict)]
+    refusals = Counter(str(e.get("reason") or "unknown") for e in entries if "new_idx" not in e)
+    logger.info(
+        "Edge repair decisions: swaps=%d refusals=%d refusal_reasons=%s",
+        sum("new_idx" in e for e in entries), sum(refusals.values()), dict(sorted(refusals.items())),
+    )
     logger.info("=" * 80)
+    full_refusals = os.environ.get("PLAYLIST_DIAG_REPAIR_REFUSALS") == "1"
+    sampled_reasons: set[str] = set()
     for entry in swap_log:
         if not isinstance(entry, dict):
             continue
@@ -225,17 +266,54 @@ def emit_edge_repair_log(swap_log: list[dict]) -> None:
                 entry.get("new_worst_T"),
             )
         else:
-            # Per-candidate refusals are DEBUG-only: one line per rejected
-            # candidate per edge floods INFO (hundreds of lines/generation).
-            # The accepted swaps above + the summary stay at INFO.
+            reason = str(entry.get("reason") or "unknown")
+            if not full_refusals and reason in sampled_reasons:
+                continue
+            sampled_reasons.add(reason)
             logger.debug(
                 "Repair refusal edge=%s pos=%s candidate=%s/%s reason=%s",
                 entry.get("edge_position"),
                 entry.get("position"),
                 entry.get("candidate_idx"),
                 entry.get("candidate_id"),
-                entry.get("reason"),
+                reason,
             )
+
+
+def _edge_pair(edge: Dict[str, Any]) -> Tuple[str, str]:
+    return str(edge.get("prev_id")), str(edge.get("cur_id"))
+
+
+def carry_over_edge_fields(
+    new_edges: List[Dict[str, Any]], previous_edges: Optional[Sequence[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Give each rescored edge the fields the builder recorded for the same pair of tracks.
+
+    The reporter rescoring has no BPM data, so without this the selected-edge audit
+    prints bpm=n/a on every edge. Values the new edge already carries are kept; an
+    edge whose pair the builder never saw gets nothing.
+    """
+    known = {_edge_pair(e): e for e in (previous_edges or []) if isinstance(e, dict)}
+    for edge in new_edges:
+        for key, value in (known.get(_edge_pair(edge)) or {}).items():
+            edge.setdefault(key, value)
+    return new_edges
+
+
+def surviving_edge_components(
+    components: Sequence[Dict[str, Any]], indices: Sequence[int],
+) -> List[Dict[str, Any]]:
+    """Beam edge components whose (from, to) pair is still adjacent in ``indices``.
+
+    A repair or deletion changes some edges; the beam's per-edge record stays valid
+    for every edge it did not touch.
+    """
+    adjacent = {(int(a), int(b)) for a, b in zip(indices, list(indices)[1:])}
+    return [
+        c for c in components
+        if isinstance(c, dict) and c.get("from_idx") is not None and c.get("to_idx") is not None
+        and (int(c["from_idx"]), int(c["to_idx"])) in adjacent
+    ]
 
 
 def compute_edge_scores_from_artifact(
@@ -249,6 +327,8 @@ def compute_edge_scores_from_artifact(
     verbose: bool = False,
     last_ds_report: Optional[Dict[str, Any]] = None,
     transition_weights: Optional[tuple[float, float, float]] = None,
+    transition_endpoint_calib: Optional[Sequence[Optional[float]]] = None,
+    previous_edges: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Compute per-edge scores (T/S/G) for the final playlist order using artifact matrices.
@@ -262,6 +342,8 @@ def compute_edge_scores_from_artifact(
         center_transitions: Whether to center transition embeddings
         verbose: Enable verbose logging
         last_ds_report: Last DS report dictionary (for storing baseline)
+        previous_edges: Edges the builder already scored; fields they hold that
+            this rescoring cannot compute (BPM columns) are kept per pair of tracks
 
     Returns:
         List of edge score dictionaries
@@ -306,7 +388,9 @@ def compute_edge_scores_from_artifact(
     # edge collapses to ~1.0 — the diagnostics-panel bug. Resolve from
     # bundle.sonic_variant (the authoritative mert/muq name), exactly as the beam
     # does (pier_bridge_builder.py:490).
-    _cal_c, _cal_s, _cal_g = resolve_transition_calib(getattr(bundle, "sonic_variant", None))
+    scoring = transition_scoring_kwargs(
+        getattr(bundle, "sonic_variant", None), weights=transition_weights, endpoint_calib=transition_endpoint_calib,
+    )
     ctx = build_transition_metric_context(
         X_sonic=X_sonic,
         X_start=getattr(bundle, "X_sonic_start", None),
@@ -314,11 +398,10 @@ def compute_edge_scores_from_artifact(
         X_end=getattr(bundle, "X_sonic_end", None),
         X_genre=X_genre,
         center_transitions=bool(center_transitions),
+        sonic_centering=getattr(bundle, "sonic_centering", None),
         transition_gamma=transition_gamma,
         embedding_random_seed=embedding_random_seed,
-        calib_center=_cal_c,
-        calib_scale=_cal_s,
-        calib_gain=_cal_g,
+        **scoring,
     )
 
     edge_scores: List[Dict[str, Any]] = []
@@ -448,7 +531,7 @@ def compute_edge_scores_from_artifact(
                 ],
             )
 
-    return edge_scores
+    return carry_over_edge_fields(edge_scores, previous_edges)
 
 
 def _report_seed_artist_share(
@@ -510,6 +593,93 @@ def _report_seed_artist_share(
         )
 
 
+# A generation with fewer than this share of its handoffs falling back to the
+# middle-of-track score gets a log line only; at or above it (or when the scan
+# file is unusable) the playlist itself carries a warning.
+ENDPOINT_FALLBACK_WARN_FRACTION = 0.10
+
+
+def summarize_endpoint_scoring(
+    edges: Sequence[Dict[str, Any]], coverage: Optional[Any],
+) -> Optional[Dict[str, Any]]:
+    """How many of a playlist's handoffs were scored on outro -> intro.
+
+    ``edges`` are final edge dicts carrying ``endpoint_scored``; ``coverage`` is
+    the artifact bundle's ``EndpointCoverage`` (None when unknown). Returns None
+    when no edge reports the flag.
+    """
+    flags = [e["endpoint_scored"] for e in edges if isinstance(e, dict) and isinstance(e.get("endpoint_scored"), bool)]
+    if not flags:
+        return None
+    return {
+        "scored": int(sum(flags)),
+        "total": len(flags),
+        "library_status": getattr(coverage, "status", None),
+        "library_scanned": getattr(coverage, "scanned", None),
+        "library_total": getattr(coverage, "total", None),
+        "reason": getattr(coverage, "reason", "") or "",
+    }
+
+
+def endpoint_scoring_warning(summary: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Plain-language playlist warning when handoffs had to skip outro -> intro scoring.
+
+    Silent when intro/outro scoring is not in use, when every handoff was scored
+    on it, and when only a few stray handoffs fell back. A missing scan file is not
+    silent: the muq stage of Analyze Library writes it, so a MuQ library without
+    one has not finished analysis.
+    """
+    if not summary or not summary.get("total"):
+        return None
+    status = summary.get("library_status")
+    if status not in ("loaded", "unreadable", "absent"):
+        return None
+    fallback = int(summary["total"]) - int(summary["scored"])
+    if fallback <= 0:
+        return None
+    if status == "absent":
+        return (
+            "Transitions were matched on the middle of each song only: this library has no "
+            "intro/outro scan yet. Run Analyze Library with the muq stage to create it."
+        )
+    if status == "unreadable":
+        return (
+            "Transitions were matched on the middle of each song only: the intro/outro scan "
+            "file could not be used. Re-run Analyze Library to rebuild it."
+        )
+    if fallback < ENDPOINT_FALLBACK_WARN_FRACTION * int(summary["total"]):
+        return None
+    return (
+        f"Only {summary['scored']} of {summary['total']} transitions were matched on how one song ends "
+        f"and the next begins; the other {fallback} used whole-song similarity because some tracks "
+        "have no intro/outro scan. Re-run Analyze Library to scan them."
+    )
+
+
+def record_endpoint_scoring(last_ds_report: Dict[str, Any], edges: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Log and store this generation's outro -> intro scoring count in its playlist stats."""
+    coverage = None
+    artifact_path = last_ds_report.get("artifact_path")
+    if artifact_path:
+        try:
+            coverage = load_artifact_bundle(artifact_path).endpoint_coverage
+        except Exception as exc:  # reporting must never break a generation
+            logger.debug("Endpoint coverage unavailable for %s: %s", artifact_path, exc)
+    summary = summarize_endpoint_scoring(edges, coverage)
+    if summary is None:
+        return None
+    last_ds_report.setdefault("playlist_stats", {}).setdefault("playlist", {})["endpoint_scoring"] = summary
+    message = "Transition scoring: %d of %d handoffs scored on outro->intro"
+    detail = summary["reason"] if summary["scored"] < summary["total"] else ""
+    if endpoint_scoring_warning(summary):
+        logger.warning(message + " (library scan: %s; %s)", summary["scored"], summary["total"],
+                       summary["library_status"], detail or "scan unusable")
+    else:
+        logger.info(message + "%s", summary["scored"], summary["total"],
+                    f" ({summary['library_status']}; {detail})" if detail else "")
+    return summary
+
+
 def print_playlist_report(
     *,
     tracks: List[Dict[str, Any]],
@@ -517,8 +687,6 @@ def print_playlist_report(
     dynamic: bool = False,
     verbose_edges: bool = False,
     last_ds_report: Optional[Dict[str, Any]] = None,
-    last_scope: Optional[str] = None,
-    last_cohesion_mode: Optional[str] = None,
     seed_artist_names: Optional[Sequence[str]] = None,
     artist_identity_cfg: Optional["ArtistIdentityConfig"] = None,
 ):
@@ -530,9 +698,7 @@ def print_playlist_report(
         artist_name: Name of seed artist (if applicable)
         dynamic: Whether dynamic mode was used
         verbose_edges: Whether to print per-edge scores when available (DS)
-        last_ds_report: Last DS report dictionary
-        last_scope: Last scope value
-        last_cohesion_mode: Last cohesion mode value
+        last_ds_report: Last DS report dictionary (its ``cohesion_mode`` names the header's mode)
         seed_artist_names: Every seed chip for a multi-artist blend. Falls back
             to ``artist_name`` alone when absent.
         artist_identity_cfg: The identity config the generator resolved with.
@@ -544,10 +710,9 @@ def print_playlist_report(
     # Pipeline context summary if available
     pipeline_ctx = []
     pipeline_ctx.append("pipeline=ds")
-    if last_scope is not None:
-        pipeline_ctx.append(f"scope={last_scope}")
-    if last_cohesion_mode is not None:
-        pipeline_ctx.append(f"mode={last_cohesion_mode}")
+    cohesion_mode = (last_ds_report or {}).get("cohesion_mode")
+    if cohesion_mode:
+        pipeline_ctx.append(f"mode={cohesion_mode}")
     if artist_name:
         pipeline_ctx.append(f'seed="{sanitize_for_logging(artist_name)}"')
     ctx_str = " | ".join(pipeline_ctx)
@@ -569,6 +734,7 @@ def print_playlist_report(
             or []
         )
         last_ds_report["edge_scores"] = edge_scores_for_logging
+        record_endpoint_scoring(last_ds_report, edge_scores_for_logging)
         edge_map = {(str(e.get("prev_id")), str(e.get("cur_id"))): e for e in edge_scores_for_logging}
         if verbose_edges:
             missing_hydration = [t for t in tracks if not t.get("artist") or not t.get("title")]
@@ -672,7 +838,10 @@ def print_playlist_report(
     logger.info("PLAYLIST STATISTICS")
     logger.info("=" * 80)
     logger.info(f"Total tracks: {len(tracks)}")
-    logger.info(f"Unique artists: {len(set(t.get('artist') for t in tracks))}")
+    distinct_artists = ((last_ds_report or {}).get("metrics") or {}).get("distinct_artists")
+    if distinct_artists is None:
+        distinct_artists = len({normalize_primary_artist_key(str(t.get("artist") or "")) for t in tracks})
+    logger.info("Unique artists: %d", distinct_artists)
 
     if last_ds_report:
         import math
@@ -942,12 +1111,13 @@ def print_playlist_report(
             )[:3]
             logger.info("Weakest transitions (bottom 3 by T):")
             for idx, e in enumerate(weakest, 1):
+                genre = e.get("G")
                 logger.info(
-                    "  #%s  T=%.3f  S=%.3f  G=%.3f  %s - %s (idx=%s) -> %s - %s (idx=%s)",
+                    "  #%s  T=%.3f  S=%.3f  G=%s  %s - %s (idx=%s) -> %s - %s (idx=%s)",
                     str(idx).zfill(2),
                     e.get("T", float("nan")),
                     e.get("S", float("nan")),
-                    e.get("G", float("nan")),
+                    f"{genre:.3f}" if genre is not None else "n/a",
                     sanitize_for_logging(tracks_by_id.get(str(e.get("prev_id")), {}).get("artist", "")),
                     sanitize_for_logging(tracks_by_id.get(str(e.get("prev_id")), {}).get("title", "")),
                     e.get("prev_idx"),

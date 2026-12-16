@@ -52,6 +52,8 @@ def delete_broken_edges(
     max_deletions: int = 4,
     artist_key_of: Callable[[int], object] | None = None,
     min_gap: int = 0,
+    artist_keys_of: Callable[[int], frozenset[str]] | None = None,
+    gap_exempt_indices: set[int] | None = None,
 ) -> DeleteResult:
     idx = [int(x) for x in indices]
     delete_log: list[dict] = []
@@ -77,6 +79,21 @@ def delete_broken_edges(
                     continue  # boundary track has no neighbor to merge across
                 if _violates_min_gap_after_delete(idx, artist_key_of, del_pos, min_gap):
                     continue  # deletion would breach the hard diversity constraint for a bystander
+                if artist_keys_of is not None and min_gap > 0:
+                    exempt = gap_exempt_indices or set()
+                    # Only straddling pairs get closer after a deletion. Match
+                    # the validator's distance < min_gap contract, and do not
+                    # reject an unrelated deletion for a pre-existing breach.
+                    # A straddling breach must not be compressed further.
+                    introduces_gap = any(
+                        right - left <= min_gap
+                        and not (idx[left] in exempt and idx[right] in exempt)
+                        and bool(artist_keys_of(idx[left]) & artist_keys_of(idx[right]))
+                        for left in range(max(0, del_pos - min_gap), del_pos)
+                        for right in range(del_pos + 1, min(len(idx), del_pos + min_gap + 1))
+                    )
+                    if introduces_gap:
+                        continue
                 merged = float(edge_score(idx[prev], idx[nxt]))
                 if best is None or merged > best[0]:
                     best = (merged, del_pos)  # ties -> lower del_pos (worst_pos first)

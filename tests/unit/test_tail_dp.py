@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 
 from src.playlist.pier_bridge.tail_dp import batch_T, optimize_segment_tail
+from src.features.sonic_centering import SonicCentering
 from src.playlist.transition_metrics import build_transition_metric_context, score_transition_edge
+from tests.support.transition_fixtures import distinct_random_matrices
 
 C25 = [0.25, 0.9682458365518543]
 C90 = [0.90, 0.4358898943540674]
@@ -18,18 +20,31 @@ def _ctx(X):
     )
 
 
-@pytest.mark.parametrize("centered", [False, True])
-def test_batch_T_matches_score_transition_edge_both_branches(centered):
-    rng = np.random.default_rng(1)
-    X = rng.standard_normal((6, 4))
-    ctx = build_transition_metric_context(
-        X_sonic=X, X_start=X, X_mid=X, X_end=X,
+def _distinct_ctx(centered, **swap):
+    m = {**distinct_random_matrices(n=6), **swap}
+    return build_transition_metric_context(
+        X_sonic=m["whole"], X_start=m["start"], X_mid=m["mid"], X_end=m["end"],
         X_genre=np.eye(6), center_transitions=centered,
     )
+
+
+@pytest.mark.parametrize("centered", [False, True])
+def test_batch_T_matches_score_transition_edge_both_branches(centered):
+    # Four different matrices at the live weights and sigmoids: a batch scorer
+    # reading the wrong matrix cannot match the scalar one.
+    ctx = _distinct_ctx(centered)
     M = batch_T(ctx, [0, 1, 2], [3, 4, 5])
     for i, a in enumerate([0, 1, 2]):
         for j, b in enumerate([3, 4, 5]):
             assert M[i, j] == pytest.approx(score_transition_edge(ctx, a, b)["T"], abs=1e-9)
+
+
+@pytest.mark.parametrize("centered", [False, True])
+def test_batch_T_reads_outro_of_the_source_and_intro_of_the_target(centered):
+    m = distinct_random_matrices(n=6)
+    ctx = _distinct_ctx(centered)
+    swapped = _distinct_ctx(centered, start=m["end"], end=m["start"])
+    assert np.abs(batch_T(ctx, [0, 1, 2], [3, 4, 5]) - batch_T(swapped, [0, 1, 2], [3, 4, 5])).max() > 0.01
 
 
 @pytest.mark.parametrize("centered", [False, True])
@@ -52,6 +67,24 @@ def test_batch_T_mixed_none_start_matches_reference(centered):
     for i, a in enumerate([0, 1]):
         for j, b in enumerate([2, 3]):
             assert M[i, j] == pytest.approx(score_transition_edge(ctx, a, b)["T"], abs=1e-9)
+
+
+@pytest.mark.parametrize("centered", [False, True])
+def test_missing_segment_rows_use_middle_fallback_in_both_scorers(centered):
+    rng = np.random.default_rng(11)
+    whole, start, mid, end = (rng.standard_normal((6, 4)) for _ in range(4))
+    reference = SonicCentering.from_matrices(whole, start, mid, end)
+    start[3] = np.nan
+    end[1] = np.nan
+    mid[2] = np.nan
+    ctx = build_transition_metric_context(
+        X_sonic=whole, X_start=start, X_mid=mid, X_end=end,
+        center_transitions=centered, sonic_centering=reference,
+    )
+    src, dst = [0, 1, 2], [3, 4, 5]
+    expected = np.array([[score_transition_edge(ctx, a, b)["T"] for b in dst] for a in src])
+    assert np.isfinite(expected).all()
+    np.testing.assert_allclose(batch_T(ctx, src, dst), expected)
 
 
 def test_two_slot_swap_improves_min():

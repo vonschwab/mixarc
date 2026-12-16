@@ -34,8 +34,6 @@ def _save_golden(filename: str, data: Dict[str, Any]) -> None:
 def _ds_overrides(artifact_path: Path) -> Dict[str, Any]:
     return {
         "artifact_path": str(artifact_path),
-        "tower_weights": {"rhythm": 0.20, "timbre": 0.50, "harmony": 0.30},
-        "transition_weights": {"rhythm": 0.40, "timbre": 0.35, "harmony": 0.25},
         "embedding": {
             "sonic_components": 16,
             "genre_components": 16,
@@ -132,27 +130,28 @@ def _compare_playlists(result: Dict[str, Any], golden: Dict[str, Any], tolerance
         return False, f"Track IDs differ:\nGot: {result['track_ids']}\nExpected: {golden['track_ids']}"
     if result["track_count"] != golden["track_count"]:
         return False, f"Track count differs: {result['track_count']} vs {golden['track_count']}"
-    for metric_name, result_value in result["metrics"].items():
-        golden_value = golden["metrics"].get(metric_name)
+    for metric_name, golden_value in golden["metrics"].items():
+        result_value = result["metrics"].get(metric_name)
         if result_value is None or golden_value is None:
+            # A metric that vanished (or appeared) is a change, not a skip.
+            if result_value is not golden_value:
+                return False, f"Metric '{metric_name}' differs: {result_value!r} vs {golden_value!r}"
             continue
         if abs(result_value - golden_value) > tolerance:
             return False, f"Metric '{metric_name}' differs: {result_value:.4f} vs {golden_value:.4f}"
     return True, ""
 
 
-@pytest.mark.integration
-@pytest.mark.golden
-@pytest.mark.parametrize(
-    ("mode", "seed_track_id", "filename"),
-    [
-        ("narrow", "golden_track_0000", "synthetic_narrow_seed_0000.json"),
-        ("dynamic", "golden_track_0001", "synthetic_dynamic_seed_0001.json"),
-        ("dynamic", "golden_track_0010", "synthetic_genre_style_seed_0010.json"),
-        ("discover", "golden_track_0020", "synthetic_discover_seed_0020.json"),
-    ],
-)
-def test_synthetic_playlist_golden(mode, seed_track_id, filename, synthetic_artifact, request):
+GOLDEN_CASES = [
+    ("narrow", "golden_track_0000", "synthetic_narrow_seed_0000.json"),
+    ("dynamic", "golden_track_0001", "synthetic_dynamic_seed_0001.json"),
+    ("dynamic", "golden_track_0010", "synthetic_genre_style_seed_0010.json"),
+    ("discover", "golden_track_0020", "synthetic_discover_seed_0020.json"),
+]
+
+
+def generate_synthetic_playlist(mode, seed_track_id, synthetic_artifact):
+    """One synthetic-artifact generation, shaped like the golden files."""
     result = generate_playlist_ds(
         artifact_path=str(synthetic_artifact),
         seed_track_id=seed_track_id,
@@ -161,10 +160,19 @@ def test_synthetic_playlist_golden(mode, seed_track_id, filename, synthetic_arti
         random_seed=42,
         overrides=_ds_overrides(synthetic_artifact),
     )
-    data = _extract_playlist_data(result, mode)
+    return _extract_playlist_data(result, mode)
+
+
+@pytest.mark.integration
+@pytest.mark.golden
+@pytest.mark.parametrize(("mode", "seed_track_id", "filename"), GOLDEN_CASES)
+def test_synthetic_playlist_golden(mode, seed_track_id, filename, synthetic_artifact, request):
+    data = generate_synthetic_playlist(mode, seed_track_id, synthetic_artifact)
 
     if request.config.getoption("--generate-golden", default=False):
         _save_golden(filename, data)
+        # Comparing the file with what was just written proves nothing.
+        pytest.skip(f"Regenerated {filename}; review the diff, then rerun without --generate-golden.")
 
     golden = _load_golden(filename)
     assert golden is not None, f"Golden file not found: {filename}. Run with --generate-golden to create it."

@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
+
 from src.playlist import ds_pipeline_runner as runner
 
 
-def test_ds_runner_metrics_use_recomputed_final_edges(monkeypatch):
+def test_ds_runner_metrics_use_recomputed_final_edges(monkeypatch, caplog):
     stale_playlist_stats = {
         "below_floor_count": 0,
         "min_transition": 0.9,
@@ -50,5 +52,17 @@ def test_ds_runner_metrics_use_recomputed_final_edges(monkeypatch):
     assert result.metrics["below_floor"] == 1
     assert result.metrics["min_transition"] == 0.1
     assert result.metrics["mean_transition"] == 0.2
+    assert result.metrics["p10_transition"] == pytest.approx(.12)
+    assert result.metrics["p90_transition"] == pytest.approx(.28)
     assert result.metrics["edge_metric_source"] == "final_emitted_playlist"
     assert result.playlist_stats["playlist"]["edge_scores"] == final_edges
+    from src.playlist_web.schemas import PlaylistOut
+
+    public = PlaylistOut.from_worker({"metrics": result.metrics}).model_dump(mode="json")
+    assert public["metrics"]["p10_transition"] == pytest.approx(.12)
+    assert public["metrics"]["p90_transition"] == pytest.approx(.28)
+    assert "Playlist transition quality below target" in caplog.text
+
+
+def test_nonfinite_transition_values_do_not_poison_percentiles():
+    assert runner._finite_t_values([{"T": float("inf")}, {"T": float("nan")}, {"T": -.2}, {"T": .8}]) == [-.2, .8]

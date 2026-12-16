@@ -29,8 +29,35 @@ from typing import Any, Dict, Optional, Tuple
 from src.playlist.config import DSPipelineConfig, resolve_pier_bridge_tuning
 from src.playlist.pier_bridge_builder import PierBridgeConfig
 from src.playlist.pier_bridge.config import roam_kwargs_from_dict
+from src.playlist.transition_metrics import resolve_endpoint_transition_calib, transition_weights_for_endpoint_weight
 
 logger = logging.getLogger(__name__)
+
+
+_TRANSITION_SCORING_KEYS = ("endpoint_weight", "endpoint_calib_center", "endpoint_calib_scale")
+
+
+def _apply_transition_scoring(pb_cfg: PierBridgeConfig, raw: Any) -> PierBridgeConfig:
+    """Apply ``pier_bridge.transition_scoring``; a value that can't act raises."""
+    if raw is None:
+        return pb_cfg
+    where = "playlists.ds_pipeline.pier_bridge.transition_scoring"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a mapping; got {raw!r}")
+    unknown = sorted(set(raw) - set(_TRANSITION_SCORING_KEYS))
+    if unknown:
+        raise ValueError(f"{where}: unknown key(s) {unknown}; expected {list(_TRANSITION_SCORING_KEYS)}")
+    try:
+        if raw.get("endpoint_weight") is not None:
+            w_es, w_mm, w_ff = transition_weights_for_endpoint_weight(raw["endpoint_weight"])
+            pb_cfg = replace(pb_cfg, weight_end_start=w_es, weight_mid_mid=w_mm, weight_full_full=w_ff)
+        calib = (raw.get("endpoint_calib_center"), raw.get("endpoint_calib_scale"))
+        if any(v is not None for v in calib):
+            center, scale = resolve_endpoint_transition_calib(None, override=calib)
+            pb_cfg = replace(pb_cfg, transition_endpoint_calib_center=center, transition_endpoint_calib_scale=scale)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+    return pb_cfg
 
 
 def apply_pier_bridge_overrides(
@@ -219,11 +246,13 @@ def apply_pier_bridge_overrides(
             max_non_seed_tracks_per_artist=int(max_non_seed_tracks_per_artist),
         )
 
-    segment_pool_strategy = pb_overrides.get("segment_pool_strategy")
-    if isinstance(segment_pool_strategy, str) and segment_pool_strategy.strip():
+    min_gap_exempt_raw = pb_overrides.get("min_gap_exempt_artist_keys")
+    if isinstance(min_gap_exempt_raw, (list, tuple, set, frozenset)):
         pb_cfg = replace(
             pb_cfg,
-            segment_pool_strategy=str(segment_pool_strategy).strip(),
+            min_gap_exempt_artist_keys=tuple(
+                str(k).strip().lower() for k in min_gap_exempt_raw if str(k or "").strip()
+            ),
         )
 
     segment_pool_max = pb_overrides.get("segment_pool_max")
@@ -261,6 +290,8 @@ def apply_pier_bridge_overrides(
     min_edge_obj = pb_overrides.get("min_edge_objective")
     if isinstance(min_edge_obj, str) and min_edge_obj.strip():
         pb_cfg = replace(pb_cfg, min_edge_objective=min_edge_obj.strip())
+
+    pb_cfg = _apply_transition_scoring(pb_cfg, pb_overrides.get("transition_scoring"))
 
     tail_dp = pb_overrides.get("tail_dp")
     if isinstance(tail_dp, dict):

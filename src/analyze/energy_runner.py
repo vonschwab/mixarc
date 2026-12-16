@@ -111,6 +111,7 @@ _RESULT_RE = re.compile(
     r"ok=(\d+)\s+missing=(\d+)\s+error=(\d+)\s+total=(\d+)"
 )
 _SIDECAR_RE = re.compile(r"^wrote\s+(\S+):")
+_PROCESSED_RE = re.compile(r"^scan pass done:\s+(\d+)\s+tracks\b")
 
 
 def run_energy_scan(
@@ -148,6 +149,9 @@ def run_energy_scan(
             if not line:
                 continue
             logger.info("energy: %s", line)
+            scanned = _PROCESSED_RE.match(line)
+            if scanned:
+                result["processed"] = int(scanned.group(1))
             m = _RESULT_RE.search(line)
             if m:
                 result["ok"], result["missing"], result["error"], result["total"] = (

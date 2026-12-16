@@ -2,10 +2,25 @@
 M3U Playlist Exporter - Exports playlists to M3U format for foobar2000
 """
 import logging
+from collections.abc import Iterable
 from typing import List, Dict, Any
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def write_m3u8(
+    path: Path, entries: Iterable[tuple[str, str, int, str]], *, sonic_variant: str | None = None,
+) -> None:
+    """Write ordered (artist, title, duration in ms, path) entries."""
+    with path.open('w', encoding='utf-8') as stream:
+        stream.write('#EXTM3U\n')
+        for artist, title, duration, filename in entries:
+            seconds = duration // 1000 if duration else -1
+            stream.write(f"#EXTINF:{seconds},{artist} - {title}\n")
+            if sonic_variant is not None:
+                stream.write(f"#EXTVARIANT:{sonic_variant}\n")
+            stream.write(f"{filename}\n")
 
 
 class M3UExporter:
@@ -76,21 +91,10 @@ class M3UExporter:
 
         # Write M3U8 file (UTF-8 encoded extended M3U)
         try:
-            with open(m3u_path, 'w', encoding='utf-8') as f:
-                # Write M3U header
-                f.write('#EXTM3U\n')
-
-                # Write each track
-                for track_info in track_paths:
-                    # Duration in seconds (stored in milliseconds)
-                    duration_sec = track_info['duration'] // 1000 if track_info['duration'] else -1
-
-                    # Write EXTINF line with track info
-                    f.write(f"#EXTINF:{duration_sec},{track_info['artist']} - {track_info['title']}\n")
-                    f.write(f"#EXTVARIANT:{sonic_variant}\n")
-
-                    # Write file path
-                    f.write(f"{track_info['path']}\n")
+            write_m3u8(
+                m3u_path, ((t['artist'], t['title'], t['duration'], t['path']) for t in track_paths),
+                sonic_variant=sonic_variant,
+            )
 
             logger.info(f"Exported {len(track_paths)} tracks to: {m3u_path}")
             return str(m3u_path)

@@ -5,44 +5,73 @@ vec._calibrate_transition_cos, both score_transition_edge (live beam) and the
 audit's _compute_transition_score_raw_and_transformed (via the PierBridgeConfig
 wrapper) route through that one function. This guards the latent divergence the
 old duplicate (x+1)/2 copies would have caused post-fix.
-"""
-import numpy as np
 
-from src.playlist.transition_metrics import TransitionMetricContext, score_transition_edge
+The fixture gives whole, start, mid and end four different vectors and scores
+with the live weights and sigmoids, so a scorer that reads the wrong matrix (or
+swaps start and end) produces a different T and fails here.
+"""
+import pytest
+
 from src.playlist.pier_bridge.config import (
     PierBridgeConfig,
     _compute_transition_score_raw_and_transformed,
 )
-from src.playlist.pier_bridge.vec import _l2_normalize_rows
+from src.playlist.transition_metrics import (
+    DEFAULT_TRANSITION_WEIGHTS,
+    TransitionMetricContext,
+    score_transition_edge,
+    transition_scoring_kwargs,
+)
+from tests.support.transition_fixtures import distinct_random_matrices
 
-CALIB = dict(calib_center=0.32, calib_scale=0.0625, calib_gain=1.0)
+PAIRS = [(0, 1), (2, 4), (3, 5), (6, 7)]
 
 
-def _ctx(Xn):
+def _ctx(m, **swap):
+    parts = {**m, **swap}
     return TransitionMetricContext(
-        X_full=Xn, X_start=Xn, X_mid=Xn, X_end=Xn, X_sonic_norm=Xn,
-        center_transitions=True,
-        weight_end_start=0.7, weight_mid_mid=0.15, weight_full_full=0.15,
-        **CALIB,
+        X_full=parts["whole"], X_start=parts["start"], X_mid=parts["mid"], X_end=parts["end"],
+        X_sonic_norm=parts["whole"], center_transitions=True, **transition_scoring_kwargs("muq"),
     )
 
 
 def _cfg():
-    return PierBridgeConfig(
-        center_transitions=True,
-        weight_end_start=0.7, weight_mid_mid=0.15, weight_full_full=0.15,
-        transition_calib_center=0.32, transition_calib_scale=0.0625, transition_calib_gain=1.0,
-    )
+    return PierBridgeConfig(center_transitions=True)
+
+
+def _audit_T(m, a, b, *, start, end):
+    return _compute_transition_score_raw_and_transformed(a, b, m["whole"], start, m["mid"], end, _cfg())[1]
+
+
+def test_audit_uses_the_live_weights():
+    cfg = _cfg()
+    assert (cfg.weight_end_start, cfg.weight_mid_mid, cfg.weight_full_full) == DEFAULT_TRANSITION_WEIGHTS
 
 
 def test_audit_transformed_equals_beam_T():
-    rng = np.random.default_rng(0)
-    Xn = _l2_normalize_rows(rng.standard_normal((8, 12)).astype(np.float32))
-    ctx = _ctx(Xn)
-    cfg = _cfg()
-    for a, b in [(0, 1), (2, 4), (3, 5), (6, 7)]:
-        _raw, transformed = _compute_transition_score_raw_and_transformed(
-            a, b, ctx.X_full, ctx.X_start, ctx.X_mid, ctx.X_end, cfg
-        )
+    m = distinct_random_matrices()
+    ctx = _ctx(m)
+    for a, b in PAIRS:
         beam_t = score_transition_edge(ctx, a, b)["T"]
-        assert abs(float(transformed) - float(beam_t)) < 1e-9, (a, b, transformed, beam_t)
+        assert abs(float(_audit_T(m, a, b, start=m["start"], end=m["end"])) - float(beam_t)) < 1e-9, (a, b)
+
+
+def test_swapping_start_and_end_changes_the_score():
+    m = distinct_random_matrices()
+    ctx = _ctx(m)
+    moved = [
+        abs(float(_audit_T(m, a, b, start=m["end"], end=m["start"])) - float(score_transition_edge(ctx, a, b)["T"]))
+        for a, b in PAIRS
+    ]
+    assert max(moved) > 0.05, moved
+    swapped_ctx = _ctx(m, start=m["end"], end=m["start"])
+    assert any(
+        abs(score_transition_edge(swapped_ctx, a, b)["T"] - score_transition_edge(ctx, a, b)["T"]) > 0.05
+        for a, b in PAIRS
+    )
+
+
+@pytest.mark.parametrize("a,b", PAIRS)
+def test_scored_values_are_not_saturated(a, b):
+    t = score_transition_edge(_ctx(distinct_random_matrices()), a, b)["T"]
+    assert 0.2 < t < 0.95

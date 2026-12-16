@@ -10,6 +10,8 @@ import os
 import re
 import threading
 import time
+import uuid
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
@@ -18,6 +20,7 @@ from typing import Optional, Any, List, Union, Callable
 # Track whether logging has been configured
 _logging_configured = False
 _run_id: Optional[str] = None
+_request_run_id: ContextVar[Optional[str]] = ContextVar("playlist_request_run_id", default=None)
 _HANDLER_TAG = "_pg_handler"
 _CONSOLE_FMT_NO_RUN_ID = '%(asctime)s | %(levelname)-5s | %(name)s | %(message)s'
 _CONSOLE_FMT_WITH_RUN_ID = '%(asctime)s | %(levelname)-5s | %(name)s | run_id=%(run_id)s | %(message)s'
@@ -32,12 +35,46 @@ _PLAYLIST_LOG_SHORTID_COUNTER = itertools.count(1)
 _ARTIST_UNSAFE_RE = re.compile(r'[^A-Za-z0-9_-]')
 _ARTIST_MAX_LEN = 40
 
+_CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|client[_-]?secret|secret|password|authorization|auth)"
+_CREDENTIAL_VALUE = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;}\]]+)'''
+_CREDENTIAL_PAIR = re.compile(
+    rf"(?P<prefix>[\"']?{_CREDENTIAL_NAME}[\"']?\s*[:=]\s*)(?P<value>{_CREDENTIAL_VALUE})", re.IGNORECASE,
+)
+_CREDENTIAL_FLAG = re.compile(rf"(?P<prefix>--?{_CREDENTIAL_NAME}\s+)(?P<value>{_CREDENTIAL_VALUE})", re.IGNORECASE)
+_AUTH_CREDENTIAL = re.compile(r"(\b(?:Bearer|Basic)\s+)([^\s\"',;]+)", re.IGNORECASE)
+
+
+def redact_credentials(value: Any) -> str:
+    """Redact credentials after interpolation, retaining paths and useful URL fields."""
+    text = "" if value is None else str(value)
+    text = _AUTH_CREDENTIAL.sub(r"\1***REDACTED***", text)
+    def replace(match: re.Match) -> str:
+        secret = match.group("value")
+        quote = secret[0] if secret[0] in "\"'" else ""
+        return f'{match.group("prefix")}{quote}***REDACTED***{quote}'
+
+    text = _CREDENTIAL_PAIR.sub(replace, text)
+    return _CREDENTIAL_FLAG.sub(replace, text)
+
+
+class CredentialRedactingFormatter(logging.Formatter):
+    """Protect all owned outputs, including %-arguments and exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_credentials(super().format(record))
+
+
+def quiet_http_logging() -> None:
+    """Keep request URLs out of DEBUG logs for both CLI and worker entry points."""
+    for name in ("urllib3", "urllib3.connectionpool", "requests", "musicbrainzngs", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
 
 class RunIdFilter(logging.Filter):
     """Inject run_id into every log record."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.run_id = _run_id or "-"
+        record.run_id = _request_run_id.get() or _run_id or "-"
         return True
 
 
@@ -45,6 +82,16 @@ def set_run_id(run_id: Optional[str]) -> None:
     """Set a global run_id used by log records."""
     global _run_id
     _run_id = run_id
+
+
+@contextmanager
+def run_id_context(run_id: str):
+    """Isolate one request's correlation ID and restore it even on cancellation."""
+    token = _request_run_id.set(str(run_id))
+    try:
+        yield
+    finally:
+        _request_run_id.reset(token)
 
 
 def set_log_level(level: Union[str, int]) -> None:
@@ -78,7 +125,7 @@ def get_log_level() -> str:
 
 
 def _build_formatter(fmt: str, datefmt: Optional[str] = None) -> logging.Formatter:
-    return logging.Formatter(fmt, datefmt=datefmt)
+    return CredentialRedactingFormatter(fmt, datefmt=datefmt)
 
 
 def configure_logging(
@@ -113,6 +160,8 @@ def configure_logging(
 
     if run_id:
         set_run_id(run_id)
+    elif _run_id is None:
+        set_run_id(str(uuid.uuid4()))
 
     if _logging_configured and not force:
         return
@@ -168,8 +217,7 @@ def configure_logging(
         root.addHandler(file_handler)
 
     # Quiet noisy third-party loggers
-    for noisy in ['urllib3', 'requests', 'musicbrainzngs', 'httpx']:
-        logging.getLogger(noisy).setLevel(logging.WARNING)
+    quiet_http_logging()
 
     _logging_configured = True
 
@@ -593,6 +641,29 @@ def playlist_log_file(
     dir: Optional[Union[str, Path]] = None,
     level: int = logging.DEBUG,
 ):
+    scoped_id = str(request_id or uuid.uuid4())
+    with run_id_context(scoped_id):
+        with _playlist_log_file_handler(artist, scoped_id, enabled=enabled, dir=dir, level=level) as path:
+            started = time.monotonic()
+            outcome = "interrupted"
+            try:
+                yield path
+                outcome = "success"
+            finally:
+                logging.getLogger(__name__).info(
+                    "Playlist request finished: status=%s elapsed_s=%.3f", outcome, time.monotonic() - started,
+                )
+
+
+@contextmanager
+def _playlist_log_file_handler(
+    artist: Optional[Any],
+    request_id: Optional[Any],
+    *,
+    enabled: bool = True,
+    dir: Optional[Union[str, Path]] = None,
+    level: int = logging.DEBUG,
+):
     """Attach a per-playlist DEBUG FileHandler to the root logger for the
     duration of the block, then detach and close it.
 
@@ -611,10 +682,17 @@ def playlist_log_file(
         base_dir.mkdir(parents=True, exist_ok=True)
         path = make_playlist_log_path(artist, request_id, dir=base_dir)
 
-        handler = logging.FileHandler(path, encoding="utf-8")
+        base_path = path
+        while True:
+            try:
+                handler = logging.FileHandler(path, mode="x", encoding="utf-8")
+                break
+            except FileExistsError:
+                path = base_path.with_stem(f"{base_path.stem}_{next(_PLAYLIST_LOG_SHORTID_COUNTER):06d}")
         handler.setLevel(level)
         handler.setFormatter(_build_formatter(_FILE_FMT_WITH_RUN_ID, datefmt='%Y-%m-%d %H:%M:%S'))
         handler.addFilter(RunIdFilter())
+        handler.addFilter(lambda record: record.run_id == str(request_id))
         setattr(handler, _PLAYLIST_HANDLER_TAG, True)
 
         logging.getLogger().addHandler(handler)

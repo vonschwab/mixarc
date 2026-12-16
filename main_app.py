@@ -79,6 +79,8 @@ class PlaylistApp:
                 api_key=self.config.lastfm_api_key,
                 username=self.config.lastfm_username,
                 db_path=resolve_database_path(self.config),
+                history_refresh_budget_s=self.config.get('lastfm', 'history_refresh_budget_s', default=5.0),
+                history_cache_ttl_s=self.config.get('lastfm', 'history_cache_ttl_s', default=60.0),
             )
         else:
             self.logger.info("Last.FM credentials missing; skipping Last.FM client (history will be local-only).")
@@ -442,7 +444,7 @@ class PlaylistApp:
                 header("PLAYLIST GENERATION FAILED", f"Genre: {genre_name}")
                 section("POSSIBLE REASONS")
                 bullet("Genre not found in your library")
-                bullet("Genre has too few tracks (need at least 4)")
+                bullet("Too few playable tracks for the selected genre strategy")
                 bullet("Check suggestions above for similar genres")
                 blank()
                 return
@@ -583,6 +585,11 @@ def main():
         "--genre",
         type=str,
         help='Generate a single playlist for a specific genre (e.g., --genre "new age")'
+    )
+    parser.add_argument(
+        "--genre-strategy",
+        choices=("character", "related"),
+        help="Select by sonic character or by related genre tags (named genres only).",
     )
     parser.add_argument(
         "--track",
@@ -828,6 +835,10 @@ def main():
                 )
         elif generation_request.mode == "genre" and generation_request.genre:
             # Single genre mode
+            if args.genre_strategy is not None:
+                app.config.config.setdefault("playlists", {}).setdefault("genre_playlist", {})["strategy"] = (
+                    args.genre_strategy
+                )
             with playlist_log_file(
                 generation_request.genre, None,
                 enabled=log_enabled, dir=log_dir, level=log_level,

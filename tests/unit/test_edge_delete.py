@@ -10,6 +10,7 @@ from src.playlist.pier_bridge.config import PierBridgeConfig
 from src.playlist.pier_bridge_builder import build_pier_bridge_playlist
 from src.playlist.pipeline.pier_bridge_overrides import apply_pier_bridge_overrides
 from src.playlist.repair.edge_delete import delete_broken_edges
+from tests.support.transition_fixtures import rotated_segments
 
 
 def _score(pairs, default=0.9):
@@ -194,6 +195,7 @@ def _outlier_bundle() -> ArtifactBundle:
     pts = [vec(0), vec(250), vec(5), vec(15)]
     X = np.array(pts, dtype=float)
     n = X.shape[0]
+    seg = rotated_segments(X)  # intro, middle and outro differ from the whole track
     track_ids = np.array([f"t{i}" for i in range(n)], dtype=object)
     return ArtifactBundle(
         artifact_path=Path("fake.npz"),
@@ -202,9 +204,9 @@ def _outlier_bundle() -> ArtifactBundle:
         track_artists=np.array([f"Artist {i}" for i in range(n)], dtype=object),
         track_titles=np.array([f"Track {i}" for i in range(n)], dtype=object),
         X_sonic=X,
-        X_sonic_start=X,
-        X_sonic_mid=X,
-        X_sonic_end=X,
+        X_sonic_start=seg["start"],
+        X_sonic_mid=seg["mid"],
+        X_sonic_end=seg["end"],
         X_genre_raw=np.eye(n, dtype=float),
         X_genre_smoothed=np.eye(n, dtype=float),
         genre_vocab=np.array([f"g{i}" for i in range(n)], dtype=object),
@@ -260,3 +262,28 @@ def test_edge_delete_disabled_leaves_broken_edge_and_full_length():
     assert result.stats["edge_delete_enabled"] is False
     assert result.stats["edge_delete_applied"] is False
     assert result.stats["edge_delete_log"] == []
+
+
+
+def _duration_log_line(caplog, **cfg_overrides):
+    cfg = PierBridgeConfig(
+        transition_floor=-1.0, bridge_floor=-1.0, progress_enabled=False, center_transitions=False,
+        collapse_segment_pool_by_artist=False, genre_steering_enabled=False, edge_repair_enabled=False,
+        edge_delete_enabled=False, **cfg_overrides,
+    )
+    bundle = _outlier_bundle()
+    with caplog.at_level("INFO", logger="src.playlist.pier_bridge_builder"):
+        build_pier_bridge_playlist(
+            seed_track_ids=["t0", "t3"], total_tracks=4, bundle=bundle,
+            candidate_pool_indices=[1, 2], cfg=cfg, X_genre_smoothed=bundle.X_genre_smoothed,
+        )
+    return next(r.getMessage() for r in caplog.records if "Corridor beam duration penalty" in r.getMessage())
+
+
+def test_inactive_duration_penalty_log_names_the_real_reason(caplog):
+    assert "duration_penalty_enabled=False" in _duration_log_line(caplog, duration_penalty_enabled=False)
+    caplog.clear()
+    # Enabled, but the bundle carries no durations: the knob cannot act, and the line must say why.
+    line = _duration_log_line(caplog, duration_penalty_enabled=True)
+    assert "duration_penalty_enabled=True" not in line
+    assert "no seed track has a known duration" in line

@@ -37,9 +37,12 @@ def _gen(mini_pier: bool):
 @pytest.mark.integration
 @pytest.mark.slow
 @_req
-def test_mini_pier_off_matches_baseline_length():
+def test_mini_pier_off_stays_in_the_length_band():
     load_artifact_bundle.cache_clear()
-    assert len(_gen(mini_pier=False).track_ids) == 30
+    n = len(_gen(mini_pier=False).track_ids)
+    # Variable bridge length is add-only, up to flex=2 tracks on each of at most 3
+    # segments: length is a soft band, not an exact target.
+    assert 30 <= n <= 30 + 2 * 3
 
 
 @pytest.mark.integration
@@ -50,5 +53,8 @@ def test_mini_pier_on_generates_and_changes_ordering():
     off = _gen(mini_pier=False).track_ids
     load_artifact_bundle.cache_clear()
     on = _gen(mini_pier=True).track_ids
-    assert len(on) == 30                 # length preserved (waypoints take interior slots)
+    # Waypoints take interior slots, so they add no length of their own. Variable
+    # bridge length (live default, add-only) may still add up to flex=2 tracks on
+    # each of at most 3 segments; total length is a soft band, not an exact target.
+    assert 30 <= len(on) <= 30 + 2 * 3
     assert list(on) != list(off)         # the flag actually changed the playlist

@@ -7,9 +7,12 @@ by path like tests/test_reuse_first_reminder.py.
 
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
+
+import pytest
 
 _HOOK = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -19,6 +22,18 @@ _spec = importlib.util.spec_from_file_location("git_shared_checkout_guard", _HOO
 assert _spec is not None and _spec.loader is not None, f"hook not found at {_HOOK}"
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)
+
+
+@pytest.fixture(autouse=True)
+def _canonical_on_master(monkeypatch):
+    """Pin the environment the hook reads so verdicts do not depend on the checkout.
+
+    The off-master commit warning reads the real .git/HEAD (a feature branch or a
+    detached HEAD in CI) and keeps a once-per-session marker file in the temp dir.
+    Tests that exercise the warning override these two seams themselves.
+    """
+    monkeypatch.setattr(hook, "_current_branch", lambda: "master")
+    monkeypatch.setattr(hook, "_already_fired", lambda *a: False)
 
 
 def _verdict(command):
@@ -202,15 +217,26 @@ def test_multiline_bare_commit_still_denied():
 
 # ------------------------------ end-to-end stdin -> stdout ------------------------------
 
-def _run(payload):
+def _run(payload, project_dir=None):
+    env = dict(os.environ)
+    if project_dir is not None:
+        env["CLAUDE_PROJECT_DIR"] = str(project_dir)
     proc = subprocess.run(
         [sys.executable, str(_HOOK)],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
         timeout=15,
+        env=env,
     )
     return proc.stdout.strip()
+
+
+def _fake_checkout(root, head):
+    """A directory whose .git/HEAD is `head` -- all the hook reads of the checkout."""
+    (root / ".git").mkdir()
+    (root / ".git" / "HEAD").write_text(head + "\n", encoding="utf-8")
+    return root
 
 
 def test_e2e_deny_emits_permission_decision():
@@ -219,11 +245,26 @@ def test_e2e_deny_emits_permission_decision():
     assert parsed["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_e2e_safe_commit_is_silent():
+def test_e2e_safe_commit_is_silent_on_master(tmp_path):
+    checkout = _fake_checkout(tmp_path, "ref: refs/heads/master")
     out = _run(
-        {"tool_name": "Bash", "tool_input": {"command": "git commit --only -- x.py -m 'y'"}}
+        {"tool_name": "Bash", "tool_input": {"command": "git commit --only -- x.py -m 'y'"}},
+        project_dir=checkout,
     )
     assert out == ""
+
+
+def test_e2e_safe_commit_warns_off_master(tmp_path):
+    checkout = _fake_checkout(tmp_path, "ref: refs/heads/feat/other")
+    out = _run(
+        {
+            "session_id": "pytest-offmaster-e2e-" + tmp_path.name,
+            "tool_name": "Bash",
+            "tool_input": {"command": "git commit --only -- x.py -m 'y'"},
+        },
+        project_dir=checkout,
+    )
+    assert "feat/other" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
 
 
 def test_e2e_non_git_command_ignored():

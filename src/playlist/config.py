@@ -11,6 +11,10 @@ AlphaSchedule = Literal["constant", "arc"]
 
 _logger = logging.getLogger(__name__)
 
+# Strength of the Instrumental checkbox: penalty = weight * P(voice). One value
+# for the pool, the beam and every config default.
+DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT = 1.5
+
 
 def resolve_cohesion_mode(playlists_cfg: Optional[dict]) -> "Mode":
     """
@@ -87,7 +91,7 @@ class CandidatePoolConfig:
     # overrides['pier_bridge'] section in default_ds_config() below, so one
     # config source feeds both the pool (this field) and the beam edge (Task 6/7).
     instrumental_enabled: bool = False
-    instrumental_penalty_weight: float = 0.0
+    instrumental_penalty_weight: float = DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
 
 
 @dataclass(frozen=True)
@@ -100,7 +104,6 @@ class ConstructionConfig:
     alpha_end: float
     arc_midpoint: float
     beta: float
-    gamma: float
     hard_floor: bool
     transition_gamma: float
     transition_floor: float
@@ -484,7 +487,7 @@ def default_ds_config(
     - min_gap: strict(3), narrow(3), dynamic(6), discover(9)
     - floors roughly: strict ~0.40, narrow ~0.35, dynamic ~0.28, discover ~0.22
     - hard_floor True only for dynamic
-    - pick sensible defaults for top_m and alpha/beta/gamma aligned with current experiments
+    - pick sensible defaults for top_m and alpha/beta aligned with current experiments
     Compute max_per_artist_final = ceil(L * max_artist_fraction_final) later in code.
 
     Args:
@@ -646,7 +649,7 @@ def default_ds_config(
             float(pier_bridge_raw.get("instrumental_penalty_weight"))
             if isinstance(pier_bridge_raw.get("instrumental_penalty_weight"), (int, float))
             and not isinstance(pier_bridge_raw.get("instrumental_penalty_weight"), bool)
-            else 0.0
+            else DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
         ),
     )
 
@@ -676,11 +679,6 @@ def default_ds_config(
         beta=scoring.get(
             "beta",
             {"strict": 0.50, "narrow": 0.55, "dynamic": 0.58, "discover": 0.62}[mode],
-        ),
-        gamma=scoring.get(
-            "gamma",
-            # Dial back diversity bonus to favor tighter cohesion.
-            {"strict": 0.005, "narrow": 0.01, "dynamic": 0.025, "discover": 0.06}[mode],
         ),
         hard_floor=constraints.get(
             "hard_floor",

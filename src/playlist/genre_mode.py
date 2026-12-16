@@ -300,7 +300,9 @@ def centrality_by_index(
     if not gids:
         return {}
     placeholders = ",".join("?" for _ in gids)
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    from pathlib import Path
+
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = conn.execute(
             "SELECT t.track_id, "

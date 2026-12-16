@@ -89,6 +89,12 @@ SEEDS = [
     "b587eb56fa1e173138152bf09565eb80",  # Bill Callahan - Let's Move to the Country
 ]
 
+# Variable-bridge flex used by the re-entry generation. Pinned in the overrides
+# below so the length band the test asserts is derived from the exact values the
+# run used, not from whatever the config happens to hold.
+_REENTRY_FLEX = PierBridgeConfig().variable_bridge_flex
+_REENTRY_MAX_FLEX_SEGMENTS = 3
+
 CORRIDOR_OVERRIDES = {
     "playlists": {"ds_pipeline": {"pier_bridge": {"pooling": "corridor"}}},
 }
@@ -152,7 +158,12 @@ def _cached_reentry_generation():
     to nominal and the re-entry precondition would silently narrow without
     either test's override changing.
 
-    ``constraints.transition_floor: 0.80`` is ALSO manufactured, and pins a
+    ``constraints.transition_floor: 0.95`` is ALSO manufactured (it was 0.80
+    until 2026-12-15: the transition score's scale rose when the end->start term
+    got its own sigmoid, and at 0.80 one of segment 3's two length builds cleared
+    the floor outright, so its ladder ran once and the re-entry check below went
+    vacuous; 0.95 keeps every build under the floor). The notes that follow
+    describe the original 0.80 probe on the older scale. It pins a
     SEPARATE re-entry axis from variable_bridge_min_edge: the latter drives
     ``choose_segment_length`` to try more than one interior LENGTH for
     segment 2 (nominal=4, chosen=5); the former is what
@@ -198,9 +209,10 @@ def _cached_reentry_generation():
             "pier_bridge": {
                 **CORRIDOR_OVERRIDES["playlists"]["ds_pipeline"]["pier_bridge"],
                 "variable_bridge_min_edge": 0.95,
-                "variable_bridge_max_flex_segments": 3,
+                "variable_bridge_flex": _REENTRY_FLEX,
+                "variable_bridge_max_flex_segments": _REENTRY_MAX_FLEX_SEGMENTS,
             },
-            "constraints": {"transition_floor": 0.80},
+            "constraints": {"transition_floor": 0.95},
         }}
     }
 
@@ -283,13 +295,14 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
     load_artifact_bundle.cache_clear()
     bundle = load_artifact_bundle(str(ART), sonic_variant_override=sonic_variant)
 
-    # 20 (nominal) or 21: variable_bridge_length is add-only -- one segment may
-    # legitimately flex one track longer under this fixture's corridor width,
-    # same relaxation precedent as test_gui_fidelity_regressions.py's
-    # test_hard_seed_pair_never_fails (>= 30) and the Phase 1 min_gap fix's
-    # forward-pier-gap blocking, which can shrink a segment's pool by exactly
-    # one candidate.
-    assert len(res.track_ids) in (20, 21), f"expected 20 or 21 tracks, got {len(res.track_ids)}"
+    # Total length is a soft band: variable_bridge_length is add-only, so each of at
+    # most `variable_bridge_max_flex_segments` segments may flex up to
+    # `variable_bridge_flex` tracks longer than the nominal 20.
+    max_len = 20 + _REENTRY_FLEX * _REENTRY_MAX_FLEX_SEGMENTS
+    assert 20 <= len(res.track_ids) <= max_len, (
+        f"expected 20..{max_len} tracks (nominal 20 + {_REENTRY_FLEX} x "
+        f"{_REENTRY_MAX_FLEX_SEGMENTS} flexing segments), got {len(res.track_ids)}"
+    )
 
     playlist_stats = res.playlist_stats.get("playlist", {})
     assert playlist_stats.get("pooling_strategy") == "corridor"

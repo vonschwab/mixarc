@@ -3,7 +3,6 @@
 Tests extracted scoring functions from pier_bridge_builder.py (Phase 3.1).
 
 Coverage:
-- Bridge scoring
 - Constraint validation
 
 (Transition scoring lives in src/playlist/transition_metrics.py; its behaviour
@@ -14,83 +13,16 @@ src/playlist/scoring/transition_scoring.py duplicate was removed.)
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 # Add repo root to path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.playlist.scoring import (
-    compute_bridgeability_score,
     TransitionWeights,
     ScoringConstraints,
     SeedOrderingConfig,
 )
-
-
-# =============================================================================
-# Bridge Scoring Tests
-# =============================================================================
-
-class TestBridgeScoring:
-    """Test bridgeability scoring."""
-
-    def test_perfect_bridgeability(self):
-        """Test bridgeability with perfect alignment."""
-        X_full = np.array([[1.0, 0.0], [1.0, 0.0]])
-
-        score = compute_bridgeability_score(
-            idx_a=0, idx_b=1,
-            X_full_norm=X_full, X_start_norm=None, X_end_norm=None
-        )
-
-        # Both direct and full similarity are 1.0
-        # Expected: 0.6 * 1.0 + 0.4 * 1.0 = 1.0
-        assert abs(score - 1.0) < 0.01
-
-    def test_orthogonal_bridgeability(self):
-        """Test bridgeability with orthogonal vectors."""
-        X_full = np.array([[1.0, 0.0], [0.0, 1.0]])
-
-        score = compute_bridgeability_score(
-            idx_a=0, idx_b=1,
-            X_full_norm=X_full, X_start_norm=None, X_end_norm=None
-        )
-
-        # Both similarities are 0.0
-        assert abs(score - 0.0) < 0.01
-
-    def test_bridgeability_with_segments(self):
-        """Test bridgeability using end-start segments."""
-        X_full = np.array([[1.0, 0.0], [0.8, 0.6]])   # Moderate similarity
-        X_start = np.array([[1.0, 0.0], [1.0, 0.0]])  # Perfect start
-        X_end = np.array([[0.0, 1.0], [1.0, 0.0]])    # Orthogonal end-start
-
-        score = compute_bridgeability_score(
-            idx_a=0, idx_b=1,
-            X_full_norm=X_full, X_start_norm=X_start, X_end_norm=X_end
-        )
-
-        # Direct (end-start): 0.0, Full: 0.8
-        # Note: [1,0]·[0.8,0.6] = 0.8, not 0.96
-        # Expected: 0.6 * 0.0 + 0.4 * 0.8 = 0.32
-        assert abs(score - 0.32) < 0.01
-
-    def test_bridgeability_favors_direct_transition(self):
-        """Test that direct transition is weighted more than full similarity."""
-        X_full = np.array([[1.0, 0.0], [0.707, 0.707]])
-        X_start = np.array([[1.0, 0.0], [1.0, 0.0]])   # Perfect direct
-        X_end = np.array([[1.0, 0.0], [1.0, 0.0]])     # Perfect direct
-
-        score = compute_bridgeability_score(
-            idx_a=0, idx_b=1,
-            X_full_norm=X_full, X_start_norm=X_start, X_end_norm=X_end
-        )
-
-        # Direct: 1.0, Full: ~0.707
-        # Expected: 0.6 * 1.0 + 0.4 * 0.707 = 0.8828
-        expected = 0.6 * 1.0 + 0.4 * 0.707
-        assert abs(score - expected) < 0.01
 
 
 # =============================================================================

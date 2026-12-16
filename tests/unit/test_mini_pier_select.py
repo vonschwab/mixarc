@@ -60,3 +60,69 @@ def test_respects_max_waypoints_cap():
                              max_interior=3, margin=0.30, k_broad=30,
                              exclude_base=frozenset(), max_waypoints=2)
     assert len(seq) - 2 <= 2                  # never more than max_waypoints inserted
+
+
+# --- Tag steering: waypoints lean toward the steered tags (a nudge, not a gate) ---
+
+def _steering_fixture():
+    # Piers A and B; candidates 2-5 all sit smoothly between them, 6 is a distant
+    # outlier. Affinity ranks 4 > 2 > 3 > 5, and gives the outlier the highest
+    # affinity of all, so only the smoothness floor keeps it out.
+    X = _unit([
+        [1, 0, 0, 0],       # 0 pier A
+        [0, 1, 0, 0],       # 1 pier B
+        [1, 1, 0.0, 0],     # 2 the blur center
+        [1, 1, 0.6, 0],     # 3 the unsteered pick (least central)
+        [1, 1, 0.2, 0],     # 4
+        [1, 1, 0.1, 0],     # 5
+        [0, 0, 1, 1],       # 6 distant outlier
+    ])
+    affinity = np.array([0.0, 0.0, 0.8, 0.2, 0.9, 0.1, 5.0])
+    return X, affinity
+
+
+def test_steering_picks_from_the_most_tag_like_smooth_candidates():
+    X, affinity = _steering_fixture()
+    cands = [2, 3, 4, 5, 6]
+    assert select_waypoint(0, 1, cands, X, margin=0.12, k_broad=5) == 3
+    # Top half of the four smooth candidates by affinity = {4, 2}; the usual
+    # anti-center pick is then made among those two, so the winner is the
+    # less central 2 and not simply the highest-affinity 4.
+    got = select_waypoint(0, 1, cands, X, margin=0.12, k_broad=5,
+                          prefer_score=affinity, prefer_top_fraction=0.5)
+    assert got == 2
+
+
+def test_steering_never_admits_a_candidate_below_the_smoothness_floor():
+    X, affinity = _steering_fixture()
+    for fraction in (0.01, 0.25, 0.5):
+        got = select_waypoint(0, 1, [2, 3, 4, 5, 6], X, margin=0.12, k_broad=5,
+                              prefer_score=affinity, prefer_top_fraction=fraction)
+        assert got != 6, f"the off-floor outlier won at fraction={fraction}"
+    # The narrowest setting is the single most tag-like smooth candidate.
+    assert select_waypoint(0, 1, [2, 3, 4, 5, 6], X, margin=0.12, k_broad=5,
+                           prefer_score=affinity, prefer_top_fraction=0.01) == 4
+
+
+def test_steering_at_full_fraction_or_without_a_score_is_the_unsteered_pick():
+    X, affinity = _steering_fixture()
+    cands = [2, 3, 4, 5, 6]
+    unsteered = select_waypoint(0, 1, cands, X, margin=0.12, k_broad=5)
+    assert select_waypoint(0, 1, cands, X, margin=0.12, k_broad=5,
+                           prefer_score=affinity, prefer_top_fraction=1.0) == unsteered
+    assert select_waypoint(0, 1, cands, X, margin=0.12, k_broad=5,
+                           prefer_score=None, prefer_top_fraction=0.25) == unsteered
+
+
+def test_plan_passes_steering_to_every_waypoint_it_places():
+    rng = np.random.default_rng(0)
+    X = _unit(rng.normal(size=(60, 8)) + np.array([3, 0, 0, 0, 0, 0, 0, 0]))
+    affinity = rng.normal(size=60)
+    plain = plan_pier_sequence([0, 1], 20, list(range(2, 60)), X,
+                               max_interior=5, margin=0.12, k_broad=150)
+    steered = plan_pier_sequence([0, 1], 20, list(range(2, 60)), X,
+                                 max_interior=5, margin=0.12, k_broad=150,
+                                 prefer_score=affinity, prefer_top_fraction=0.1)
+    assert len(steered) == len(plain) > 2          # same structure, only the picks move
+    way = lambda seq: [i for i in seq if i not in (0, 1)]  # noqa: E731
+    assert float(np.mean(affinity[way(steered)])) > float(np.mean(affinity[way(plain)]))

@@ -143,6 +143,11 @@ def generate_like_gui(
     length: Optional[int] = None,
     random_seed: int = 0,
     config_overrides: Optional[dict[str, Any]] = None,
+    seed_artist_keys: Optional[list[str]] = None,
+    excluded_track_ids: Optional[set[str]] = None,
+    artist_style_enabled: bool = False,
+    artist_playlist: bool = False,
+    seed_locks: Optional[dict[str, int]] = None,
     **ui_kwargs: Any,
 ):
     """Generate a seeds-mode playlist exactly as the GUI worker resolves config.
@@ -151,11 +156,19 @@ def generate_like_gui(
     (cohesion_mode, genre_mode, sonic_mode, pace_mode, artist_spacing, ...).
     ``config_overrides``: see ``resolve_gui_overrides`` — thin post-policy passthrough
     for tests that need to perturb one config.yaml leaf directly.
+    ``seed_artist_keys``: per-seed artist keys, as ``src.playlist_web.app``'s
+    ``_resolve_seed_artist_keys`` resolves them from the DB. Drives DJ-bridging
+    eligibility AND the same-artist min_gap-exemption policy branch — omit only
+    when the scenario under test doesn't care about either.
     Returns the DsRunResult from generate_playlist_ds.
     """
     ui = ui or gui_ui_state(**ui_kwargs)
-    ds_overrides = resolve_gui_overrides(ui, config_path=config_path, config_overrides=config_overrides)
-    genre_params = resolve_gui_genre_params(ui, config_path=config_path, config_overrides=config_overrides)
+    ds_overrides = resolve_gui_overrides(
+        ui, config_path=config_path, seed_artist_keys=seed_artist_keys, config_overrides=config_overrides
+    )
+    genre_params = resolve_gui_genre_params(
+        ui, config_path=config_path, seed_artist_keys=seed_artist_keys, config_overrides=config_overrides
+    )
     art = artifact_path or resolved_artifact_path(config_path)
     seeds = list(seeds)
     return generate_playlist_ds(
@@ -167,8 +180,10 @@ def generate_like_gui(
         length=length if length is not None else int(ui.track_count),
         random_seed=random_seed,
         overrides=ds_overrides,
-        artist_style_enabled=False,
-        artist_playlist=False,
+        excluded_track_ids=excluded_track_ids,
+        artist_style_enabled=artist_style_enabled,
+        artist_playlist=artist_playlist,
+        seed_locks=seed_locks,
         **genre_params,
     )
 

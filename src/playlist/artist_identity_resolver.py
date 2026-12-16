@@ -250,6 +250,29 @@ def resolve_artist_identity_keys(
     return identity_keys
 
 
+def resolve_canonical_artist_keys(
+    artist_str: str,
+    cfg: ArtistIdentityConfig,
+) -> Set[str]:
+    """``resolve_artist_identity_keys`` plus the user's manual alias links.
+
+    This is THE identity every artist-diversity constraint compares on (the
+    beam's per-segment `used_artists`, cross-segment min_gap, the One Each cap,
+    edge repair, and post-order validation). An alias link is a full identity
+    merge (`data/artist_aliases.yaml`): "OCS" and "Thee Oh Sees" must resolve to
+    one key here, or a constraint that counts artists counts them twice.
+
+    With no alias links ``resolve_alias`` is the identity function, so this
+    returns exactly what ``resolve_artist_identity_keys`` returns.
+
+    Sibling links are deliberately NOT folded in: siblings constrain proximity
+    only (see ``src/playlist/spacing.py``), they are still separate artists.
+    """
+    from src.playlist.artist_aliases import resolve_alias
+
+    return {resolve_alias(key) for key in resolve_artist_identity_keys(artist_str, cfg)}
+
+
 def format_identity_keys_for_logging(keys: Set[str], max_keys: int = 3) -> str:
     """
     Format identity keys for logging output.

@@ -73,6 +73,15 @@ def _clean_list(value: Optional[list[Any]]) -> list[str]:
     return [text for item in value if (text := _clean_text(item))]
 
 
+def _clean_positions(value: Any) -> dict[str, int]:
+    """Seed locks as {track_id: position}. Keys are cleaned; values pass through
+    untouched so the pier-bridge builder can name an unusable one in the playlist's
+    warnings instead of it vanishing here."""
+    if not isinstance(value, dict):
+        return {}
+    return {text: pos for key, pos in value.items() if (text := _clean_text(key))}
+
+
 def _clean_stages(value: Optional[list[Any]]) -> list[AnalyzeLibraryStage]:
     requested = _clean_list(value)
     allowed = set(ANALYZE_LIBRARY_STAGE_ORDER)
@@ -106,6 +115,9 @@ class GeneratePlaylistRequest:
     popular_seeds_mode: str = "off"
     popularity_mode: str = "off"  # Oops All Bangers: off / on / oops
     seed_epoch: int = 0
+    genre_strategy: Optional[str] = None
+    seed_positions: dict[str, int] = field(default_factory=dict)
+    """Seeds mode: {seed track id: slot in the final seed order}, 0 first, -1 last."""
 
     @classmethod
     def from_ui_state(
@@ -160,6 +172,8 @@ class GeneratePlaylistRequest:
             popular_seeds_mode=str(args.get("popular_seeds_mode") or "off"),
             popularity_mode=str(args.get("popularity_mode") or "off"),
             seed_epoch=int(args.get("seed_epoch", 0)),
+            genre_strategy=_clean_text(args.get("genre_strategy")),
+            seed_positions=_clean_positions(args.get("seed_positions")),
         )
 
     @classmethod
@@ -209,6 +223,7 @@ class GeneratePlaylistRequest:
         optional_values = {
             "artist": _clean_text(self.artist),
             "genre": _clean_text(self.genre),
+            "genre_strategy": _clean_text(self.genre_strategy) if self.mode == "genre" else None,
             "track": _clean_text(self.track),
             "genre_mode": _clean_text(self.genre_mode),
             "sonic_mode": _clean_text(self.sonic_mode),
@@ -242,6 +257,9 @@ class GeneratePlaylistRequest:
             args["popularity_mode"] = str(self.popularity_mode)
         if self.seed_epoch:
             args["seed_epoch"] = int(self.seed_epoch)
+        seed_positions = _clean_positions(self.seed_positions)
+        if self.mode == "seeds" and seed_positions:
+            args["seed_positions"] = seed_positions
         return args
 
     def validation_error(self) -> Optional[str]:
@@ -249,6 +267,8 @@ class GeneratePlaylistRequest:
             return "Enter an artist before generating."
         if self.mode == "genre" and not _clean_text(self.genre):
             return "Enter a genre before generating."
+        if self.mode == "genre" and self.genre_strategy not in {None, "character", "related"}:
+            return "Choose Sonic character or Related genres."
         if self.mode == "seeds" and not (_clean_list(self.seed_tracks) or _clean_list(self.seed_track_ids)):
             return "Add at least one seed track before generating."
         return None

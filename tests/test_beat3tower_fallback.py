@@ -70,7 +70,7 @@ def test_beat3tower_timegrid_mode(monkeypatch, tmp_path):
         return y, sr
 
     monkeypatch.setattr(librosa.beat, "beat_track", fake_beat_track)
-    monkeypatch.setattr(librosa.beat, "tempo", fake_tempo)
+    monkeypatch.setattr(librosa.feature, "tempo", fake_tempo)
     monkeypatch.setattr(librosa, "load", fake_load)
 
     path = tmp_path / "timegrid.wav"
@@ -83,8 +83,50 @@ def test_beat3tower_timegrid_mode(monkeypatch, tmp_path):
     _assert_schema(result, "beat3tower_timegrid")
     meta = result["metadata"]
     assert meta["beat_mode"] == "timegrid"
-    assert meta["tempo_source"] in ("onset_tempo", "default")
+    assert meta["tempo_source"] == "onset_tempo"
     assert meta["timegrid_period_sec"] is not None
+    assert meta["timegrid_period_sec"] == pytest.approx(60.0 / 80.0, rel=0.05)
+
+
+def test_estimate_tempo_uses_current_librosa_api(monkeypatch):
+    calls = {}
+
+    def fake_tempo(*_args, **kwargs):
+        calls["kwargs"] = kwargs
+        return np.array([96.0])
+
+    monkeypatch.setattr(librosa.feature, "tempo", fake_tempo)
+    extractor = Beat3TowerExtractor(Beat3TowerConfig())
+    tempo, source = extractor._estimate_tempo(np.zeros(22050, dtype=np.float32) + 0.1)
+
+    assert (tempo, source) == (96.0, "onset_tempo")
+    assert "onset_envelope" in calls["kwargs"]
+
+
+def test_estimate_tempo_falls_back_to_legacy_location(monkeypatch):
+    # librosa < 0.10 only has librosa.beat.tempo.
+    monkeypatch.setattr(librosa.feature, "tempo", None)
+    monkeypatch.setattr(
+        librosa.beat, "tempo", lambda *_a, **_k: np.array([111.0]), raising=False
+    )
+    extractor = Beat3TowerExtractor(Beat3TowerConfig())
+    tempo, source = extractor._estimate_tempo(np.zeros(22050, dtype=np.float32) + 0.1)
+
+    assert (tempo, source) == (111.0, "onset_tempo")
+
+
+def test_estimate_tempo_failure_is_logged_not_silent(monkeypatch, caplog):
+    def broken_tempo(*_args, **_kwargs):
+        raise RuntimeError("tempo backend exploded")
+
+    monkeypatch.setattr(librosa.feature, "tempo", broken_tempo)
+    extractor = Beat3TowerExtractor(Beat3TowerConfig())
+    with caplog.at_level("WARNING", logger="src.features.beat3tower_extractor"):
+        tempo, source = extractor._estimate_tempo(np.zeros(22050, dtype=np.float32) + 0.1)
+
+    assert (tempo, source) == (None, None)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings and "tempo backend exploded" in warnings[0].getMessage()
 
 
 def test_beat3tower_stats_mode_for_silence(monkeypatch, tmp_path):

@@ -5,8 +5,10 @@ Provides thread-safe cancellation tokens that can be passed to worker operations
 to enable graceful shutdown and checkpoint emission.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 
 class CancellationToken:
@@ -131,6 +133,17 @@ class OperationCancelled(BaseException):
 
 _hook_lock = threading.Lock()
 _cancel_predicate: Optional[Callable[[], bool]] = None
+_ignore_active_operation: ContextVar[bool] = ContextVar("ignore_active_operation", default=False)
+
+
+@contextmanager
+def independent_operation() -> Iterator[None]:
+    """Keep maintenance work independent of the foreground job's cancel button."""
+    token = _ignore_active_operation.set(True)
+    try:
+        yield
+    finally:
+        _ignore_active_operation.reset(token)
 
 
 def set_cancellation_hook(predicate: Optional[Callable[[], bool]]) -> None:
@@ -148,6 +161,8 @@ def raise_if_cancelled() -> None:
     """Poll the registered cancellation hook; raise :class:`OperationCancelled`
     if it reports cancellation. No-op when no hook is registered (CLI, tests).
     """
+    if _ignore_active_operation.get():
+        return
     with _hook_lock:
         predicate = _cancel_predicate
     if predicate is not None and predicate():

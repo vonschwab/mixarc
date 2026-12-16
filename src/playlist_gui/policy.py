@@ -38,17 +38,14 @@ POLICY_OWNED_KEYS: Set[str] = {
     "playlists.recently_played_filter.min_playcount_threshold",
     # Artist spacing
     "playlists.ds_pipeline.constraints.min_gap",
+    "playlists.ds_pipeline.pier_bridge.min_gap_exempt_artist_keys",
     # Track count
     "playlists.tracks_per_playlist",
-    # Diversity bonus
-    "playlists.ds_pipeline.scoring.gamma",
+    # Artist diversity (One Each cap)
     "playlists.ds_pipeline.pier_bridge.max_non_seed_tracks_per_artist",
     # DJ bridging core settings (gated by policy rules)
     "playlists.ds_pipeline.pier_bridge.dj_bridging.enabled",
     "playlists.ds_pipeline.pier_bridge.dj_bridging.seed_ordering",
-    # Pooling strategy (tied to DJ bridging gating)
-    "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy",
-    "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre",
     # Artist presence (seed artist share)
     "playlists.ds_pipeline.candidate_pool.max_artist_fraction",
     # Instrumental lean (soft penalty; demotes vocal-classified tracks)
@@ -175,10 +172,7 @@ class PolicyDecisions:
     """
     Whether genre pool enrichment is desired.
 
-    Note: Genre pool (S3 in dj_union) exists ONLY inside DJ bridging today.
-    If dj_bridging_enabled is False, genre_pool_enabled has no effect.
-    This decision is tracked for future use when/if genre pool becomes
-    independently available.
+    Note: this is a decision flag only; no override is derived from it.
     """
 
     seed_ordering_value: str = "fixed"
@@ -352,21 +346,18 @@ def derive_runtime_config(
     _set_nested(overrides, "playlists.tracks_per_playlist", ui.track_count)
 
     # ─────────────────────────────────────────────────────────────────────
-    # 2b. Diversity bonus (soft)
+    # 2b. Artist diversity (One Each hard cap)
     # ─────────────────────────────────────────────────────────────────────
-    _set_nested(
-        overrides,
-        "playlists.ds_pipeline.scoring.gamma",
-        float(ui.diversity_gamma),
-    )
-    notes.append(f"Diversity gamma: {float(ui.diversity_gamma):.3f}")
     if getattr(ui, "artist_diversity_mode", "weighted") == "one_per_artist":
         _set_nested(
             overrides,
             "playlists.ds_pipeline.pier_bridge.max_non_seed_tracks_per_artist",
             1,
         )
-        notes.append("Artist diversity: one track per non-seed artist")
+        notes.append(
+            "Artist diversity: One Each (max one track per artist across the whole "
+            "playlist; seed artists count toward the limit)"
+        )
 
     # ─────────────────────────────────────────────────────────────────────
     # 3. Recency filter (never relaxed by policy)
@@ -404,14 +395,30 @@ def derive_runtime_config(
     # 4. Artist spacing → min_gap
     # ─────────────────────────────────────────────────────────────────────
     min_gap = SPACING_MAP.get(ui.artist_spacing, 6)
+    notes.append(f"Artist spacing '{ui.artist_spacing}' → min_gap={min_gap}")
 
-    # Override: For same-artist seed playlists, disable artist diversity
-    # to allow repeated use of the seed artist in interior positions
-    if seed_artist_keys and len(set(seed_artist_keys)) == 1:
-        min_gap = 0
-        notes.append(f"Artist spacing '{ui.artist_spacing}' → min_gap={min_gap} (overridden: all seeds same artist)")
-    else:
-        notes.append(f"Artist spacing '{ui.artist_spacing}' → min_gap={min_gap}")
+    # Same-artist seed playlists: exempt the seed artist's own identity keys
+    # from min_gap's proximity blocking so it stays reachable in interior
+    # positions near its own piers, WITHOUT zeroing min_gap for everyone else.
+    # (2026-09-21 fix: the old `min_gap = 0` here disabled cross-segment gap
+    # enforcement for every artist in the playlist, not just the seed artist —
+    # e.g. two unrelated Smashing Pumpkins bridge tracks landing 2 slots apart
+    # on a same-artist Radiohead seed run.)
+    unique_seed_artist_keys = set(seed_artist_keys or [])
+    exempt_artist_keys = sorted(unique_seed_artist_keys) if len(unique_seed_artist_keys) == 1 else []
+    # Always set (never conditionally omit): this key is POLICY_OWNED, so an
+    # explicit `[]` here is what lets policy clear a stale Advanced-Panel value
+    # on a normal (non-same-artist) request -- omitting the key would let
+    # merge_overrides fall through to whatever the user/config.yaml last set.
+    _set_nested(
+        overrides,
+        "playlists.ds_pipeline.pier_bridge.min_gap_exempt_artist_keys",
+        exempt_artist_keys,
+    )
+    if exempt_artist_keys:
+        notes.append(
+            f"min_gap_exempt_artist_keys={exempt_artist_keys} (all seeds same artist)"
+        )
 
     _set_nested(overrides, "playlists.ds_pipeline.constraints.min_gap", min_gap)
     decisions.min_gap = min_gap
@@ -499,7 +506,7 @@ def derive_runtime_config(
     # ─────────────────────────────────────────────────────────────────────
     # 7. Genre pool gating
     # ─────────────────────────────────────────────────────────────────────
-    # Genre pool (S3 in dj_union strategy) is desired when genre_mode == "discover"
+    # Genre pool is desired when genre_mode == "discover"
     genre_pool_enabled = genre_mode == "discover"
     decisions.genre_pool_enabled = genre_pool_enabled
 
@@ -507,45 +514,6 @@ def derive_runtime_config(
         notes.append("Genre pool: enabled (genre_mode is 'discover')")
     else:
         notes.append(f"Genre pool: disabled (genre_mode is '{genre_mode}')")
-
-    # Genre pool requires DJ bridging to actually work
-    # (verified: dj_union pooling strategy is DJ-only)
-    if genre_pool_enabled and dj_bridging_enabled:
-        # Enable dj_union pooling with genre pool
-        _set_nested(
-            overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy",
-            "dj_union",
-        )
-        _set_nested(
-            overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre",
-            80,  # Default k_genre for genre pool
-        )
-        notes.append("Pooling strategy: dj_union with k_genre=80")
-    elif genre_pool_enabled and not dj_bridging_enabled:
-        notes.append(
-            "Genre pool desired but unavailable: "
-            "dj_union pooling requires DJ bridging to be enabled"
-        )
-        # Set baseline pooling as fallback
-        _set_nested(
-            overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy",
-            "baseline",
-        )
-    else:
-        # Genre pool not desired or DJ bridging disabled
-        _set_nested(
-            overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.strategy",
-            "baseline",
-        )
-        _set_nested(
-            overrides,
-            "playlists.ds_pipeline.pier_bridge.dj_bridging.pooling.k_genre",
-            0,
-        )
 
     # ─────────────────────────────────────────────────────────────────────
     # Finalize

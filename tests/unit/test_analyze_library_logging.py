@@ -226,6 +226,7 @@ def test_run_pipeline_can_suppress_console_logging_for_worker_stdout(tmp_path, m
 
 def test_stage_muq_logs_model_load_and_heartbeat(tmp_path, monkeypatch, caplog):
     import numpy as np
+    import src.analyze.muq_endpoint_scan as endpoint_scan
     import src.analyze.muq_runner as muq_runner
     import src.analyze.track_paths as track_paths
 
@@ -241,6 +242,7 @@ def test_stage_muq_logs_model_load_and_heartbeat(tmp_path, monkeypatch, caplog):
         muq_runner, "build_muq_embedder",
         lambda device="cpu", torch_threads=0: (lambda p: np.ones(4, np.float32)),
     )
+    monkeypatch.setattr(endpoint_scan, "scan_catalog", lambda *a, **kw: {"scanned": 0, "published": False})
 
     args = analyze.parse_args(["--config", str(config_path)])
     args.force = False
@@ -264,6 +266,76 @@ def test_stage_muq_logs_model_load_and_heartbeat(tmp_path, monkeypatch, caplog):
     assert "MuQ-MuLan loaded in" in caplog.text
     assert "muq:" in caplog.text          # per-item heartbeat summary
     assert "muq complete" in caplog.text  # ProgressLogger.finish() line
+
+
+def test_analyze_muq_checks_endpoint_pairs_independently_on_every_run(tmp_path, monkeypatch):
+    import json
+    from contextlib import closing
+
+    import numpy as np
+
+    from src.analyze import muq_endpoint_scan, muq_runner
+    from src.features.muq_endpoints import muq_endpoints_path
+
+    db_path = tmp_path / "metadata.db"
+    _make_db(db_path)
+    config_path = _write_config(tmp_path, db_path)
+    out_dir = tmp_path / "artifacts"
+    out_dir.mkdir()
+    media = {track: tmp_path / f"{track}.flac" for track in ("complete", "missing", "incomplete")}
+    for path in media.values():
+        path.write_bytes(b"fixture audio")
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany("INSERT INTO tracks (track_id, file_path) VALUES (?, ?)",
+                         [(key, str(path)) for key, path in media.items()])
+
+    vectors = np.eye(muq_endpoint_scan.DIMENSIONS, dtype=np.float32)
+    np.savez(out_dir / "muq_sidecar.npz", track_ids=list(media), embeddings=vectors[:3], model=muq_runner.MODEL_NAME)
+    checkpoint = out_dir / "muq_endpoints_10s"
+    checkpoint.mkdir()
+    signature = {"schema": 1, "model": muq_runner.MODEL_NAME, "duration_seconds": 10,
+                 "sample_rate": 24000, "dimensions": muq_endpoint_scan.DIMENSIONS}
+    with closing(sqlite3.connect(checkpoint / "endpoints.sqlite3")) as conn, conn:
+        muq_endpoint_scan.setup_database(conn, signature)
+        for key in ("complete", "incomplete"):
+            path = str(media[key])
+            muq_endpoint_scan.save_success(conn, key, path, muq_endpoint_scan.source_stamp(path), vectors[:2])
+        conn.execute("UPDATE endpoints SET outro = ? WHERE track_id = 'incomplete'", (b"",))
+
+    embedded = []
+
+    def embed(path):
+        embedded.append(Path(path).stem)
+        return vectors[2:4]
+
+    def unexpected_middle(*args, **kwargs):
+        raise AssertionError("all middle clips are already present")
+
+    monkeypatch.setattr(muq_runner, "build_muq_embedder", unexpected_middle)
+    monkeypatch.setattr(muq_endpoint_scan, "build_muq_endpoint_embedder", lambda *a, **kw: embed)
+    monkeypatch.setattr(muq_endpoint_scan, "model_signature", lambda: signature)
+    monkeypatch.setattr(analyze, "_run_preflight", lambda *a: None)
+    args = analyze.parse_args(["--config", str(config_path), "--out-dir", str(out_dir), "--stages", "muq"])
+
+    def run():
+        assert analyze.run_pipeline(args, console_logging=False) == 0
+        report = json.loads((out_dir / "analyze_run_report.json").read_text(encoding="utf-8"))
+        return report["stages"]["muq"]["result"]["endpoints"]
+
+    assert run() == {"cached": 1, "scanned": 2, "ok": 2, "failed": 0, "remaining": 0, "published": True}
+    assert embedded == ["incomplete", "missing"]
+    companion = muq_endpoints_path(out_dir / "data_matrices_step1.npz")
+    first_export = companion.stat().st_mtime_ns
+    with np.load(companion, allow_pickle=False) as data:
+        assert data["track_ids"].tolist() == ["complete", "incomplete", "missing"]
+        np.testing.assert_array_equal(data["intro"], vectors[[0, 2, 2]])
+        np.testing.assert_array_equal(data["outro"], vectors[[1, 3, 3]])
+
+    assert run()["scanned"] == 0
+    assert companion.stat().st_mtime_ns == first_export
+    media["complete"].write_bytes(b"audio replaced without a new track ID")
+    assert run()["scanned"] == 1
+    assert embedded == ["incomplete", "missing", "complete"]
 
 
 def test_genre_sim_logs_starting_line(tmp_path, monkeypatch, caplog):

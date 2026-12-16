@@ -3110,16 +3110,14 @@ def test_cli_extract_tags_reports_fetch_failure_without_traceback(
     assert conn.execute("SELECT COUNT(*) FROM ai_genre_source_tags").fetchone()[0] == 0
 
 
-def test_ai_genre_docs_describe_enriched_genres_authority():
-    text = Path("docs/AI_GENRE_ENRICHMENT.md").read_text(encoding="utf-8")
+def test_ai_genre_docs_name_the_published_genre_authority():
+    """The guide must send readers to the published table, not to a raw or working one."""
+    text = " ".join(Path("docs/AI_GENRE_ENRICHMENT.md").read_text(encoding="utf-8").split())
 
-    assert "enriched_genres" in text
-    assert "deterministic Bandcamp" in text
-    assert "does not modify artist_genres, album_genres, or track_genres" in text
-    assert "source discovery" in text
-    assert "tag adjudication" in text
-    assert "Niche subgenres are not automatically review-only" in text
-    assert "does not write empty enriched genre signatures" in text
+    assert "`release_effective_genres`, written by the `publish` stage. Generation reads genres only from there." in text
+    assert "raw tags in metadata.db (track_genres, album_genres, artist_genres)" in text
+    assert "src/genre/authority.py" in text
+    assert "the tool does not crawl" in text
 
 
 def test_no_direct_bandcamp_scraping_provider_is_added():

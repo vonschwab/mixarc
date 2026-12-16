@@ -2,14 +2,14 @@
 
 instrumental_enabled is per-request (set by the policy layer, e.g. from a GUI
 checkbox); instrumental_penalty_weight is a static tuning value from
-config.yaml. Both default off (False / 0.0) so the feature is inert until a
-later task (the beam, Task 7) reads them and a request opts in.
+config.yaml. The checkbox defaults off; the strength defaults to
+DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT so a config without the key still acts.
 
 Mirrors the apply_pier_bridge_overrides call pattern used by
 tests/unit/test_mini_pier_overrides.py and
 tests/unit/test_generation_budget_override.py.
 """
-from src.playlist.config import default_ds_config
+from src.playlist.config import DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT, default_ds_config
 from src.playlist.pier_bridge.config import PierBridgeConfig
 from src.playlist.pipeline.pier_bridge_overrides import apply_pier_bridge_overrides
 
@@ -27,16 +27,16 @@ def _apply(overrides: dict) -> PierBridgeConfig:
     return pb_cfg
 
 
-def test_instrumental_fields_default_off():
+def test_instrumental_checkbox_defaults_off_with_default_strength():
     cfg = PierBridgeConfig()
     assert cfg.instrumental_enabled is False
-    assert cfg.instrumental_penalty_weight == 0.0
+    assert cfg.instrumental_penalty_weight == DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
 
 
 def test_overrides_absent_keeps_dataclass_default():
     cfg = _apply({"pier_bridge": {}})
     assert cfg.instrumental_enabled is False
-    assert cfg.instrumental_penalty_weight == 0.0
+    assert cfg.instrumental_penalty_weight == DEFAULT_INSTRUMENTAL_PENALTY_WEIGHT
 
 
 def test_overrides_apply_instrumental_fields():

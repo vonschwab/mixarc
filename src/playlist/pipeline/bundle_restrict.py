@@ -151,9 +151,7 @@ def restrict_bundle(
         if seed_idx not in allowed_indices:
             allowed_indices = sorted(set(allowed_indices + [seed_idx]))
 
-        # Note: matches the legacy behavior that did not pass durations_ms here.
-        # Preserved verbatim during the Tier-1.5 extraction.
-        bundle = _slice_bundle(bundle, allowed_indices, include_durations=False)
+        bundle = _slice_bundle(bundle, allowed_indices)
         new_seed_idx = bundle.track_id_to_index[str(seed_track_id)]
         if os.environ.get("PLAYLIST_DIAG_RECENCY") or os.environ.get("PLAYLIST_DIAG_POOL"):
             logger.info(
@@ -169,17 +167,12 @@ def restrict_bundle(
     return bundle, seed_idx, allowed_track_ids_set
 
 
-def _slice_bundle(
-    bundle: ArtifactBundle,
-    indices: List[int],
-    *,
-    include_durations: bool = True,
-) -> ArtifactBundle:
+def _slice_bundle(bundle: ArtifactBundle, indices: List[int]) -> ArtifactBundle:
     """Slice every aligned matrix in ``bundle`` to ``indices``."""
     def _opt(arr):
         return None if arr is None else arr[indices]
 
-    kwargs = dict(
+    return ArtifactBundle(
         artifact_path=bundle.artifact_path,
         track_ids=bundle.track_ids[indices],
         artist_keys=bundle.artist_keys[indices],
@@ -202,6 +195,8 @@ def _slice_bundle(
         # because ArtifactBundle is a frozen dataclass (defaults don't carry over).
         sonic_variant=bundle.sonic_variant,
         sonic_pre_scaled=bundle.sonic_pre_scaled,
+        sonic_centering=bundle.sonic_centering,
+        endpoint_coverage=getattr(bundle, "endpoint_coverage", None),
         genre_emb=bundle.genre_emb,
         genre_leaf_vocab=getattr(bundle, "genre_leaf_vocab", None),
         genre_family_vocab=getattr(bundle, "genre_family_vocab", None),
@@ -209,7 +204,5 @@ def _slice_bundle(
         facet_vocab=getattr(bundle, "facet_vocab", None),
         genre_graph_taxonomy_version=getattr(bundle, "genre_graph_taxonomy_version", None),
         genre_graph_sidecar_fingerprint=getattr(bundle, "genre_graph_sidecar_fingerprint", None),
+        durations_ms=_opt(bundle.durations_ms),
     )
-    if include_durations:
-        kwargs["durations_ms"] = _opt(bundle.durations_ms)
-    return ArtifactBundle(**kwargs)

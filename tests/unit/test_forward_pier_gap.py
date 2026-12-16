@@ -38,18 +38,20 @@ def test_forward_block_catches_the_reported_violation_shape():
     positions = _pier_nominal_positions([3, 3, 3, 3, 3, 2, 2, 2])
     assert positions == [0, 4, 8, 12, 16, 20, 23, 26, 29]
 
-    # Segment 1 (piers[1]=4 -> piers[2]=8): pier[3] (Golden Brown waypoint) sits
-    # at nominal position 12, only 8 away from this segment's own start (4) --
-    # inside min_gap=9, so it must be blocked. pier[4] (16) is 12 away -- clear.
+    # The gap is measured from each segment's LAST interior slot (the track
+    # closest to the upcoming piers), not from its start pier.
+    #
+    # Segment 1 (interior slots 5..7): pier[3] (Golden Brown waypoint) at 12 is 5
+    # slots from slot 7 -- inside min_gap=9. pier[4] at 16 is 9 away -- clear.
     assert _forward_pier_gap_block_indices(positions, seg_idx=1, min_gap=9) == [3]
 
-    # Segment 2 (piers[2]=8 -> piers[3]=12): pier[4] (Hayden Pedigo pier) sits at
-    # 16, only 8 away from this segment's start (8) -- inside min_gap=9.
+    # Segment 2 (slots 9..11): pier[4] (Hayden Pedigo pier) at 16 is 5 away from
+    # slot 11 -- blocked; pier[5] at 20 is 9 away -- clear.
     assert _forward_pier_gap_block_indices(positions, seg_idx=2, min_gap=9) == [4]
 
-    # Segment 3 (piers[3]=12 -> piers[4]=16): pier[5] (Dylan Golden Aycock pier)
-    # sits at 20, 8 away from this segment's start (12) -- inside min_gap=9.
-    assert _forward_pier_gap_block_indices(positions, seg_idx=3, min_gap=9) == [5]
+    # Segment 3 (slots 13..15): pier[5] (Dylan Golden Aycock pier) at 20 is 5 away
+    # and pier[6] at 23 is 8 away -- both inside min_gap=9; pier[7] at 26 is clear.
+    assert _forward_pier_gap_block_indices(positions, seg_idx=3, min_gap=9) == [5, 6]
 
 
 def test_forward_block_never_includes_own_boundary_piers():
@@ -65,7 +67,7 @@ def test_forward_block_never_includes_own_boundary_piers():
 def test_forward_block_stops_once_far_enough():
     # Positions increase strictly, so once one pier clears min_gap every later
     # one does too -- confirms the early-break doesn't miss a closer one first.
-    # seg_idx=0 starts at position 0; pier[2]=8 is inside min_gap=9, pier[3]=12
+    # seg_idx=0's last interior slot is 3; pier[2]=8 is inside min_gap=9, pier[3]=12
     # already clears it (and everything after 12 is further still).
     positions = [0, 4, 8, 12, 30, 31, 32]
     assert _forward_pier_gap_block_indices(positions, seg_idx=0, min_gap=9) == [2]

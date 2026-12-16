@@ -41,6 +41,7 @@ import numpy as np
 from src.features.artifacts import ArtifactBundle
 from src.playlist.pier_bridge.config import PierBridgeConfig
 from src.playlist.pier_bridge_builder import build_pier_bridge_playlist
+from tests.support.transition_fixtures import rotated_segments
 
 _VAR_BRIDGE_LOG_RE = re.compile(r"Var-bridge seg (\d+): nominal=(\d+) chosen=(\d+)")
 _VAR_BRIDGE_STOP_RE = re.compile(
@@ -62,6 +63,7 @@ def _close_pier_pair_with_outlier_bundle() -> ArtifactBundle:
     degs = [0, 5, 10, 15, 200, 20]
     X = np.array([_vec(d) for d in degs], dtype=float)
     n = X.shape[0]
+    seg = rotated_segments(X)  # intro, middle and outro differ from the whole track
     track_ids = np.array([f"t{i}" for i in range(n)], dtype=object)
     return ArtifactBundle(
         artifact_path=Path("fake.npz"),
@@ -70,9 +72,9 @@ def _close_pier_pair_with_outlier_bundle() -> ArtifactBundle:
         track_artists=np.array([f"Artist {i}" for i in range(n)], dtype=object),
         track_titles=np.array([f"Track {i}" for i in range(n)], dtype=object),
         X_sonic=X,
-        X_sonic_start=X,
-        X_sonic_mid=X,
-        X_sonic_end=X,
+        X_sonic_start=seg["start"],
+        X_sonic_mid=seg["mid"],
+        X_sonic_end=seg["end"],
         X_genre_raw=np.eye(n, dtype=float),
         X_genre_smoothed=np.eye(n, dtype=float),
         genre_vocab=np.array([f"g{i}" for i in range(n)], dtype=object),
@@ -90,6 +92,7 @@ def _close_pier_pair_good_chain_bundle() -> ArtifactBundle:
     degs = [0, 5, 10, 15, 20]
     X = np.array([_vec(d) for d in degs], dtype=float)
     n = X.shape[0]
+    seg = rotated_segments(X)  # intro, middle and outro differ from the whole track
     track_ids = np.array([f"t{i}" for i in range(n)], dtype=object)
     return ArtifactBundle(
         artifact_path=Path("fake.npz"),
@@ -98,9 +101,9 @@ def _close_pier_pair_good_chain_bundle() -> ArtifactBundle:
         track_artists=np.array([f"Artist {i}" for i in range(n)], dtype=object),
         track_titles=np.array([f"Track {i}" for i in range(n)], dtype=object),
         X_sonic=X,
-        X_sonic_start=X,
-        X_sonic_mid=X,
-        X_sonic_end=X,
+        X_sonic_start=seg["start"],
+        X_sonic_mid=seg["mid"],
+        X_sonic_end=seg["end"],
         X_genre_raw=np.eye(n, dtype=float),
         X_genre_smoothed=np.eye(n, dtype=float),
         genre_vocab=np.array([f"g{i}" for i in range(n)], dtype=object),

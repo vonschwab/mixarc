@@ -252,3 +252,67 @@ def test_edge_repair_nested_config_overrides_are_parsed():
     assert pb_cfg.edge_repair_margin == 0.08
     assert pb_cfg.edge_repair_variety_guard_enabled is True
     assert pb_cfg.edge_repair_variety_guard_threshold == 0.9
+
+
+# ── One Each: the artist cap is playlist-wide and counts seeds ──────────────
+# (2026-12-14, Bummer Camp run 284c768a.) The repair pass used to skip seed
+# positions when counting, so a replacement by a seed's artist read as that
+# artist's FIRST track.
+
+_CAP_REPAIR_X = [
+    [1.0, 0.0],
+    [-1.0, 0.0],
+    [1.0, 0.0],
+    [1.0, 0.0],
+    [1.0, 0.0],
+]
+
+
+def _cap_repair(artists, *, cap=1, identity=True):
+    bundle = _repair_bundle(X=_CAP_REPAIR_X, artists=artists)
+    return repair_playlist_edges(
+        final_indices=[0, 1, 3, 2],
+        candidate_indices=[4],
+        metric_context=_context(bundle),
+        bundle=bundle,
+        seed_indices={0, 2},
+        pier_positions={0, 3},
+        transition_floor=0.2,
+        centered_cos_floor=-0.5,
+        margin=0.05,
+        max_non_seed_tracks_per_artist=cap,
+        artist_identity_cfg=ArtistIdentityConfig(enabled=True) if identity else None,
+    )
+
+
+def test_edge_repair_fixture_swaps_when_no_cap_is_set():
+    """Control: the same replacement IS taken without the cap."""
+    result = _cap_repair(["Pier A", "Broken Artist", "Pier B", "Other", "Pier A"], cap=None)
+    assert result.indices == [0, 4, 3, 2]
+
+
+def test_edge_repair_refuses_a_seed_artist_under_the_artist_cap():
+    result = _cap_repair(["Pier A", "Broken Artist", "Pier B", "Other", "Pier A"])
+    assert result.indices == [0, 1, 3, 2]
+    assert "max_non_seed_artist_cap" in {entry["reason"] for entry in result.swap_log}
+
+
+def test_edge_repair_artist_cap_follows_alias_links():
+    from src.playlist.artist_aliases import set_artist_link_map_for_testing
+
+    set_artist_link_map_for_testing([{"type": "alias", "members": ["Alex G", "(Sandy) Alex G"]}])
+    result = _cap_repair(["Alex G", "Broken Artist", "Pier B", "Other", "(Sandy) Alex G"])
+    assert result.indices == [0, 1, 3, 2]
+    assert "max_non_seed_artist_cap" in {entry["reason"] for entry in result.swap_log}
+
+
+def test_edge_repair_still_works_when_explicit_seeds_repeat_an_artist():
+    """Two seeds by one artist already exceed a cap of 1. That is the user's
+    choice and must not freeze the repair pass: an unrelated replacement is
+    still accepted, only a THIRD track by that artist is refused."""
+    result = _cap_repair(["Twin", "Broken Artist", "Twin", "Other", "Fresh Artist"])
+    assert result.indices == [0, 4, 3, 2]
+
+    refused = _cap_repair(["Twin", "Broken Artist", "Twin", "Other", "Twin"])
+    assert refused.indices == [0, 1, 3, 2]
+    assert "max_non_seed_artist_cap" in {entry["reason"] for entry in refused.swap_log}

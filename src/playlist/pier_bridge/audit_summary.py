@@ -5,8 +5,8 @@ Extracted from pier_bridge_builder.py. Two read-only helpers:
   * _summarize_candidates_for_audit — builds per-candidate diagnostic rows
     plus distribution summaries (used by the audit emitter inside
     build_pier_bridge_playlist).
-  * _compute_bridgeability_score — cheap heuristic for pair-seed ordering
-    (used by _order_seeds_by_bridgeability, to be extracted in PR-6).
+  * _compute_bridgeability_score — whole-track similarity of two piers, used for
+    seed ordering (seeds._order_seeds_by_bridgeability) and tag-anchor placement.
 
 Neither is part of the algorithmic hot path; both are telemetry / pre-pass
 helpers. They take a PierBridgeConfig in but only read fields — no mutation.
@@ -180,21 +180,11 @@ def _compute_bridgeability_score(
     idx_a: int,
     idx_b: int,
     X_full_norm: np.ndarray,
-    X_start_norm: Optional[np.ndarray],
-    X_end_norm: Optional[np.ndarray],
 ) -> float:
     """
-    Cheap heuristic for how well two seeds can be bridged.
-    Uses direct transition similarity plus a term for the distance between them.
+    How well two seeds belong next to each other in a pier order: whole-track
+    cosine similarity. Piers are never adjacent in the playlist (bridge tracks
+    always sit between them), so one pier's intro/outro says nothing about the
+    handoff the listener hears; only whole-track similarity is meaningful here.
     """
-    # Direct transition similarity
-    if X_end_norm is not None and X_start_norm is not None:
-        direct_sim = float(np.dot(X_end_norm[idx_a], X_start_norm[idx_b]))
-    else:
-        direct_sim = float(np.dot(X_full_norm[idx_a], X_full_norm[idx_b]))
-
-    # Full similarity (for overall coherence)
-    full_sim = float(np.dot(X_full_norm[idx_a], X_full_norm[idx_b]))
-
-    # Combine: favor pairs with good direct transitions
-    return 0.6 * direct_sim + 0.4 * full_sim
+    return float(np.dot(X_full_norm[idx_a], X_full_norm[idx_b]))

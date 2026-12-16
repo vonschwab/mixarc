@@ -5,9 +5,19 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Literal, Optional
+from zipfile import BadZipFile
 
 import numpy as np
 
+from src.features.muq_endpoints import (
+    ENDPOINT_COVERAGE_OK,
+    EndpointCoverage,
+    describe_endpoint_gap,
+    endpoint_scanned_rows,
+    load_muq_endpoints,
+    muq_endpoints_path,
+)
+from src.features.sonic_centering import SonicCentering
 from src.genre.artifact_identity import dense_sidecar_mismatch_reason
 
 logger = logging.getLogger(__name__)
@@ -78,6 +88,18 @@ class ArtifactBundle:
     facet_vocab: Optional[np.ndarray] = None
     genre_graph_taxonomy_version: Optional[np.ndarray] = None
     genre_graph_sidecar_fingerprint: Optional[np.ndarray] = None
+    # Retained when rows are restricted: exclusions must not change an edge's
+    # transition coordinate system. Computed once per cached full artifact.
+    sonic_centering: Optional[SonicCentering] = None
+    # How many rows carry a real MuQ intro/outro and why the rest do not; None
+    # for artifacts that never went through the MuQ loader.
+    endpoint_coverage: Optional[EndpointCoverage] = None
+
+    def __post_init__(self) -> None:
+        if self.sonic_centering is None:
+            object.__setattr__(self, "sonic_centering", SonicCentering.from_matrices(
+                self.X_sonic, self.X_sonic_start, self.X_sonic_mid, self.X_sonic_end,
+            ))
 
 
 def _require_keys(npz: np.lib.npyio.NpzFile, required: Dict[str, str]) -> None:
@@ -94,7 +116,7 @@ def _ensure_first_dim(name: str, arr: Optional[np.ndarray], expected: int) -> No
 
 
 def load_artifact_bundle(
-    path: str | Path, sonic_variant_override: Optional[str] = None
+    path: str | Path, sonic_variant_override: Optional[str] = None, *, use_muq_endpoints: bool = True,
 ) -> ArtifactBundle:
     """Load NPZ, validate required keys, build track_id_to_index, and return bundle.
 
@@ -109,6 +131,9 @@ def load_artifact_bundle(
     ``set_sonic_variant_override`` applies, so all call sites resolve the
     same sonic space without threading the override explicitly.
 
+    The optional MuQ endpoint sidecar is loaded once per file revision.
+    Audits can pass ``use_muq_endpoints=False`` for the legacy segment matrices.
+
     To force a re-read (e.g. after rebuilding artifacts on disk), call
     `load_artifact_bundle.cache_clear()`.
     """
@@ -117,7 +142,20 @@ def load_artifact_bundle(
         if sonic_variant_override is not None
         else _sonic_variant_override
     )
-    return _load_artifact_bundle_cached(Path(path), override)
+    artifact_path = Path(path)
+    # (wanted, file revision, stat error): the cache key for the companion file.
+    endpoint_probe: tuple[bool, tuple[int, int] | None, str | None] = (False, None, None)
+    if use_muq_endpoints and override in (None, "muq"):
+        try:
+            stamp = muq_endpoints_path(artifact_path).stat()
+        except FileNotFoundError:
+            endpoint_probe = (True, None, None)
+        except OSError as exc:
+            logger.warning("Could not check for MuQ endpoints alongside %s: %s", artifact_path, exc)
+            endpoint_probe = (True, None, str(exc))
+        else:
+            endpoint_probe = (True, (stamp.st_mtime_ns, stamp.st_size), None)
+    return _load_artifact_bundle_cached(artifact_path, override, endpoint_probe)
 
 
 load_artifact_bundle.cache_clear = lambda: _load_artifact_bundle_cached.cache_clear()  # type: ignore[attr-defined]
@@ -125,7 +163,8 @@ load_artifact_bundle.cache_clear = lambda: _load_artifact_bundle_cached.cache_cl
 
 @functools.lru_cache(maxsize=2)
 def _load_artifact_bundle_cached(
-    artifact_path: Path, sonic_variant_override: Optional[str] = None
+    artifact_path: Path, sonic_variant_override: Optional[str],
+    endpoint_probe: tuple[bool, tuple[int, int] | None, str | None] = (False, None, None),
 ) -> ArtifactBundle:
     data = np.load(artifact_path, allow_pickle=True)
 
@@ -147,6 +186,12 @@ def _load_artifact_bundle_cached(
     _require_keys(data, required_keys)
 
     track_ids = data["track_ids"]
+    track_id_to_index: Dict[str, int] = {}
+    for idx, raw_tid in enumerate(track_ids):
+        tid = str(raw_tid)
+        if tid in track_id_to_index:
+            raise ValueError(f"Duplicate track_id detected: {tid}")
+        track_id_to_index[tid] = idx
     artist_keys = data["artist_keys"]
     track_artists = data["track_artists"] if "track_artists" in data else data.get("artist_names")
     track_titles = data["track_titles"] if "track_titles" in data else None
@@ -229,13 +274,64 @@ def _load_artifact_bundle_cached(
     # effect, prefer X_sonic_{variant}_{start|mid|end}; fall back to the
     # legacy segment keys (with an INFO log) when the variant-specific
     # segment keys are absent. Legacy artifacts (no variant) are untouched.
+    endpoint_coverage: Optional[EndpointCoverage] = None
     if sonic_pre_scaled and sonic_variant:
+        endpoint_segments = {}
+        endpoint_wanted, endpoint_revision, endpoint_stat_error = endpoint_probe
+        endpoint_path = muq_endpoints_path(artifact_path)
+        n_rows = int(len(track_ids))
+        if not endpoint_wanted or sonic_variant != "muq":
+            endpoint_coverage = EndpointCoverage("disabled", n_rows)
+        elif endpoint_stat_error is not None:
+            endpoint_coverage = EndpointCoverage(
+                "unreadable", n_rows, reason=endpoint_stat_error, path=str(endpoint_path),
+            )
+        elif endpoint_revision is None:
+            endpoint_coverage = EndpointCoverage(
+                "absent", n_rows, reason=f"{endpoint_path.name} not found", path=str(endpoint_path),
+            )
+            logger.info(
+                "No MuQ intro/outro scan next to the artifact (%s); transitions are scored on "
+                "middle-of-track similarity only.", endpoint_path.name,
+            )
+        else:
+            try:
+                start, end, covered = load_muq_endpoints(
+                    endpoint_path,
+                    rows_by_track_id=track_id_to_index,
+                    whole=X_sonic,
+                    transform_mean=data["muq_transform_mean"],
+                    model=str(data["muq_model"].item()),
+                )
+            except (BadZipFile, EOFError, KeyError, OSError, TypeError, ValueError) as exc:
+                endpoint_coverage = EndpointCoverage(
+                    "unreadable", n_rows, reason=f"{type(exc).__name__}: {exc}", path=str(endpoint_path),
+                )
+                logger.warning(
+                    "Could not use MuQ endpoints from %s; every transition falls back to "
+                    "middle-of-track similarity: %s", endpoint_path, exc,
+                )
+            else:
+                endpoint_segments = {"start": start, "end": end}
+                scanned = int(endpoint_scanned_rows(start, end, X_sonic).sum())
+                endpoint_coverage = EndpointCoverage(
+                    "loaded", n_rows, scanned=scanned, in_export=int(covered),
+                    reason=describe_endpoint_gap(n_rows, int(covered), scanned), path=str(endpoint_path),
+                )
+                log = logger.info if scanned >= n_rows * ENDPOINT_COVERAGE_OK else logger.warning
+                log(
+                    "Loaded 10-second MuQ intros/outros: %d/%d tracks have a real intro and outro (%s)%s",
+                    scanned, n_rows, endpoint_path.name,
+                    f"; {endpoint_coverage.reason}" if endpoint_coverage.reason else "",
+                )
         missing_seg_keys: list[str] = []
         seg_legacy = {"start": X_sonic_start, "mid": X_sonic_mid, "end": X_sonic_end}
         seg_resolved: Dict[str, Optional[np.ndarray]] = {}
         for seg, legacy_arr in seg_legacy.items():
             seg_key = f"X_sonic_{sonic_variant}_{seg}"
-            if seg_key in data:
+            if seg in endpoint_segments:
+                seg_resolved[seg] = endpoint_segments[seg]
+            elif seg_key in data:
                 seg_resolved[seg] = data[seg_key]
             else:
                 seg_resolved[seg] = legacy_arr
@@ -303,14 +399,6 @@ def _load_artifact_bundle_cached(
     for name, arr in aligned.items():
         _ensure_first_dim(name, arr if isinstance(arr, np.ndarray) else None, N)
 
-    # Duplicate track ids are not allowed
-    track_id_to_index: Dict[str, int] = {}
-    for idx, raw_tid in enumerate(track_ids):
-        tid = str(raw_tid)
-        if tid in track_id_to_index:
-            raise ValueError(f"Duplicate track_id detected: {tid}")
-        track_id_to_index[tid] = idx
-
     logger.info(
         "Loaded artifact %s | tracks=%d | X_sonic=%s | X_genre_raw=%s | X_genre_smoothed=%s",
         artifact_path,
@@ -352,6 +440,7 @@ def _load_artifact_bundle_cached(
         facet_vocab=facet_vocab,
         genre_graph_taxonomy_version=genre_graph_taxonomy_version,
         genre_graph_sidecar_fingerprint=genre_graph_sidecar_fingerprint,
+        endpoint_coverage=endpoint_coverage,
     )
 
 
