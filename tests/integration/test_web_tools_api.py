@@ -6,6 +6,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from src.playlist.request_models import ANALYZE_LIBRARY_STAGE_ORDER
 from src.playlist_web.app import create_app
 
 pytestmark = pytest.mark.fake_worker
@@ -33,7 +34,7 @@ def test_analyze_creates_job_and_succeeds():
         assert job["status"] == "success"
         assert job["tool_result"]["result_type"] == "analyze_library"
         stages = job["tool_result"]["stages"]
-        assert isinstance(stages, list) and len(stages) == 14
+        assert [s["name"] for s in stages] == list(ANALYZE_LIBRARY_STAGE_ORDER)
 
 
 def test_analyze_with_stage_subset():
