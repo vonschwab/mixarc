@@ -87,6 +87,27 @@ def test_a_restart_gives_the_same_suggestions(env):
     _same(live, _suggest(env, PLAYLIST, 2, restart=True))
 
 
+def test_a_restart_before_any_generation_still_finds_the_sonic_space(env, tmp_path):
+    """The live artifact stores its sonic space only as X_sonic_muq. Which space to read is
+    process-wide state set when a generation loads config.yaml, and a freshly started worker
+    can be asked for replacements before it has generated anything."""
+    from src.features.artifacts import get_sonic_variant_override, set_sonic_variant_override
+
+    with np.load(env.artifact, allow_pickle=True) as data:
+        arrays = {k.replace("X_sonic", "X_sonic_muq"): data[k] for k in data.files}
+    env.artifact = tmp_path / "muq_only.npz"
+    np.savez(env.artifact, **arrays)
+    before = get_sonic_variant_override()
+    try:
+        set_sonic_variant_override("muq")
+        _populate(env)
+        live = _suggest(env, PLAYLIST, 2, restart=False)
+        set_sonic_variant_override(None)   # what a new process starts with
+        _same(live, _suggest(env, PLAYLIST, 2, restart=True))
+    finally:
+        set_sonic_variant_override(before)
+
+
 def test_after_a_replacement_was_applied_the_rebuilt_cache_still_agrees(env):
     _populate(env)
     first = _suggest(env, PLAYLIST, 2, restart=False)

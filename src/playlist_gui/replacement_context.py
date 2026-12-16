@@ -8,9 +8,9 @@ the live cache and a rebuilt one go through, so their suggestions cannot drift, 
 worker process. The web server owns ``saved_playlists.db`` and tells the worker where
 both live, so the two always agree on the data folder.
 
-Stored per job: artifact path, library DB path, the original track ids, the candidate
-pool as track IDS (Radio exclusions already applied), the transition scoring scalars,
-the transition floor and the artist rules. Never arrays: BPM and the artifact bundle are
+Stored per job: artifact path and which sonic space to read from it, library DB path, the
+original track ids, the candidate pool as track IDS (Radio exclusions already applied),
+the transition scoring scalars, the transition floor and the artist rules. Never arrays: BPM and the artifact bundle are
 reloaded, so an artifact rebuilt since (other row order, extra tracks) still works.
 """
 
@@ -115,12 +115,17 @@ def _plain(value: Any) -> Any:
 
 def context_of(cache: Any) -> dict[str, Any]:
     """The cache as plain JSON data: ids and scalars, never arrays."""
+    from src.features.artifacts import get_sonic_variant_override
+
     rules = cache.artist_rules or {}
     identity = rules.get("artist_identity_cfg")
     return {
         "version": _VERSION,
         "playlist_name": cache.playlist_id,
         "artifact_path": cache.artifact_path,
+        # Process-wide state set when a generation loads config.yaml; a freshly started
+        # worker has not done that yet, and the live artifact is unreadable without it.
+        "sonic_variant_override": get_sonic_variant_override(),
         "db_path": cache.db_path,
         "playlist_track_ids": [str(t) for t in cache.playlist_track_ids],
         "candidate_pool_track_ids": [str(cache.track_ids[int(i)]) for i in cache.candidate_pool_indices],
@@ -177,7 +182,8 @@ def rebuild_cache(cache: Any, context: dict[str, Any], warn: Callable[[str], Non
 
     artifact_path = context["artifact_path"]
     try:
-        bundle = load_artifact_bundle(artifact_path)
+        bundle = load_artifact_bundle(
+            artifact_path, sonic_variant_override=context.get("sonic_variant_override"))
     except (OSError, ValueError, KeyError) as exc:
         raise ReplacementContextError(
             f"The library data this playlist was built from can't be loaded ({exc}). {_GONE}") from exc
