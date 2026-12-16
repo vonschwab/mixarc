@@ -63,11 +63,23 @@ def upsert_artist_top_tracks(
 
 
 def get_artist_top_tracks_cached(db_path: str, artist_key: str) -> List[dict]:
+    """Cached top tracks, or [] for an uncached artist.
+
+    A cache nobody has built yet (fresh install) also reads as []: popularity is
+    optional, so it must never stop a generation. Any other database error raises.
+    """
+    if not Path(db_path).exists():  # connecting would create an empty file
+        return []
     with sqlite3.connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT payload_json FROM artist_top_tracks_cache WHERE artist_key = ?",
-            (artist_key,),
-        ).fetchone()
+        try:
+            row = conn.execute(
+                "SELECT payload_json FROM artist_top_tracks_cache WHERE artist_key = ?",
+                (artist_key,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return []
     return json.loads(row[0]) if row else []
 
 

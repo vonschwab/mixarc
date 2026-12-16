@@ -3715,6 +3715,11 @@ class PlaylistGenerator:
         canonicity = genre_mode.canonicity_by_index(
             bundle, member_indices, popularity_cache_db_path()
         )
+        if not prominence and not canonicity:
+            logger.warning(
+                "stage=genre_seeds | no Last.fm popularity data for these artists; seeds are "
+                "chosen without it. Analyze Library's popularity stage fetches it."
+            )
         centrality = genre_mode.centrality_by_index(
             db_path, bundle, member_indices, family_ids
         )
