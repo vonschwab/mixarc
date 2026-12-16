@@ -208,7 +208,7 @@ def cmd_analyze_library(cmd, rid, jid):
     stages = cmd.get("stages") or [
         "scan", "genres", "discogs", "lastfm", "sonic", "muq",
         "adjudicate", "apply", "publish", "genre-sim", "artifacts",
-        "energy", "genre-embedding", "verify",
+        "energy", "voice", "popularity", "genre-embedding", "verify",
     ]
     emit({"type": "log", "level": "INFO", "msg": "fake: analyze starting", "request_id": rid, "job_id": jid})
     emit({"type": "progress", "stage": "analyze_library", "current": 50, "total": 100,

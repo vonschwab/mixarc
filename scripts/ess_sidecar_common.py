@@ -63,27 +63,34 @@ def merge_sidecar_npz(
 
     columns: {output_array_name: checkpoint_record_key}. Records lacking a key
     (missing/errored tracks) get np.nan so the track_id row is still present.
+    A track scanned more than once uses its latest record, except that a failed
+    rescan never replaces an earlier good one.
+
+    The new file is written in full before it takes the live name, so a failed
+    write leaves the existing sidecar in place.
 
     meta: optional {key: value} strings (e.g. model provenance) written as literal
     object arrays alongside track_ids + the float columns.
     """
-    tids: list[str] = []
-    cols: dict[str, list[float]] = {name: [] for name in columns}
-    seen: set[str] = set()
+    def complete(rec: dict) -> bool:
+        return all(isinstance(rec.get(key), (int, float)) for key in columns.values())
+
+    latest: dict[str, dict] = {}
     for rec in _iter_records(ckpt_path):
         tid = rec.get("track_id")
-        if tid is None or tid in seen:
+        if tid is None:
             continue
-        seen.add(tid)
-        tids.append(str(tid))
-        for name, key in columns.items():
-            val = rec.get(key)
-            cols[name].append(float(val) if isinstance(val, (int, float)) else float("nan"))
+        if complete(rec) or not complete(latest.get(str(tid), {})):
+            latest[str(tid)] = rec
 
-    if os.path.exists(sidecar_path):
-        bak = sidecar_path + "." + time.strftime("%Y%m%d_%H%M%S") + ".bak"
-        os.rename(sidecar_path, bak)
-        print(f"backed up existing sidecar -> {bak}")
+    tids = list(latest)
+    cols: dict[str, list[float]] = {
+        name: [
+            float(rec[key]) if isinstance(rec.get(key), (int, float)) else float("nan")
+            for rec in latest.values()
+        ]
+        for name, key in columns.items()
+    }
 
     arrays = {name: np.asarray(vals, dtype=np.float32) for name, vals in cols.items()}
     save_kwargs: dict = {
@@ -93,5 +100,11 @@ def merge_sidecar_npz(
     if meta:
         for k, v in meta.items():
             save_kwargs[k] = np.array(v, dtype=object)
-    np.savez_compressed(sidecar_path, **save_kwargs)
+    tmp = sidecar_path + ".tmp.npz"
+    np.savez_compressed(tmp, **save_kwargs)
+    if os.path.exists(sidecar_path):
+        bak = sidecar_path + "." + time.strftime("%Y%m%d_%H%M%S") + ".bak"
+        os.rename(sidecar_path, bak)
+        print(f"backed up existing sidecar -> {bak}")
+    os.replace(tmp, sidecar_path)
     return sidecar_path

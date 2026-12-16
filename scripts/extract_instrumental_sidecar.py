@@ -1,6 +1,6 @@
 """Isolated Essentia voice/instrumental sidecar extractor.
 
-Runs under WSL (invoked by src/analyze/energy_runner-style plumbing or directly).
+Runs under WSL, from the `voice` analyze stage (src/analyze/energy_runner.py) or directly.
 Shares the msd-musicnn embedding with the energy pass but writes a SEPARATE
 sidecar under <artifact>/instrumental/ — it never touches the energy/pace path.
 
@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+from typing import Iterable
 
 # Must be set BEFORE numpy is imported: this venv's numpy links OpenBLAS
 # (MAX_THREADS=64) which sizes its pthread pool at first use, and under
@@ -23,6 +25,8 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+# Hide TensorFlow's "no GPU" startup lines (about ten per worker); errors still print.
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 import numpy as np
 
@@ -166,6 +170,39 @@ def _load_todo(force: bool, limit: int, track_ids: list[str] | None = None) -> l
     return todo
 
 
+def _merge() -> str:
+    return merge_sidecar_npz(
+        SIDECAR, CKPT, columns={"voice_prob": "voice_prob"},
+        meta={"model": "voice_instrumental-msd-musicnn-1"},
+    )
+
+
+def _scan_and_merge(records: Iterable[dict], total: int) -> None:
+    """Checkpoint each result as it arrives, then publish the sidecar.
+
+    The analyze stage parses the last two lines, and can only cancel when a line
+    is printed, so progress is reported often.
+    """
+    ok = missing = error = n = 0
+    t0 = time.time()
+    with open(CKPT, "a", encoding="utf-8") as f:
+        for d in records:
+            append_checkpoint(f, d)
+            n += 1
+            if d.get("missing"):
+                missing += 1
+            elif d.get("error"):
+                error += 1
+            else:
+                ok += 1
+            if n % 25 == 0:
+                rate = n / max(time.time() - t0, 1e-9)
+                print(f"  {n}/{total}  {rate:.2f} trk/s  ETA {(total - n) / rate / 3600:.1f}h", flush=True)
+    print(f"scan pass done: {n} tracks in {(time.time() - t0) / 3600:.2f}h", flush=True)
+    path = _merge()
+    print(f"wrote {path}: ok={ok} missing={missing} error={error} total={total}", flush=True)
+
+
 def _parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=14)
@@ -185,9 +222,7 @@ def main() -> None:
     args = _parse_args()
     os.makedirs(OUTDIR, exist_ok=True)
     if args.merge_only:
-        print(
-            f"SIDECAR: {merge_sidecar_npz(SIDECAR, CKPT, columns={'voice_prob': 'voice_prob'}, meta={'model': 'voice_instrumental-msd-musicnn-1'})}"
-        )
+        print(f"wrote {_merge()}")
         return
 
     tids = _artifact_track_ids()
@@ -205,22 +240,9 @@ def main() -> None:
 
     import multiprocessing as mp
 
-    ok = missing = error = 0
     ctx = mp.get_context("spawn")
-    with open(CKPT, "a", encoding="utf-8") as f:
-        with ctx.Pool(args.workers, initializer=_init) as pool:
-            for d in pool.imap_unordered(_process, todo, chunksize=4):
-                append_checkpoint(f, d)
-                if d.get("missing"):
-                    missing += 1
-                elif d.get("error"):
-                    error += 1
-                else:
-                    ok += 1
-    print(f"RESULT ok={ok} missing={missing} error={error} total={total}")
-    print(
-        f"SIDECAR: {merge_sidecar_npz(SIDECAR, CKPT, columns={'voice_prob': 'voice_prob'}, meta={'model': 'voice_instrumental-msd-musicnn-1'})}"
-    )
+    with ctx.Pool(args.workers, initializer=_init) as pool:
+        _scan_and_merge(pool.imap_unordered(_process, todo, chunksize=4), total)
 
 
 if __name__ == "__main__":

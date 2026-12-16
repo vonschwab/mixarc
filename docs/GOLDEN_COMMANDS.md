@@ -58,7 +58,7 @@ table): an unchanged stage is skipped on re-run unless `--force` is given. `scan
 python scripts/analyze_library.py
 ```
 
-### Verified stage order (15 stages)
+### Verified stage order (16 stages)
 
 | # | Stage | Does |
 |---|-------|------|
@@ -74,9 +74,10 @@ python scripts/analyze_library.py
 | 10 | `genre-sim` | Builds the graph-based genre similarity matrix. |
 | 11 | `artifacts` | Builds `data_matrices_step1.npz`, then auto-folds the MuQ (and any other sonic) sidecar back in. |
 | 12 | `energy` | Essentia arousal/valence/danceability sidecar (WSL-only; the pace/energy axis). |
-| 13 | `popularity` | Last.fm top-tracks popularity sidecar (for popular-seeds / bangers). |
-| 14 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (legacy steering source). |
-| 15 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, `X_sonic_variant` must equal the configured variant or it errors loudly. |
+| 13 | `voice` | Essentia voice-probability sidecar for tracks without one (WSL-only; the Instrumental checkbox). |
+| 14 | `popularity` | Last.fm top-tracks popularity sidecar (for popular-seeds / bangers). |
+| 15 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (legacy steering source). |
+| 16 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, `X_sonic_variant` must equal the configured variant or it errors loudly. |
 
 There is no `mert` stage: MuQ is the only learned sonic embedding. `--stages ...,mert,...` is
 rejected as unknown.
@@ -146,7 +147,7 @@ python scripts/analyze_library.py --config config.yaml --db-path data/metadata.d
 | `--db-path` | from config | Override DB path. |
 | `--stages` | all 15, canonical order | Comma-separated, sorted to canonical order; unknown stage names raise. |
 | `--workers` | `auto` | Workers for the `sonic` stage. |
-| `--energy-workers` | config `analyze.energy.workers` | Workers for the WSL `energy` stage. |
+| `--energy-workers` | config `analyze.energy.workers` | Workers for the WSL `energy` and `voice` stages. |
 | `--limit` | none | Caps tracks processed for `sonic`/`artifacts`. |
 | `--max-tracks` | `0` (all) | Caps tracks for the artifact build specifically. |
 | `--force` | off | Bypass the fingerprint gate; re-run requested stages fully. |

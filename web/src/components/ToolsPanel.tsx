@@ -13,7 +13,7 @@ import { LogPanel } from "./LogPanel";
 const ALL_STAGES = [
   "scan", "genres", "discogs", "lastfm", "sonic", "muq",
   "adjudicate", "apply", "publish", "genre-sim", "artifacts", "energy",
-  "popularity", "genre-embedding", "verify",
+  "voice", "popularity", "genre-embedding", "verify",
 ] as const;
 
 type AnalyzeStageName = (typeof ALL_STAGES)[number];
@@ -34,6 +34,7 @@ const STAGE_GLOSS: Record<AnalyzeStageName, string> = {
   "genre-sim": "Rebuild the genre similarity matrix",
   artifacts: "Rebuild the generation artifact (matrices the beam uses)",
   energy: "Extract energy/arousal features",
+  voice: "Scan new tracks for vocals (used by the Instrumental checkbox)",
   popularity: "Fetch Last.fm popularity ranks",
   "genre-embedding": "Rebuild the dense genre embedding",
   verify: "Verify the artifact is complete and consistent",

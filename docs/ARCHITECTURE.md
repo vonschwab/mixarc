@@ -30,7 +30,7 @@ are and how they fit. Two companions go deeper:
 │                                  DB feats  MuQ      Claude      apply     release_effective_genres            │
 │                                  (energy) embeds   (Sonnet)    (no-LLM)   (metadata.db — the genre AUTHORITY) │
 │                                                                                                               │
-│         → genre-sim → artifacts → energy → popularity → genre-embedding → verify                              │
+│         → genre-sim → artifacts → energy → voice → popularity → genre-embedding → verify                      │
 │                          │                                                    │                               │
 │                          ▼  (auto-folds the MuQ sidecar into the artifact)    ▼                               │
 │              data_matrices_step1.npz  ──►  X_sonic_muq (512-d) + genre + energy matrices                      │
@@ -79,6 +79,7 @@ current stage list is in [`GOLDEN_COMMANDS.md`](GOLDEN_COMMANDS.md); the load-be
 | `genre-sim` | Builds the genre similarity matrix (graph-based). |
 | `artifacts` | Builds `data_matrices_step1.npz`, then **auto-folds** the MuQ sidecar into it (`fold_muq`). |
 | `energy` | Essentia arousal/valence/danceability sidecar (WSL-only; the pace/energy axis). |
+| `voice` | Essentia voice-probability sidecar (WSL-only; the Instrumental checkbox). |
 | `popularity` | Last.fm top-tracks popularity sidecar (for popular-seeds / bangers). |
 | `genre-embedding` | Dense PMI-SVD genre embedding sidecar (used by genre steering + tag-steering). |
 | `verify` | Post-build sanity: manifest fingerprint, row-count parity, and **`X_sonic_variant` must equal the configured variant or it errors loudly**. |

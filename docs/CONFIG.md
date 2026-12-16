@@ -52,16 +52,17 @@ valid endpoint pairs.
 
 ### `analyze.energy`
 
-Feeds the Essentia arousal/valence/danceability sidecar (WSL-only — Essentia has no native
-Windows wheel). This is the data source for the `pace_mode` axis's energy-rescue and (currently
-off) energy-arc levers.
+Sets up the Essentia environment shared by two stages: `energy` (arousal/valence/danceability)
+and `voice` (the vocal scan behind the Instrumental checkbox). It is WSL-only, because Essentia has
+no native Windows wheel. The energy sidecar is the data source for the `pace_mode` axis's
+energy-rescue and (currently off) energy-arc levers.
 
 | Key | Shipped default | What it does |
 |---|---|---|
 | `distro` | `Ubuntu-22.04` | WSL distro hosting the Essentia venv. |
 | `python` | `/opt/ess/bin/python` | Interpreter inside that distro. |
 | `models_dir` | `/opt/ess/models` | Essentia model directory (preflight-checked before the stage runs). |
-| `workers` | `14` | Parallel decode workers; `--energy-workers` CLI flag overrides. |
+| `workers` | `14` | Parallel decode workers for both stages; `--energy-workers` CLI flag overrides. |
 
 ### `analyze.pace`
 
@@ -221,9 +222,9 @@ mean and worst transitions stayed about the same on average. It is a preference:
 about half the added tracks still had vocals, and the voice model reads quiet or heavily processed
 singing as instrumental. Raise `instrumental_penalty_weight` for less singing; lower it if transitions
 suffer. Voice probabilities come from `data/artifacts/beat3tower_32k/instrumental/instrumental_sidecar.npz`
-(built by `scripts/extract_instrumental_sidecar.py`, which needs the Essentia voice/instrumental
-model). Tracks with no stored probability count as the library mean, so they are neither favored nor
-punished; with no sidecar at all the checkbox does nothing and the log says so.
+(built by Analyze Library's `voice` stage, which scans only tracks that have no result yet). Tracks
+with no stored probability count as the library mean, so they are neither favored nor punished; with
+no sidecar at all the checkbox does nothing and the log says so.
 
 ---
 

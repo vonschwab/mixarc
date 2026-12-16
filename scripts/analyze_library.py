@@ -473,9 +473,9 @@ def compute_stage_fingerprint(ctx: Dict, stage: str) -> str:
             track_ids = []
         return _hash_obj({"stage": stage, "track_ids": track_ids, "config": cfg_hash})
 
-    if stage == "energy":
-        from src.analyze.energy_runner import pending_energy, load_energy_config
-        pending, total = pending_energy(Path(ctx["out_dir"]))
+    if stage in ("energy", "voice"):
+        from src.analyze.energy_runner import load_energy_config
+        pending, total = (_energy_pending if stage == "energy" else _voice_pending)(Path(ctx["out_dir"]))
         cfg = load_energy_config(ctx["config_path"])
         key = {"stage": stage, "pending": pending, "total": total,
                "workers": cfg.workers, "distro": cfg.distro, "python": cfg.python}
@@ -724,6 +724,9 @@ def estimate_stage_units(ctx: Dict, stage: str) -> Tuple[Optional[int], Optional
             from src.analyze.energy_runner import pending_energy
             pending, _total = pending_energy(Path(ctx["out_dir"]))
             return pending, "tracks needing energy descriptors"
+        if stage == "voice":
+            pending, _total = _voice_pending(Path(ctx["out_dir"]))
+            return pending, "tracks needing a vocal scan"
     except Exception:
         return None, None
     return None, None
@@ -761,8 +764,8 @@ def _extract_processed_and_errors(stage: str, result: Any) -> Tuple[Optional[int
             endpoints = result.get("endpoints") or {}
             errors = int(result.get("failed", 0)) + int(endpoints.get("failed", 0))
             return int(result.get("pending", 0)) + int(endpoints.get("scanned", 0)), errors, "audio_errors" if errors else None
-        if stage == "energy":
-            # total describes the persisted sidecar, including earlier scans.
+        if stage in ("energy", "voice"):
+            # energy's total describes the persisted sidecar, including earlier scans.
             errors = int(result.get("error") or 0)
             return result.get("processed"), errors, "sidecar_track_errors" if errors else None
         for key in ("total", "scan_total", "pending", "hits", "updated"):
@@ -2422,8 +2425,21 @@ def _energy_run(cfg, *, force, cancellation_check):
     )
 
 
+def _voice_pending(out_dir):
+    from src.analyze.energy_runner import pending_voice
+    return pending_voice(out_dir)
+
+
+def _voice_run(cfg, *, force, cancellation_check):
+    from src.analyze.energy_runner import run_voice_scan
+    return run_voice_scan(
+        cfg, repo_root=ROOT_DIR, force=force, logger=logger,
+        cancellation_check=cancellation_check,
+    )
+
+
 def _checkpoint_metadata_for_wsl(db_path) -> None:
-    """Fold metadata.db's WAL into the main file before the WSL energy extractor reads it.
+    """Fold metadata.db's WAL into the main file before a WSL extractor reads it.
 
     The extractor opens metadata.db as an immutable snapshot over /mnt/c; WAL's -shm
     index can't be coordinated across the Windows<->WSL boundary, so data still only in
@@ -2444,19 +2460,19 @@ def _checkpoint_metadata_for_wsl(db_path) -> None:
         logger.warning("stage_energy: metadata.db checkpoint failed (continuing): %s", exc)
 
 
-def stage_energy(ctx: Dict) -> Dict:
-    """Run the WSL-only Essentia energy scan into <artifact>/energy/energy_sidecar.npz.
+def _run_essentia_stage(ctx: Dict, *, name: str, unavailable: str, count_pending, run) -> Dict:
+    """Shared body of the WSL-only Essentia stages (`energy`, `voice`).
 
-    Default-on; skip-fast when up-to-date (like MERT). Skips loudly (no raise)
-    when energy is genuinely not configured: explicit `enabled: false`, a
+    Default-on; skip-fast when up-to-date. Skips loudly (no raise)
+    when Essentia is genuinely not configured: explicit `enabled: false`, a
     non-Windows host, or Windows with wsl.exe absent from PATH (WSL2 never
     installed) — the actual "fresh install, no WSL" case. Once wsl.exe is
     found, any remaining setup problem (missing Essentia venv/models,
     unreachable distro, etc.) is "configured-but-broken" and still hard-fails
     (RuntimeError) via `_energy_preflight` below — a stage exception aborts
-    the whole analyze run, so only genuine absence may skip. Standalone
-    pace-axis sidecar — never folded into the sonic blend, never writes
-    metadata.db.
+    the whole analyze run, so only genuine absence may skip. Each stage writes
+    its own standalone sidecar — never folded into the sonic blend, never
+    writes metadata.db.
     """
     import yaml
     from src.analyze.energy_runner import load_energy_config, energy_paths
@@ -2464,7 +2480,7 @@ def stage_energy(ctx: Dict) -> Dict:
     args = ctx["args"]
     out_dir = Path(ctx["out_dir"])
 
-    # Not-configured policy: energy is Windows+WSL-only. An absent `analyze.energy`
+    # Not-configured policy: Essentia is Windows+WSL-only. An absent `analyze.energy`
     # section (Dylan's canonical config.yaml has none — the EnergyConfig dataclass
     # defaults already describe his real WSL setup) must keep preflighting/raising
     # exactly as before, so "section absent" does NOT mean "not configured" here.
@@ -2480,9 +2496,9 @@ def stage_energy(ctx: Dict) -> Dict:
     energy_enabled = bool(((_raw_cfg.get("analyze") or {}).get("energy") or {}).get("enabled", True))
     wsl_absent = sys.platform == "win32" and shutil.which("wsl.exe") is None
     if not energy_enabled or sys.platform != "win32" or wsl_absent:
-        reason = ("energy analysis not configured — energy/arousal features unavailable "
-                   "(needs Windows + WSL2 + the Essentia venv)")
-        logger.info("stage_energy: %s", reason)
+        reason = (f"{name} analysis not configured — {unavailable} "
+                  "(needs Windows + WSL2 + the Essentia venv)")
+        logger.info("stage_%s: %s", name, reason)
         return {"skipped": True, "pending": 0, "reason": reason}
 
     cfg = load_energy_config(ctx["config_path"])
@@ -2492,22 +2508,41 @@ def stage_energy(ctx: Dict) -> Dict:
 
     artifact_npz, _ckpt, _sidecar = energy_paths(out_dir)
     if not artifact_npz.exists():
-        logger.info("stage_energy: artifact missing; skipping (build artifacts first)")
+        logger.info("stage_%s: artifact missing; skipping (build artifacts first)", name)
         return {"skipped": True, "pending": 0, "reason": "no_artifact"}
 
-    pending, total = _energy_pending(out_dir)
+    pending, total = count_pending(out_dir)
     if pending == 0 and not args.force:
-        logger.info("stage_energy: nothing pending (sidecar complete); skipping")
+        logger.info("stage_%s: nothing pending (sidecar complete); skipping", name)
         return {"skipped": True, "pending": 0}
 
-    logger.info("stage_energy: %d/%d track(s) pending (workers=%d, distro=%s)",
-                pending, total, cfg.workers, cfg.distro)
+    logger.info("stage_%s: %d/%d track(s) pending (workers=%d, distro=%s)",
+                name, pending, total, cfg.workers, cfg.distro)
     _energy_preflight(cfg)  # raises RuntimeError if wsl.exe present but venv/models missing
     # Flush metadata.db's WAL so the WSL extractor's immutable snapshot read is complete.
     _checkpoint_metadata_for_wsl(ctx.get("db_path"))
-    res = _energy_run(cfg, force=bool(args.force),
-                      cancellation_check=ctx.get("cancellation_check"))
+    res = run(cfg, force=bool(args.force),
+              cancellation_check=ctx.get("cancellation_check"))
     return {"skipped": False, "pending": pending, **res}
+
+
+def stage_energy(ctx: Dict) -> Dict:
+    """Scan arousal/danceability into <artifact>/energy/energy_sidecar.npz (the pace axis)."""
+    return _run_essentia_stage(
+        ctx, name="energy", unavailable="energy/arousal features unavailable",
+        count_pending=_energy_pending, run=_energy_run,
+    )
+
+
+def stage_voice(ctx: Dict) -> Dict:
+    """Scan voice probability into <artifact>/instrumental/instrumental_sidecar.npz.
+
+    The Instrumental checkbox reads it; a track with no result counts as average.
+    """
+    return _run_essentia_stage(
+        ctx, name="voice", unavailable="the Instrumental checkbox treats new tracks as average",
+        count_pending=_voice_pending, run=_voice_run,
+    )
 
 
 def stage_popularity(ctx: Dict) -> Dict:
@@ -2605,6 +2640,7 @@ STAGE_FUNCS = {
     "genre-sim": stage_genre_sim,
     "artifacts": stage_artifacts,
     "energy": stage_energy,
+    "voice": stage_voice,
     "popularity": stage_popularity,
     "genre-embedding": stage_genre_embedding,
     "verify": stage_verify,
@@ -2635,7 +2671,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--energy-workers",
         type=int,
         default=None,
-        help="Workers for the WSL energy stage (overrides analyze.energy.workers)",
+        help="Workers for the WSL energy and voice stages (overrides analyze.energy.workers)",
     )
     parser.add_argument("--limit", type=int, help="Limit tracks for sonic/artifacts")
     parser.add_argument("--max-tracks", type=int, default=0, help="Cap tracks for artifact build (0=all)")
