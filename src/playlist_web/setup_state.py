@@ -52,7 +52,7 @@ def derive_setup_state(home: MixarcHome) -> SetupStatus:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except Exception as exc:  # unreadable config counts as needs-setup, loudly
         return SetupStatus(SetupState.NEEDS_SETUP, str(cfg_path), True, None, None, None,
-                            f"config.yaml unreadable: {exc}")
+                            f"config.yaml unreadable: {_describe_config_error(exc)}")
     music = ((raw.get("library") or {}).get("music_directory") or "").strip() or None
     if not music or not Path(music).is_dir():
         return SetupStatus(SetupState.NEEDS_SETUP, str(cfg_path), True, music, None, None,
@@ -63,6 +63,18 @@ def derive_setup_state(home: MixarcHome) -> SetupStatus:
         return SetupStatus(SetupState.NEEDS_ANALYZE, str(cfg_path), True, music, db_path, count,
                             "Library not analyzed yet.")
     return SetupStatus(SetupState.READY, str(cfg_path), True, music, db_path, count, "Ready.")
+
+
+def _describe_config_error(exc: Exception) -> str:
+    """Line number and parser complaint only: the offending line may hold a credential."""
+    if isinstance(exc, yaml.MarkedYAMLError):
+        where = f"line {exc.problem_mark.line + 1}" if exc.problem_mark else "an unknown line"
+        if exc.context_mark and exc.problem_mark and exc.context_mark.line != exc.problem_mark.line:
+            where += f" (construct begins at line {exc.context_mark.line + 1})"
+        return f"invalid YAML at {where}: {exc.problem or 'syntax error'}"
+    if isinstance(exc, yaml.YAMLError):
+        return "invalid YAML"
+    return type(exc).__name__
 
 
 def _track_count(db_path: str) -> int | None:

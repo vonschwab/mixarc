@@ -3,9 +3,12 @@
 import sys
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.playlist_web.app import create_app
+
+pytestmark = pytest.mark.fake_worker
 
 FAKE = [sys.executable, "tests/fixtures/fake_worker.py"]
 

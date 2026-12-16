@@ -105,3 +105,31 @@ def test_publish_decided_backs_up_and_publishes(tmp_path, monkeypatch, capsys):
     assert done["ok"] is True
     # a timestamped backup was created next to metadata.db
     assert any(p.name.startswith("metadata.db.bak.") for p in tmp_path.iterdir())
+
+
+def test_publish_decided_stops_when_integrity_check_fails(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from src import db_backup
+    from src.playlist_gui import worker as W
+
+    meta = tmp_path / "metadata.db"
+    c = sqlite3.connect(meta)
+    c.execute("CREATE TABLE tracks (track_id TEXT PRIMARY KEY)")
+    c.commit()
+    c.close()
+    monkeypatch.setattr(W, "resolve_database_path", lambda *a, **k: str(meta))
+    monkeypatch.setattr(
+        db_backup, "check_integrity", lambda p: (False, "row 5 missing from index idx_tracks")
+    )
+
+    def _must_not_publish(*a, **k):
+        raise AssertionError("publish() must not run after a failed integrity check")
+
+    monkeypatch.setattr("src.genre.genre_publish.publish", _must_not_publish)
+
+    W.handle_publish_decided({"cmd": "publish_decided", "request_id": "r4", "job_id": "j4"})
+    events = _events(capsys)
+    done = next(e for e in events if e["type"] == "done")
+    assert done["ok"] is False
+    assert "integrity_check" in done["detail"]
+    assert not any(e["type"] == "result" for e in events)

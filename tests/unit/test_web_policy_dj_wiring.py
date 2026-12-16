@@ -56,7 +56,7 @@ def test_dj_bridging_disabled_for_single_artist_seeds():
     assert _dj_overrides(captured)["enabled"] is False
 
 
-def test_dj_union_pooling_when_genre_mode_discover():
+def test_no_retired_pooling_overrides_when_genre_mode_discover():
     app, captured = _capture_app(lambda ids: [f"artist-{t}" for t in ids])
     with TestClient(app) as client:
         # range_dial="wander" resolves to genre_mode="discover" (and
@@ -66,8 +66,37 @@ def test_dj_union_pooling_when_genre_mode_discover():
         assert resp.status_code == 200
     dj = _dj_overrides(captured)
     assert dj["enabled"] is True
-    assert dj["pooling"]["strategy"] == "dj_union"
-    assert dj["pooling"]["k_genre"] == 80
+    assert "pooling" not in dj
+
+
+def test_saved_job_with_removed_fields_reruns_with_identical_overrides():
+    """A job saved before Spread and the diversity levels were removed re-runs
+    unchanged: the dead fields are ignored, not a 422, and the policy output
+    matches a body that never carried them."""
+    old_fields = {
+        "diversity_gamma": 0.06,
+        "artist_variety": "sprawling",
+        "artist_diversity_mode": "weighted",
+    }
+    app, plain = _capture_app(lambda ids: [f"artist-{t}" for t in ids])
+    with TestClient(app) as client:
+        assert client.post("/api/generate", json=SEEDS_BODY).status_code == 200
+    app, old = _capture_app(lambda ids: [f"artist-{t}" for t in ids])
+    with TestClient(app) as client:
+        resp = client.post("/api/generate", json=dict(SEEDS_BODY, **old_fields))
+        assert resp.status_code == 200
+    assert old["overrides"] == plain["overrides"]
+    assert old["args"] == plain["args"]
+
+
+def test_one_each_body_still_sets_the_artist_cap():
+    app, captured = _capture_app(lambda ids: [f"artist-{t}" for t in ids])
+    with TestClient(app) as client:
+        body = dict(SEEDS_BODY, artist_diversity_mode="one_per_artist", diversity_gamma=0.08)
+        assert client.post("/api/generate", json=body).status_code == 200
+    pb = captured["overrides"]["playlists"]["ds_pipeline"]["pier_bridge"]
+    assert pb["max_non_seed_tracks_per_artist"] == 1
+    assert "gamma" not in captured["overrides"]["playlists"]["ds_pipeline"].get("scoring", {})
 
 
 def test_artist_mode_does_not_call_resolver():

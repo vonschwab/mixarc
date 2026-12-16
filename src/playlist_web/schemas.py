@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -17,8 +17,12 @@ class GenerateRequestBody(BaseModel):
     artist: Optional[str] = None
     artists: list[str] = Field(default_factory=list)
     genre: Optional[str] = None
+    genre_strategy: Optional[Literal["character", "related"]] = None
     seed_tracks: list[str] = Field(default_factory=list)
     seed_track_ids: list[str] = Field(default_factory=list)
+    # Seeds mode: {seed track id: slot in the final seed order}, 0 first / -1
+    # last. Nullable and optional because a re-run posts back the stored body.
+    seed_positions: Optional[dict[str, int]] = None
     steering_tags: list[str] = Field(default_factory=list)
     # GUI dials (spec 2026-07-04). Translated to engine axes exactly once in
     # the generate route via policy.resolve_dial_axes.
@@ -27,6 +31,7 @@ class GenerateRequestBody(BaseModel):
     pace_dial: Optional[str] = None
     include_collaborations: bool = False
     exclude_seed_tracks_from_recency: bool = False
+    radio_channel_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     # Policy fields — translated into config overrides via UIStateModel + derive_runtime_config
     recency_enabled: bool = True
     instrumental: bool = False
@@ -34,10 +39,8 @@ class GenerateRequestBody(BaseModel):
     recency_days: int = 14
     recency_plays_threshold: int = 1
     artist_spacing: str = "normal"
-    diversity_gamma: float = 0.04
     artist_diversity_mode: str = "weighted"
     artist_presence: str = "medium"
-    artist_variety: str = "balanced"
     popular_seeds_mode: str = "off"
     popularity_mode: str = "off"  # Oops All Bangers: off / on / oops
     seed_epoch: int = 0
@@ -51,8 +54,10 @@ class GenerateRequestBody(BaseModel):
             artist=self.artist,
             artists=list(self.artists),
             genre=self.genre,
+            genre_strategy=self.genre_strategy,
             seed_tracks=list(self.seed_tracks),
             seed_track_ids=list(self.seed_track_ids),
+            seed_positions=dict(self.seed_positions or {}),
             genre_mode=axes.get("genre_mode"),
             sonic_mode=axes.get("sonic_mode"),
             pace_mode=axes.get("pace_mode"),
@@ -64,12 +69,18 @@ class GenerateRequestBody(BaseModel):
         )
 
 
+class RadioChannel(BaseModel):
+    id: str
+    name: str
+
+
 class TrackOut(BaseModel):
     """Response model for a single track in a playlist."""
 
     position: int
     rating_key: Optional[str] = None
     artist: str = "Unknown"
+    artist_key: Optional[str] = None
     title: str = "Unknown"
     album: str = ""
     duration_ms: int = 0
@@ -78,6 +89,7 @@ class TrackOut(BaseModel):
     genre_similarity: Optional[float] = None
     transition_score: Optional[float] = None
     popularity_rank: Optional[int] = None  # Oops All Bangers: Last.fm rank (1-based), or null
+    bpm: Optional[float] = None  # perceptual BPM; the GUI refreshes Pace from it after a swap
     genres: list[str] = Field(default_factory=list)
 
 
@@ -100,6 +112,12 @@ class PlaylistOut(BaseModel):
     metrics: MetricsOut = Field(default_factory=MetricsOut)
     relaxations: list[dict] = Field(default_factory=list)
     receipt: Optional[dict] = None
+    history_status: Optional[dict] = None
+    radio_channel: Optional[RadioChannel] = None
+    # The channel's programming rules as applied to this candidate (episode number,
+    # rotation/cooldown counts, seed overrides, final-tracklist review). A candidate
+    # is never history: this is a report, nothing is committed.
+    radio_programming: Optional[dict] = None
     # Hard-invariant breaches (artist gap, per-artist cap). The playlist is still
     # returned; `degraded` tells the UI to say so rather than presenting it as clean.
     warnings: list[str] = Field(default_factory=list)
@@ -115,6 +133,7 @@ class PlaylistOut(BaseModel):
                 position=t.get("position", 0),
                 rating_key=t.get("rating_key"),
                 artist=t.get("artist", "Unknown"),
+                artist_key=t.get("artist_key"),
                 title=t.get("title", "Unknown"),
                 album=t.get("album", ""),
                 duration_ms=t.get("duration_ms", 0),
@@ -123,6 +142,7 @@ class PlaylistOut(BaseModel):
                 genre_similarity=t.get("genre_similarity"),
                 transition_score=t.get("transition_score"),
                 popularity_rank=t.get("popularity_rank"),
+                bpm=t.get("bpm"),
                 genres=t.get("genres", []),
             )
             for t in tracks_raw
@@ -150,9 +170,18 @@ class PlaylistOut(BaseModel):
             metrics=metrics,
             relaxations=relaxations,
             receipt=raw.get("receipt"),
+            history_status=raw.get("history_status"),
+            radio_channel=raw.get("radio_channel"),
+            radio_programming=raw.get("radio_programming"),
             warnings=[str(w) for w in (raw.get("warnings") or [])],
             degraded=bool(raw.get("degraded", False)),
         )
+
+
+class PlaylistSummary(BaseModel):
+    name: str
+    track_count: int
+    metrics: MetricsOut
 
 
 class JobOut(BaseModel):
@@ -163,6 +192,7 @@ class JobOut(BaseModel):
     stage: str = ""
     error: Optional[str] = None
     playlist: Optional[PlaylistOut] = None
+    playlist_summary: Optional[PlaylistSummary] = None
     tool_result: Optional[dict] = None
     created_at: Optional[float] = None
     request_params: Optional[dict] = None
@@ -174,9 +204,13 @@ class CandidateOut(BaseModel):
     track_id: str
     title: str = "Unknown"
     artist: str = "Unknown"
+    artist_key: Optional[str] = None
     album: str = ""
     genres: list[str] = Field(default_factory=list)
     fit_score: float = 0.0
+    incoming_transition: Optional[float] = None
+    outgoing_transition: Optional[float] = None
+    bpm: Optional[float] = None
     # file_path is the identity the Plex/M3U exporters resolve on; it must reach the
     # GUI so a replacement stamps the new track's path onto the playlist. Without it
     # the export resolves the OLD track's path and the replacement is lost.
@@ -185,11 +219,10 @@ class CandidateOut(BaseModel):
 
 
 class ReplaceSuggestionsRequest(BaseModel):
-    # job_id is unused by the worker (it reads _LAST_GENERATION_CACHE) but kept
-    # for client correlation and future multi-job support.
     job_id: str = ""
     position: int
     top_k: int = 10
+    playlist_track_ids: Optional[list[str]] = None
 
 
 class ReplaceSuggestionsResponse(BaseModel):
@@ -203,9 +236,13 @@ class ReplaceSuggestionsResponse(BaseModel):
                 track_id=str(c.get("rating_key") or c.get("track_id") or ""),
                 title=c.get("title", "Unknown"),
                 artist=c.get("artist", "Unknown"),
+                artist_key=c.get("artist_key"),
                 album=c.get("album", ""),
                 genres=list(c.get("genres", []) or []),
                 fit_score=float(c.get("mean_t", 0.0) or 0.0),
+                incoming_transition=c.get("t_prev"),
+                outgoing_transition=c.get("t_next"),
+                bpm=c.get("perceptual_bpm"),
                 file_path=str(c.get("file_path", "") or ""),
                 duration_ms=int(c.get("duration_ms", 0) or 0),
             )

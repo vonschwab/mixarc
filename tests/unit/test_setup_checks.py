@@ -80,3 +80,55 @@ def test_run_all_checks_does_not_raise_on_malformed_config(tmp_path):
     results = run_all_checks(_home(tmp_path))
     assert isinstance(results, list)
     assert all(isinstance(r, CheckResult) for r in results)
+
+
+def _muq_artifact_home(tmp_path, with_companion):
+    import json
+
+    import numpy as np
+
+    from src.analyze.muq_runner import MODEL_NAME
+    from src.features.artifacts import load_artifact_bundle
+
+    out = tmp_path / "data" / "artifacts" / "beat3tower_32k"
+    out.mkdir(parents=True)
+    artifact = out / "data_matrices_step1.npz"
+    ids = [f"t{i}" for i in range(4)]
+    whole = np.eye(512, dtype=np.float32)[:4]
+    np.savez(
+        artifact, track_ids=ids, artist_keys=ids, X_sonic_muq=whole, X_sonic_variant="muq",
+        muq_model=MODEL_NAME, muq_transform_mean=np.full(512, 0.01, dtype=np.float32),
+        X_genre_raw=np.ones((4, 1)), X_genre_smoothed=np.ones((4, 1)), genre_vocab=["jazz"],
+    )
+    if with_companion:
+        basis = np.eye(512, dtype=np.float32)
+        signature = {"schema": 1, "model": MODEL_NAME, "duration_seconds": 10, "sample_rate": 24000, "dimensions": 512}
+        np.savez(
+            out / "data_matrices_step1_muq_endpoints_10s.npz", track_ids=ids[:2],
+            intro=basis[[10, 11]], outro=basis[[12, 13]], signature=json.dumps(signature),
+        )
+    load_artifact_bundle.cache_clear()
+    return _home(tmp_path)
+
+
+def test_muq_endpoint_check_warns_when_the_library_was_never_scanned(tmp_path):
+    from src.setup.checks import check_muq_endpoints
+
+    r = check_muq_endpoints(_muq_artifact_home(tmp_path, with_companion=False))
+    assert (r.id, r.status) == ("muq_endpoints", "warn")
+    assert "Analyze Library" in r.summary
+
+
+def test_muq_endpoint_check_fails_when_most_rows_lack_an_intro_and_outro(tmp_path):
+    from src.setup.checks import check_muq_endpoints
+
+    r = check_muq_endpoints(_muq_artifact_home(tmp_path, with_companion=True))
+    assert r.status == "fail"
+    assert "2/4 tracks" in r.summary
+    assert r.fix_hint
+
+
+def test_muq_endpoint_check_skips_when_there_is_no_artifact(tmp_path):
+    from src.setup.checks import check_muq_endpoints
+
+    assert check_muq_endpoints(_home(tmp_path)).status == "pass"

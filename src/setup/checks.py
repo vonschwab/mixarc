@@ -323,6 +323,33 @@ def check_artifacts(home: MixarcHome) -> CheckResult:
     )
 
 
+def check_muq_endpoints(home: MixarcHome) -> CheckResult:
+    """How much of the artifact carries a real MuQ intro and outro.
+
+    Transition scoring weights the outro->intro match; a track without an
+    intro/outro scan silently falls back to middle-of-track similarity, so the
+    coverage is checked against the artifact the generator really loads.
+    """
+    cfg = _load_config_dict(home.config_path)
+    raw = str((((cfg.get("playlists") or {}).get("ds_pipeline") or {}).get("artifact_path")) or "")
+    artifact = Path(raw) if raw else home.anchor_dir / "data" / "artifacts" / "beat3tower_32k" / "data_matrices_step1.npz"
+    if not artifact.is_absolute():
+        artifact = home.anchor_dir / artifact
+    if not artifact.exists():
+        return CheckResult("muq_endpoints", "pass", "MuQ intro/outro scan: no artifact to check yet")
+    try:
+        from src.features.artifacts import load_artifact_bundle
+
+        coverage = load_artifact_bundle(artifact, sonic_variant_override="muq").endpoint_coverage
+    except Exception as exc:
+        return CheckResult("muq_endpoints", "warn", f"MuQ intro/outro scan: could not read the artifact ({exc})")
+    if coverage is None:
+        return CheckResult("muq_endpoints", "pass", "MuQ intro/outro scan: not applicable to this artifact")
+    status, summary = coverage.verdict()
+    hint = None if status == "pass" else "python scripts/analyze_library.py (the muq stage scans intros and outros)"
+    return CheckResult("muq_endpoints", status, summary, fix_hint=hint)
+
+
 def run_all_checks(home: MixarcHome) -> list[CheckResult]:
     """All checks in doctor's documented section order (doctor.py L371-389)."""
     results: list[CheckResult] = [check_python_version()]
@@ -332,4 +359,5 @@ def run_all_checks(home: MixarcHome) -> list[CheckResult]:
     results.append(check_satellite_data_paths(home))
     results.append(check_database(home))
     results.append(check_artifacts(home))
+    results.append(check_muq_endpoints(home))
     return results

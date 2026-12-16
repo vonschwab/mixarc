@@ -7,7 +7,7 @@ import uuid
 from collections import OrderedDict, deque
 from typing import Optional
 
-from .schemas import JobOut, PlaylistOut
+from .schemas import JobOut, PlaylistOut, PlaylistSummary
 
 
 class _JobState:
@@ -38,16 +38,29 @@ class JobRegistry:
         self._jobs: OrderedDict[str, _JobState] = OrderedDict()
         self._max_log_lines = max_log_lines
         self._max_jobs = max_jobs
+        self._submitting: set[str] = set()
 
-    def create(self, request_params: Optional[dict] = None) -> str:
+    def create(self, request_params: Optional[dict] = None, *, submitting: bool = False) -> str:
         """Create a new job and return its ID."""
         job_id = str(uuid.uuid4())
         self._jobs[job_id] = _JobState(job_id, self._max_log_lines, request_params)
         self._jobs[job_id].status = "running"
-        # Evict oldest job if we exceed max_jobs
-        while len(self._jobs) > self._max_jobs:
-            self._jobs.popitem(last=False)
+        if submitting:
+            self._submitting.add(job_id)
+        else:
+            self.confirm(job_id)
         return job_id
+
+    def confirm(self, job_id: str) -> None:
+        """Expose a submitted job without losing events received during submission."""
+        self._submitting.discard(job_id)
+        while len(self._jobs) - len(self._submitting) > self._max_jobs:
+            oldest = next(jid for jid in self._jobs if jid not in self._submitting)
+            del self._jobs[oldest]
+
+    def reject(self, job_id: str) -> None:
+        self._submitting.discard(job_id)
+        self._jobs.pop(job_id, None)
 
     def apply_event(self, event: dict) -> None:
         """Apply an event to a job, updating its state.
@@ -78,15 +91,21 @@ class JobRegistry:
                 if event.get("detail") and not job.error:
                     job.error = event["detail"]
 
-    def _to_out(self, job: _JobState) -> JobOut:
+    def _to_out(self, job: _JobState, *, summary: bool = False) -> JobOut:
         """Convert internal state to response model."""
+        playlist_summary = None
+        if summary and job.playlist is not None:
+            playlist_summary = PlaylistSummary(
+                name=job.playlist.name, track_count=job.playlist.track_count, metrics=job.playlist.metrics
+            )
         return JobOut(
             job_id=job.job_id,
             status=job.status,
             stage=job.stage,
             error=job.error,
-            playlist=job.playlist,
-            tool_result=job.tool_result,
+            playlist=None if summary else job.playlist,
+            playlist_summary=playlist_summary,
+            tool_result=None if summary else job.tool_result,
             created_at=job.created_at,
             request_params=job.request_params,
         )
@@ -94,16 +113,20 @@ class JobRegistry:
     def get(self, job_id: str) -> Optional[JobOut]:
         """Get a job by ID, or None if not found."""
         job = self._jobs.get(job_id)
-        return self._to_out(job) if job else None
+        return self._to_out(job) if job and job_id not in self._submitting else None
 
     def logs(self, job_id: str) -> list[str]:
         """Get all logs for a job, or empty list if not found."""
         job = self._jobs.get(job_id)
         return list(job.logs) if job else []
 
-    def recent(self) -> list[JobOut]:
+    def recent(self, *, summary: bool = False) -> list[JobOut]:
         """Get all jobs, newest first."""
-        return [self._to_out(j) for j in reversed(self._jobs.values())]
+        return [
+            self._to_out(j, summary=summary)
+            for j in reversed(self._jobs.values())
+            if j.job_id not in self._submitting
+        ]
 
     def clear(self, keep_running: bool = True) -> int:
         """Remove finished jobs from the registry, returning how many were cleared.
@@ -113,7 +136,10 @@ class JobRegistry:
         its eventual result. Pass ``keep_running=False`` to drop everything.
         """
         keep = {"running", "pending"} if keep_running else set()
-        to_remove = [jid for jid, job in self._jobs.items() if job.status not in keep]
+        to_remove = [
+            jid for jid, job in self._jobs.items()
+            if jid not in self._submitting and job.status not in keep
+        ]
         for jid in to_remove:
             del self._jobs[jid]
         return len(to_remove)

@@ -1,15 +1,17 @@
 # src/playlist_web/app.py
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 import sys
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Callable, Optional
 
 import yaml
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -17,10 +19,14 @@ from src.config_loader import resolve_database_path
 from src.mixarc.paths import resolve_home
 from src.playlist_gui.policy import derive_runtime_config, resolve_dial_axes
 from src.playlist_gui.ui_state import UIStateModel
+from src.radio_history import RadioArchive
+from src.radio_episodes import EpisodeFolders
 
 from .audio import stream_audio
 from .jobs import JobRegistry
+from .lan_access import LanAccessMiddleware, LoopbackGuardMiddleware
 from .plex_export import PlexNotConfigured, run_plex_export
+from .radio_routes import install_radio_routes
 from .schemas import (
     AnalyzeToolRequest,
     ArtistLinksSaveRequest,
@@ -44,7 +50,9 @@ from .schemas import (
     TaxonomyValidateRequest,
     TrackGenresRequest,
 )
+from .server_restart import install_restart_routes
 from .setup_state import SetupState, derive_setup_state
+from .tidal_routes import TidalExportService, configured_tidal_export, install_tidal_routes
 from .worker_bridge import (
     BridgeBusy,
     WorkerBridge,
@@ -52,6 +60,7 @@ from .worker_bridge import (
     WorkerTimeout,
     WorkerUnavailable,
 )
+from .track_search import TrackSearchIndex, TrackSearchQuery
 from .ws import WsHub
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +68,13 @@ DEFAULT_WORKER_CMD = [sys.executable, "-m", "src.playlist_gui.worker"]
 DEFAULT_CONFIG = str(ROOT / "config.yaml")
 
 logger = logging.getLogger(__name__)
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    try:
+        return bool(request.client) and ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
 
 
 def resolve_static_dir(root: Optional[Path] = None, packaged: Optional[Path] = None) -> Path:
@@ -200,6 +216,12 @@ def create_app(
     worker_cmd: Optional[list[str]] = None,
     config_path: str | None = None,
     seed_artist_resolver: Optional[Callable[[list[str]], list[str]]] = None,
+    *,
+    tidal_export: TidalExportService | None = None,
+    restart_server: Callable[[], None] | None = None,
+    quit_server: Callable[[], None] | None = None,
+    lan_password: str | None = None,
+    lan_origin: str | None = None,
 ) -> FastAPI:
     # Config-less boot (MixArc SP-1): resolve_home() finds the right
     # config.yaml (cli arg > $MIXARC_HOME > repo checkout > platformdirs) and
@@ -212,15 +234,43 @@ def create_app(
 
     global DB_PATH, SIDECAR_DB_PATH
     DB_PATH, SIDECAR_DB_PATH = _resolve_db_paths(config_path, anchor=home.anchor_dir)
+    radio_folders = EpisodeFolders(home.anchor_dir / "exports" / "radio")
+    radio_archive = RadioArchive(home.anchor_dir / "data" / "radio_history.db", radio_folders)
+    tidal_config_error = None
+    if tidal_export is None:
+        try:
+            tidal_export = configured_tidal_export(
+                DB_PATH, home.anchor_dir / "data", lan_origin=lan_origin if lan_password else None,
+            )
+        except ValueError:
+            tidal_config_error = "Check the MixArc TIDAL callback URL and country code."
+            logger.warning(tidal_config_error)
 
     registry = JobRegistry()
     hub = WsHub()
+    track_index = TrackSearchIndex()
 
     async def on_event(event: dict) -> None:
         registry.apply_event(event)
         await hub.broadcast(event)
 
     bridge = WorkerBridge(worker_cmd or DEFAULT_WORKER_CMD, on_event=on_event)
+
+    async def submit_job(
+        command: dict, request_params: dict, busy_detail: str = "A job is already running."
+    ) -> dict:
+        job_id = registry.create(request_params=request_params, submitting=True)
+        try:
+            await bridge.submit({**command, "job_id": job_id})
+        except BridgeBusy as exc:
+            registry.reject(job_id)
+            raise HTTPException(status_code=409, detail=busy_detail) from exc
+        except Exception:
+            registry.reject(job_id)
+            raise
+        else:
+            registry.confirm(job_id)
+        return {"job_id": job_id}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -237,12 +287,35 @@ def create_app(
                 "setup incomplete (%s) — worker not started (will start after setup)",
                 status.detail,
             )
-        yield
-        await bridge.stop()
+        try:
+            yield
+        finally:
+            track_index.close()
+            try:
+                await bridge.stop()
+            finally:
+                if tidal_export is not None:
+                    tidal_export.close()
 
     app = FastAPI(title="MixArc", lifespan=lifespan)
     app.state.bridge = bridge
     app.state.registry = registry
+    install_restart_routes(
+        app, worker_busy=lambda: bridge.busy, shutdown=restart_server, authenticated_lan=bool(lan_password),
+        quit=quit_server,
+    )
+    if lan_password:
+        callback = tidal_export.lan_redirect_uri if tidal_export and tidal_export.lan_origin == lan_origin else None
+        app.add_middleware(
+            LanAccessMiddleware, password=lan_password, allow_desktop=bool(lan_origin),
+            tidal_callback_uri=callback,
+        )
+    else:
+        app.add_middleware(LoopbackGuardMiddleware)
+    install_tidal_routes(
+        app, tidal_export, tidal_config_error, authenticated_lan_origin=lan_origin if lan_password else None,
+    )
+    install_radio_routes(app, DB_PATH, radio_folders, radio_archive)
 
     # Worker stall/death must degrade to a clean 5xx with a message, never a bare
     # 500 traceback. Covers every bridge.command/submit caller in one place
@@ -288,13 +361,21 @@ def create_app(
         return asdict(test_connection(service, body.config))
 
     @app.post("/api/setup/config")
-    def setup_config(body: SetupConfigRequest) -> dict:
+    async def setup_config(body: SetupConfigRequest, request: Request) -> dict:
         from src.setup.config_writer import ConfigExistsError, write_config
 
         draft = body.model_dump(exclude_none=True)
         reconfigure = bool(draft.pop("reconfigure", False))
+        if (
+            reconfigure and lan_password and not _is_loopback_peer(request)
+            and derive_setup_state(home).state != SetupState.NEEDS_SETUP
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Reconfiguring an existing setup is only allowed from this computer (the one running MixArc).",
+            )
         try:
-            path = write_config(home, draft, reconfigure=reconfigure)
+            path = await asyncio.to_thread(write_config, home, draft, reconfigure=reconfigure)
         except ConfigExistsError as exc:
             raise HTTPException(status_code=409, detail=f"config.yaml already exists at {exc}")
         except ValueError as exc:
@@ -303,6 +384,10 @@ def create_app(
             # rail-jump that skipped the Music step) — authoritative even
             # for a non-wizard caller of this endpoint.
             raise HTTPException(status_code=400, detail=str(exc))
+        # The lifespan skipped the worker while setup was incomplete; start it
+        # now so the wizard's Analyze step (and everything after) can run.
+        if derive_setup_state(home).state != SetupState.NEEDS_SETUP:
+            await bridge.start()
         return {"ok": True, "config_path": path}
 
     @app.get("/api/setup/browse")
@@ -321,7 +406,6 @@ def create_app(
         err = req.validation_error()
         if err:
             raise HTTPException(status_code=422, detail=err)
-        job_id = registry.create(request_params=body.model_dump())
         ui = UIStateModel(
             mode=body.mode,  # type: ignore[arg-type]
             cohesion_mode=axes["cohesion_mode"],  # type: ignore[arg-type]
@@ -337,10 +421,8 @@ def create_app(
             instrumental=body.instrumental,
             exclude_live=body.exclude_live if body.exclude_live is not None else True,
             artist_spacing=body.artist_spacing,  # type: ignore[arg-type]
-            diversity_gamma=body.diversity_gamma,
             artist_diversity_mode=body.artist_diversity_mode,  # type: ignore[arg-type]
             artist_presence=body.artist_presence,  # type: ignore[arg-type]
-            artist_variety=body.artist_variety,  # type: ignore[arg-type]
             popularity_mode=body.popularity_mode,
         )
         # Resolve seed artists so the policy can evaluate DJ-bridging
@@ -353,21 +435,26 @@ def create_app(
         for note in policy.notes:
             logger.info("Policy: %s", note)
         overrides = policy.overrides
-        try:
-            await bridge.submit({
-                "cmd": "generate_playlist",
-                "job_id": job_id,
-                "base_config_path": config_path,
-                "overrides": overrides,
-                "args": req.to_worker_args(),
-            })
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A generation is already running.")
-        return {"job_id": job_id}
+        radio_args = {}
+        if body.radio_channel_id is not None:
+            try:
+                channel = radio_archive.channel(body.radio_channel_id)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                raise HTTPException(503, "MixArc could not read the Radio channel.") from exc
+            if channel is None:
+                raise HTTPException(422, "Choose an existing Radio channel before generating.")
+            radio_args = {"radio_channel": channel, "radio_history_path": str(radio_archive.path)}
+        return await submit_job({
+            "cmd": "generate_playlist",
+            "base_config_path": config_path,
+            "overrides": overrides,
+            "args": req.to_worker_args(),
+            **radio_args,
+        }, body.model_dump(), "A generation is already running.")
 
     @app.get("/api/jobs")
-    async def jobs() -> list[JobOut]:
-        return registry.recent()
+    async def jobs(summary: bool = False) -> list[JobOut]:
+        return registry.recent(summary=summary)
 
     @app.delete("/api/jobs")
     async def clear_jobs() -> dict:
@@ -394,42 +481,29 @@ def create_app(
         job = registry.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
-        if job.status != "running":
+        if job.status != "running" or not await bridge.cancel(job_id):
             raise HTTPException(status_code=409, detail="Job is not running")
-        await bridge.cancel()
         return {"ok": True}
 
     @app.post("/api/tools/analyze")
     async def tools_analyze(body: AnalyzeToolRequest) -> dict:
-        job_id = registry.create(request_params=body.model_dump())
-        try:
-            await bridge.submit({
-                "cmd": "analyze_library",
-                "job_id": job_id,
-                "base_config_path": config_path,
-                "overrides": {},
-                "stages": body.stages or None,
-                "force": body.force,
-                "dry_run": body.dry_run,
-            })
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is already running.")
-        return {"job_id": job_id}
+        return await submit_job({
+            "cmd": "analyze_library",
+            "base_config_path": config_path,
+            "overrides": {},
+            "stages": body.stages or None,
+            "force": body.force,
+            "dry_run": body.dry_run,
+        }, body.model_dump())
 
     @app.post("/api/tools/enrich")
     async def tools_enrich(body: EnrichToolRequest) -> dict:
-        job_id = registry.create(request_params=body.model_dump())
-        try:
-            await bridge.submit({
-                "cmd": "enrich_genres",
-                "job_id": job_id,
-                "scope": body.scope,
-                "artist": body.artist,
-                "album": body.album,
-            })
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is already running.")
-        return {"job_id": job_id}
+        return await submit_job({
+            "cmd": "enrich_genres",
+            "scope": body.scope,
+            "artist": body.artist,
+            "album": body.album,
+        }, body.model_dump())
 
     @app.get("/api/review/queue")
     async def review_queue(search: str = "", limit: int = 50, offset: int = 0) -> dict:
@@ -469,12 +543,7 @@ def create_app(
 
     @app.post("/api/review/publish")
     async def review_publish() -> dict:
-        job_id = registry.create(request_params={"tool": "publish_decided"})
-        try:
-            await bridge.submit({"cmd": "publish_decided", "job_id": job_id})
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is already running.")
-        return {"job_id": job_id}
+        return await submit_job({"cmd": "publish_decided"}, {"tool": "publish_decided"})
 
     # ── Taxonomy term adjudication (vocabulary-level review) ──────────────────
     @app.get("/api/taxonomy/queue")
@@ -506,14 +575,10 @@ def create_app(
         # verdict in tool_result.
         if not body.term.strip():
             raise HTTPException(status_code=422, detail="term is required")
-        job_id = registry.create(
-            request_params={"tool": "adjudicate_taxonomy_term", "term": body.term})
-        try:
-            await bridge.submit({"cmd": "adjudicate_taxonomy_term",
-                                 "term": body.term, "job_id": job_id})
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is already running.")
-        return {"job_id": job_id}
+        return await submit_job(
+            {"cmd": "adjudicate_taxonomy_term", "term": body.term},
+            {"tool": "adjudicate_taxonomy_term", "term": body.term},
+        )
 
     @app.post("/api/taxonomy/decision")
     async def taxonomy_decision(body: TaxonomyDecisionRequest) -> dict:
@@ -547,12 +612,9 @@ def create_app(
 
     @app.post("/api/taxonomy/apply")
     async def taxonomy_apply() -> dict:
-        job_id = registry.create(request_params={"tool": "apply_taxonomy_decisions"})
-        try:
-            await bridge.submit({"cmd": "apply_taxonomy_decisions", "job_id": job_id})
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is already running.")
-        return {"job_id": job_id}
+        return await submit_job(
+            {"cmd": "apply_taxonomy_decisions"}, {"tool": "apply_taxonomy_decisions"}
+        )
 
     # ── Artist-alias links (Artist Links panel) ────────────────────────────
     @app.get("/api/artists/links")
@@ -593,28 +655,26 @@ def create_app(
             return {"items": []}
 
     @app.get("/api/tracks/search")
-    async def track_search(
+    def track_search(
+        background_tasks: BackgroundTasks,
         q: str = "",
         offset: int = Query(0, ge=0),
         limit: int = Query(25, ge=1, le=200),
     ) -> dict:
-        q = q.strip()
-        if not q or not DB_PATH.exists():
+        terms = q.lower().split()
+        db_path = DB_PATH
+        if not terms or not db_path.exists():
             return {"items": [], "has_more": False}
-        pattern = f"%{q.lower()}%"
+
+        query = TrackSearchQuery.from_terms(terms, limit=limit + 1, offset=offset)
         try:
-            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+            conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
             try:
-                rows = conn.execute(
-                    """
-                    SELECT t.track_id, t.title, t.artist, t.album, t.duration_ms, t.file_path
-                    FROM tracks t
-                    WHERE lower(t.title) LIKE ? OR lower(t.artist) LIKE ? OR lower(t.album) LIKE ?
-                    ORDER BY t.artist, t.title
-                    LIMIT ? OFFSET ?
-                    """,
-                    (pattern, pattern, pattern, limit + 1, offset),
-                ).fetchall()
+                rows = track_index.search(db_path, query)
+                if rows is None:
+                    rows = query.fetch(conn)
+                    if query.trigrams:
+                        background_tasks.add_task(track_index.ensure, db_path)
                 has_more = len(rows) > limit
                 rows = rows[:limit]
                 genres_by_id = _genres_for_tracks(conn, [r[0] for r in rows])
@@ -634,7 +694,7 @@ def create_app(
             finally:
                 conn.close()
         except Exception as exc:
-            logger.warning("track_search query failed against DB %s: %s", DB_PATH, exc)
+            logger.warning("track_search query failed against DB %s: %s", db_path, exc)
             return {"items": [], "has_more": False}
 
     @app.post("/api/tracks/genres")
@@ -751,8 +811,29 @@ def create_app(
             logger.warning("genres_for_artist query failed against DB %s: %s", DB_PATH, exc)
             return {"genres": []}
 
+    @app.post("/api/genres/for_tracks")
+    async def genres_for_tracks(body: TrackGenresRequest) -> dict:
+        """Published genres across the staged seed tracks, most common first
+        (Seed-mode steering chips). ``count`` = how many of the seeds carry it."""
+        ids = [str(t) for t in body.track_ids if str(t).strip()]
+        if not ids or not DB_PATH.exists():
+            return {"genres": []}
+        from src.genre.authority import genre_track_counts
+        try:
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+            try:
+                return {"genres": [
+                    {"name": name, "count": count}
+                    for name, count in genre_track_counts(conn, ids)[:24]
+                ]}
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning("genres_for_tracks query failed against DB %s: %s", DB_PATH, exc)
+            return {"genres": []}
+
     @app.get("/api/autocomplete")
-    async def autocomplete(
+    def autocomplete(
         q: str = "",
         offset: int = Query(0, ge=0),
         limit: int = Query(30, ge=1, le=200),
@@ -801,8 +882,10 @@ def create_app(
         try:
             result = await bridge.command({
                 "cmd": "find_replacement_suggestions",
+                "source_job_id": body.job_id,
                 "position": body.position,
                 "top_k": body.top_k,
+                "playlist_track_ids": body.playlist_track_ids,
             })
         except BridgeBusy:
             raise HTTPException(status_code=409, detail="A generation is in progress — try again when it finishes.")
@@ -930,26 +1013,37 @@ def create_app(
     @app.post("/api/refresh_genre_artifact")
     async def refresh_genre_artifact() -> dict:
         """Re-bake the genre matrices in the artifact so generation sees edits."""
-        job_id = registry.create(request_params={"tool": "refresh_genre_artifact"})
-        try:
-            await bridge.submit({
-                "cmd": "refresh_genre_artifact",
-                "job_id": job_id,
-                "base_config_path": config_path,
-            })
-        except BridgeBusy:
-            raise HTTPException(status_code=409, detail="A job is in progress — try again when it finishes.")
-        return {"job_id": job_id}
+        return await submit_job({
+            "cmd": "refresh_genre_artifact",
+            "base_config_path": config_path,
+        }, {"tool": "refresh_genre_artifact"}, "A job is in progress — try again when it finishes.")
 
     @app.post("/api/export/plex")
-    async def export_plex(body: PlexExportRequest) -> dict:
+    def export_plex(body: PlexExportRequest) -> dict:
+        # Sync def: FastAPI runs it in the threadpool, so the per-track Plex
+        # searches and 15 s request timeouts never stall the event loop.
+        from src.plex_exporter import PlexNoMatches
+
         try:
-            key = run_plex_export(body.title, body.tracks, config_path)
+            result = run_plex_export(body.title, body.tracks, config_path)
         except PlexNotConfigured as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+        except PlexNoMatches as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{exc} Check plex.path_map and plex.music_section in config.yaml.",
+            )
         except Exception as exc:  # noqa: BLE001 - surface any export failure to the client
             raise HTTPException(status_code=502, detail=f"Plex export failed: {exc}")
-        return {"ok": True, "playlist_key": key}
+        return {
+            "ok": True,
+            "playlist_key": result.playlist_key,
+            "matched": result.matched,
+            "total": result.matched + len(result.unmatched),
+            "unmatched": result.unmatched,
+            "replaced": result.replaced,
+            "warnings": result.warnings,
+        }
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
@@ -12,6 +13,27 @@ import xml.etree.ElementTree as ET
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+class PlexNoMatches(RuntimeError):
+    """None of the playlist's tracks could be found in the Plex library."""
+
+    def __init__(self, total: int, unmatched: List[Dict[str, str]]) -> None:
+        self.total = total
+        self.unmatched = unmatched
+        super().__init__(
+            f"None of the {total} tracks were found in Plex, so nothing was exported."
+            if total else "The playlist has no tracks to export."
+        )
+
+
+@dataclass
+class PlexExportResult:
+    playlist_key: str
+    matched: int
+    unmatched: List[Dict[str, str]]
+    replaced: bool = False
+    warnings: List[str] = field(default_factory=list)
 
 
 class PlexExporter:
@@ -272,6 +294,8 @@ class PlexExporter:
     def _find_playlist_key(self, title: str) -> Optional[str]:
         root = self._request("GET", "/playlists")
         for playlist in root.findall(".//Playlist"):
+            if playlist.get("playlistType") not in (None, "audio"):
+                continue
             if (playlist.get("title") or "") == title:
                 return playlist.get("ratingKey")
         return None
@@ -280,32 +304,51 @@ class PlexExporter:
         self._request("DELETE", f"/playlists/{playlist_key}", allow_empty=True)
         logger.debug("Deleted existing Plex playlist: %s", playlist_key)
 
-    def export_playlist(self, title: str, tracks: List[Dict[str, Any]]) -> Optional[str]:
-        if not tracks:
-            logger.warning("Skipping Plex export (no tracks in playlist)")
-            return None
+    def _confirm_playlist(self, playlist_key: str, rating_keys: List[str]) -> Optional[str]:
+        """Re-read a freshly created playlist; return a problem description, or None if it checks out.
 
+        Two tracks can match the same Plex item, and Plex may keep that item once
+        or twice, so any count from the distinct items up to every key sent is complete.
+        """
+        try:
+            root = self._request("GET", f"/playlists/{playlist_key}")
+        except RuntimeError as exc:
+            return f"the new playlist could not be read back ({exc})"
+        playlist = root.find(".//Playlist") if root is not None else None
+        if playlist is None:
+            return "Plex did not return the new playlist when it was read back"
+        count = playlist.get("leafCount")
+        distinct = len(set(rating_keys))
+        if count is not None and count.isdigit() and not distinct <= int(count) <= len(rating_keys):
+            expected = f"{distinct}" if distinct == len(rating_keys) else f"{distinct} to {len(rating_keys)}"
+            return f"the new playlist holds {count} tracks, but {expected} were expected from the matches"
+        return None
+
+    def export(self, title: str, tracks: List[Dict[str, Any]]) -> PlexExportResult:
+        """Create the playlist in Plex and report what matched.
+
+        Raises PlexNoMatches when nothing matched (nothing is created or
+        deleted). A same-titled playlist is replaced only after the new one has
+        been created and read back, so a failed export never loses the old one.
+        """
         rating_keys: List[str] = []
-        missing = 0
+        unmatched: List[Dict[str, str]] = []
         for track in tracks:
             key = self._lookup_track_key(track)
             if key:
                 rating_keys.append(key)
             else:
-                missing += 1
+                unmatched.append(
+                    {"artist": str(track.get("artist") or ""), "title": str(track.get("title") or "")}
+                )
 
         if not rating_keys:
             logger.warning("Skipping Plex export (no tracks matched in Plex library)")
-            return None
+            raise PlexNoMatches(len(tracks), unmatched)
+        if unmatched:
+            logger.warning("Plex export skipped %d tracks with no match", len(unmatched))
 
-        if missing:
-            logger.warning("Plex export skipped %d tracks with no match", missing)
-
-        if self.replace_existing:
-            existing_key = self._find_playlist_key(title)
-            if existing_key:
-                logger.info("Replacing existing Plex playlist '%s' (key=%s)", title, existing_key)
-                self._delete_playlist(existing_key)
+        existing_key = self._find_playlist_key(title) if self.replace_existing else None
 
         machine_id = self._get_machine_id()
         uri = f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/{','.join(rating_keys)}"
@@ -317,6 +360,31 @@ class PlexExporter:
         }
         root = self._request("POST", "/playlists", params=params)
         playlist = root.find(".//Playlist")
-        if playlist is None:
+        new_key = playlist.get("ratingKey") if playlist is not None else None
+        if not new_key:
+            raise RuntimeError("Plex did not return a key for the new playlist")
+
+        result = PlexExportResult(playlist_key=str(new_key), matched=len(rating_keys), unmatched=unmatched)
+        if existing_key and existing_key != new_key:
+            problem = self._confirm_playlist(new_key, rating_keys)
+            if problem:
+                warning = f"Kept the existing '{title}' playlist: {problem}."
+                logger.warning(warning)
+                result.warnings.append(warning)
+            else:
+                logger.info("Replacing existing Plex playlist '%s' (key=%s)", title, existing_key)
+                try:
+                    self._delete_playlist(existing_key)
+                    result.replaced = True
+                except RuntimeError as exc:
+                    warning = f"The new playlist was created, but the old '{title}' playlist could not be deleted: {exc}"
+                    logger.warning(warning)
+                    result.warnings.append(warning)
+        return result
+
+    def export_playlist(self, title: str, tracks: List[Dict[str, Any]]) -> Optional[str]:
+        """Key-only wrapper for callers that just log the outcome (the CLI)."""
+        try:
+            return self.export(title, tracks).playlist_key
+        except PlexNoMatches:
             return None
-        return playlist.get("ratingKey")
