@@ -1,0 +1,122 @@
+{
+  "activity": {
+    "flexed_segments": 1,
+    "mini_piers_inserted": 3,
+    "tail_dp_swaps": 1
+  },
+  "edge_T": [
+    0.936354,
+    0.945746,
+    0.961418,
+    0.964832,
+    0.964294,
+    0.977944,
+    0.965822,
+    0.975899,
+    0.950606,
+    0.949721,
+    0.971714,
+    0.947985,
+    0.95553,
+    0.968864,
+    0.973514,
+    0.968322,
+    0.966465,
+    0.680525,
+    0.152304,
+    0.466355,
+    0.643608,
+    0.646256
+  ],
+  "edge_delete_applied": true,
+  "edge_delete_log": [
+    {
+      "deleted_idx": 55,
+      "new_merged_T": 0.152304,
+      "old_worst_T": 0.035055,
+      "position": 19
+    }
+  ],
+  "edge_repair_applied": false,
+  "edge_repair_rejections": {
+    "duplicate_track_key": 108,
+    "existing_playlist_index": 114,
+    "max_non_seed_artist_cap": 108,
+    "min_gap": 23
+  },
+  "edge_repair_swaps": [],
+  "mean_transition": 0.86064,
+  "min_transition": 0.152304,
+  "seed_lock_notices": [],
+  "seed_positions": [
+    0,
+    22
+  ],
+  "segments": [
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.958431,
+      "pier_a": "t124",
+      "pier_b": "t107",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.936354
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.960291,
+      "pier_a": "t107",
+      "pier_b": "t29",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.947985
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.91887,
+      "pier_a": "t29",
+      "pier_b": "t95",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.680525
+    },
+    {
+      "actual_length": 4,
+      "mean_edge_score": 0.448103,
+      "pier_a": "t95",
+      "pier_b": "t115",
+      "success": true,
+      "target_length": 4,
+      "worst_edge_score": 0.035055
+    }
+  ],
+  "success": true,
+  "track_ids": [
+    "t124",
+    "t69",
+    "t38",
+    "t143",
+    "t27",
+    "t149",
+    "t107",
+    "t87",
+    "t96",
+    "t56",
+    "t142",
+    "t65",
+    "t29",
+    "t30",
+    "t81",
+    "t94",
+    "t108",
+    "t106",
+    "t95",
+    "t45",
+    "t105",
+    "t24",
+    "t115"
+  ],
+  "warning_types": [
+    "relaxation"
+  ]
+}

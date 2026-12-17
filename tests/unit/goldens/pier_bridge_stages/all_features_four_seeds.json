@@ -1,0 +1,176 @@
+{
+  "activity": {
+    "flexed_segments": 1,
+    "mini_piers_inserted": 3,
+    "tail_dp_swaps": 1
+  },
+  "edge_T": [
+    0.702161,
+    0.972352,
+    0.962554,
+    0.981436,
+    0.981032,
+    0.773419,
+    0.64878,
+    0.956717,
+    0.943332,
+    0.975564,
+    0.939471,
+    0.964837,
+    0.960626,
+    0.969355,
+    0.962132,
+    0.978649,
+    0.890173,
+    0.791093,
+    0.819845,
+    0.915281,
+    0.786589,
+    0.915329,
+    0.963427,
+    0.932603,
+    0.74841,
+    0.82135,
+    0.271487,
+    0.917282,
+    0.090211,
+    0.542909,
+    0.945332,
+    0.968864,
+    0.969491,
+    0.971915
+  ],
+  "edge_delete_applied": true,
+  "edge_delete_log": [
+    {
+      "deleted_idx": 120,
+      "new_merged_T": 0.271487,
+      "old_worst_T": 0.089817,
+      "position": 27
+    }
+  ],
+  "edge_repair_applied": true,
+  "edge_repair_rejections": {
+    "duplicate_track_key": 112,
+    "existing_playlist_index": 116,
+    "max_non_seed_artist_cap": 135,
+    "min_gap": 23
+  },
+  "edge_repair_swaps": [
+    {
+      "edge_position": 28,
+      "new_id": "t16",
+      "new_idx": 16,
+      "new_worst_T": 0.334673,
+      "old_id": "t74",
+      "old_idx": 74,
+      "old_worst_T": 0.113977,
+      "position": 28,
+      "reason": "destination"
+    }
+  ],
+  "mean_transition": 0.851,
+  "min_transition": 0.090211,
+  "seed_lock_notices": [],
+  "seed_positions": [
+    0,
+    12,
+    24,
+    34
+  ],
+  "segments": [
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.895492,
+      "pier_a": "t95",
+      "pier_b": "t24",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.702161
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.904783,
+      "pier_a": "t24",
+      "pier_b": "t143",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.64878
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.925338,
+      "pier_a": "t143",
+      "pier_b": "t109",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.791093
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.888846,
+      "pier_a": "t109",
+      "pier_b": "t64",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.786589
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.346582,
+      "pier_a": "t64",
+      "pier_b": "t47",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.089817
+    },
+    {
+      "actual_length": 4,
+      "mean_edge_score": 0.879702,
+      "pier_a": "t47",
+      "pier_b": "t13",
+      "success": true,
+      "target_length": 4,
+      "worst_edge_score": 0.542909
+    }
+  ],
+  "success": true,
+  "track_ids": [
+    "t95",
+    "t107",
+    "t96",
+    "t106",
+    "t94",
+    "t149",
+    "t24",
+    "t108",
+    "t81",
+    "t62",
+    "t27",
+    "t26",
+    "t143",
+    "t30",
+    "t101",
+    "t136",
+    "t130",
+    "t58",
+    "t109",
+    "t41",
+    "t20",
+    "t51",
+    "t98",
+    "t117",
+    "t64",
+    "t100",
+    "t10",
+    "t16",
+    "t125",
+    "t47",
+    "t60",
+    "t82",
+    "t6",
+    "t68",
+    "t13"
+  ],
+  "warning_types": []
+}

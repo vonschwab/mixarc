@@ -1,0 +1,131 @@
+{
+  "activity": {
+    "flexed_segments": 3,
+    "mini_piers_inserted": 3,
+    "tail_dp_swaps": 1
+  },
+  "edge_T": [
+    0.945568,
+    0.978747,
+    0.931678,
+    0.909887,
+    0.958017,
+    0.96472,
+    0.862536,
+    0.950807,
+    0.924836,
+    0.94097,
+    0.908573,
+    0.339278,
+    0.559554,
+    0.736585,
+    0.890509,
+    0.957351,
+    0.899082,
+    0.574105,
+    0.545821,
+    0.517204,
+    0.94946,
+    0.942395,
+    0.947252,
+    0.909802,
+    0.918576
+  ],
+  "edge_delete_applied": false,
+  "edge_delete_log": [],
+  "edge_repair_applied": true,
+  "edge_repair_rejections": {
+    "duplicate_track_key": 80,
+    "existing_playlist_index": 84,
+    "max_non_seed_artist_cap": 107,
+    "min_gap": 25
+  },
+  "edge_repair_swaps": [
+    {
+      "edge_position": 19,
+      "new_id": "t83",
+      "new_idx": 83,
+      "new_worst_T": 0.517204,
+      "old_id": "t54",
+      "old_idx": 54,
+      "old_worst_T": 0.189631,
+      "position": 19,
+      "reason": "destination"
+    }
+  ],
+  "mean_transition": 0.838532,
+  "min_transition": 0.339278,
+  "seed_lock_notices": [],
+  "seed_positions": [
+    0,
+    25
+  ],
+  "segments": [
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.948103,
+      "pier_a": "t4",
+      "pier_b": "t20",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.909887
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.821167,
+      "pier_a": "t20",
+      "pier_b": "t122",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.339278
+    },
+    {
+      "actual_length": 5,
+      "mean_edge_score": 0.769531,
+      "pier_a": "t122",
+      "pier_b": "t115",
+      "success": true,
+      "target_length": 5,
+      "worst_edge_score": 0.559554
+    },
+    {
+      "actual_length": 6,
+      "mean_edge_score": 0.820863,
+      "pier_a": "t115",
+      "pier_b": "t126",
+      "success": true,
+      "target_length": 6,
+      "worst_edge_score": 0.189631
+    }
+  ],
+  "success": true,
+  "track_ids": [
+    "t4",
+    "t116",
+    "t46",
+    "t64",
+    "t41",
+    "t49",
+    "t20",
+    "t19",
+    "t61",
+    "t133",
+    "t137",
+    "t37",
+    "t122",
+    "t17",
+    "t146",
+    "t53",
+    "t84",
+    "t111",
+    "t115",
+    "t83",
+    "t114",
+    "t73",
+    "t42",
+    "t107",
+    "t58",
+    "t126"
+  ],
+  "warning_types": []
+}
