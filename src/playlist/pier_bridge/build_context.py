@@ -139,3 +139,17 @@ class ScoringSpaces:
     genre_track_counts: Optional[dict[str, int]]  # tracks per genre, for the taxonomy waypoint mass filter
     pair_sim_provider: Optional["GenrePairSimProvider"]  # tag-level pairwise genre-edge scorer
     allowed_set_indices: Optional[Set[int]]  # allowed_track_ids_set as bundle rows, seeds included
+
+
+@dataclass(frozen=True)
+class SeedPlan:
+    """The pier sequence and the segment lengths between its piers."""
+
+    ordered_seeds: List[int]  # piers in playlist order: seeds, placed tag anchors, mini-pier waypoints
+    num_segments: int
+    segment_lengths: List[int]  # nominal interior length per segment
+    is_single_seed_arc: bool  # one seed: it is both the first and the last pier
+    expected_seed_pier_count: int  # seed piers that should reach the final playlist (before waypoints)
+    seeds_to_order: List[int]  # the artist piers that were ordered (tag anchors are placed afterwards)
+    lock_slot_by_id: Dict[str, int]  # seed track id -> slot it is locked to
+    lock_notices: List[str]  # lock problems for the listener; the final report appends to this same list
