@@ -174,6 +174,7 @@ def test_builder_wires_roam_detour_when_enabled(monkeypatch):
     # Roam corridors (Phase 1): when the flag is on, the builder must compute the
     # per-segment on-manifold sonic detour and pass it to the beam; when off, the
     # beam gets None. Both must still produce a valid playlist (never-fail).
+    import src.playlist.pier_bridge.segment_search as segment_search
     import src.playlist.pier_bridge_builder as pbb
 
     X = np.array([
@@ -190,13 +191,13 @@ def test_builder_wires_roam_detour_when_enabled(monkeypatch):
         track_titles=np.array(["A", "B", "C", "D"]),
     )
     captured = {}
-    real_beam = pbb._beam_search_segment
+    real_beam = segment_search._beam_search_segment
 
     def _spy(*args, **kwargs):
         captured["roam"] = kwargs.get("roam_detour_sonic")
         return real_beam(*args, **kwargs)
 
-    monkeypatch.setattr(pbb, "_beam_search_segment", _spy)
+    monkeypatch.setattr(segment_search, "_beam_search_segment", _spy)
 
     def _run(enabled):
         captured.clear()
