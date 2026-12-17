@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
 from src.features.artifacts import ArtifactBundle
 from src.playlist.artist_identity_resolver import ArtistIdentityConfig
+from src.playlist.pier_bridge.config import PierBridgeConfig, SegmentDiagnostics
 from src.playlist.pier_bridge.eligible_universe import EligibleUniverse
 from src.playlist.replacement_memory import ReplacementLean
 from src.playlist.run_audit import InfeasibleHandlingConfig, RunAuditConfig, RunAuditEvent
 from src.playlist.transition_metrics import TransitionMetricContext
 
 if TYPE_CHECKING:
+    from src.playlist.pier_bridge.artist_rules import ArtistRules
     from src.playlist.pier_bridge.taxonomy_steering import GenrePairSimProvider
 
 # Fixed name: tests and saved-log recipes select on "src.playlist.pier_bridge_builder",
@@ -153,3 +155,64 @@ class SeedPlan:
     seeds_to_order: List[int]  # the artist piers that were ordered (tag anchors are placed afterwards)
     lock_slot_by_id: Dict[str, int]  # seed track id -> slot it is locked to
     lock_notices: List[str]  # lock problems for the listener; the final report appends to this same list
+
+
+@dataclass
+class RunState:
+    """What the segment loop accumulates, segment by segment, over the whole build."""
+
+    used_tracks: Set[int]  # bundle rows already placed (piers included); the same set every stage reads
+    used_track_keys: Set[Tuple[str, str]]  # identity track keys already placed: no same song twice
+    # Boundary context for cross-segment min_gap enforcement. Each segment's beam enforces
+    # one-track-per-artist WITHIN the segment, but repeats across a segment boundary were
+    # previously only blocked 1 position back (hardcoded), so e.g. an artist at the end of
+    # segment N and the start of segment N+1 sat far closer than the configured min_gap.
+    # The last `min_gap` placed artists are carried into the next segment's blocked set.
+    # REASSIGNED after every committed segment: always read it through the record.
+    recent_boundary_artists: List[str]
+    warnings: List[Dict[str, Any]]  # the one list the earlier stages already appended to
+    segments: List[List[int]]  # committed segments, each [pier_a, interior..., pier_b]
+    beam_components: List[dict]  # flat per-edge component dicts for audit; REASSIGNED by repair/delete
+    diagnostics: List[SegmentDiagnostics]
+    soft_genre_penalty_hits_total: int
+    soft_genre_penalty_edges_scored_total: int
+    local_sonic_penalty_hits_total: int
+    local_sonic_edges_scored_total: int
+    local_sonic_gate_rejected_total: int
+    local_sonic_penalty_total: float
+    bridge_floors_used: List[float]
+    backoff_attempts_used: List[int]
+    corridor_diags: List[Dict[str, Any]]  # one health entry per segment (corridor_segments in the stats)
+    corridor_logged_segments: Set[int]  # segment indices whose health entry was already written
+    # Edge-repair reseat (Task 5): accumulates every segment's FINAL corridor
+    # membership (post-widening-ladder, i.e. the widened corridor if widening
+    # fired -- the accepted attempt's candidates at each segment's acceptance
+    # point, see the main segment loop) across the whole generation.
+    # repair_playlist_edges takes ONE candidate_indices for the entire repair
+    # pass (confirmed: src/playlist/repair/edge_repair.py has no per-edge
+    # scoping), so per the design spec §3 ("Repair stack ... candidate
+    # universe becomes the segment's corridor, including widened material")
+    # this union is the sanctioned corridor-mode substitute for the legacy
+    # `universe` argument -- a repaired-in candidate is guaranteed to be a
+    # member of AT LEAST ONE segment's corridor, not necessarily the specific
+    # edge's own segment. Empty/unused on the legacy path.
+    corridor_members_union: Set[int]
+    tail_dp_attempted_segments: int  # tail-DP endgame (spec 2026-07-02) summary counters
+    tail_dp_applied_segments: int
+    flexed_segments: int  # segments whose length actually flexed (variable_bridge_length cap)
+    build_start: float  # time.monotonic() when the segment loop started
+    relaxation_budget_s: float  # wall-clock allowance for the relaxation tiers; inf without a deadline
+
+
+@dataclass(frozen=True)
+class BuildContext:
+    """Everything a segment stage reads: the records so far, plus the run state it updates."""
+
+    request: BuildRequest
+    cfg: PierBridgeConfig
+    seeds: ResolvedSeeds
+    tracks: TrackUniverse
+    spaces: ScoringSpaces
+    plan: SeedPlan
+    artists: "ArtistRules"
+    state: RunState

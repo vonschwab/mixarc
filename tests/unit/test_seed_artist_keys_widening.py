@@ -38,9 +38,9 @@ def test_builder_derives_exactly_one_key_by_default():
     edit. It is deliberately a source-text check because it guards a property of
     the derivation SITE, not of a return value.
     """
-    import src.playlist.pier_bridge_builder as pbb
+    from src.playlist.pier_bridge import artist_rules
 
-    src = inspect.getsource(pbb)
+    src = inspect.getsource(artist_rules)
     assert "seed_indices[0]" in src, \
         "the default derivation must still read only the FIRST seed"
     assert "seed_artist_keys" in src
