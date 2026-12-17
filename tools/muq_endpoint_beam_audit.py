@@ -122,7 +122,7 @@ def run_case(base, cached, transform_mean, seeds, wanted, scope, tuning, rhythms
         # mutually exclusive with genre steering. Isolate seed order in this
         # test process alone so genre steering still runs in both arms.
         seed_order = patch(
-            "src.playlist.pier_bridge_builder._order_seeds_by_bridgeability",
+            "src.playlist.pier_bridge.stage_seed_plan._order_seeds_by_bridgeability",
             side_effect=lambda indices, *_args, **_kwargs: list(indices),
         ) if fixed_seed_order else nullcontext()
         with seed_order:
