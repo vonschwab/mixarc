@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -18,6 +18,10 @@ from src.playlist.artist_identity_resolver import ArtistIdentityConfig
 from src.playlist.pier_bridge.eligible_universe import EligibleUniverse
 from src.playlist.replacement_memory import ReplacementLean
 from src.playlist.run_audit import InfeasibleHandlingConfig, RunAuditConfig, RunAuditEvent
+from src.playlist.transition_metrics import TransitionMetricContext
+
+if TYPE_CHECKING:
+    from src.playlist.pier_bridge.taxonomy_steering import GenrePairSimProvider
 
 # Fixed name: tests and saved-log recipes select on "src.playlist.pier_bridge_builder",
 # so every stage module logs through this one logger rather than its own __name__.
@@ -109,3 +113,29 @@ class TrackUniverse:
     pooling_mode: str  # always "corridor"; reported in the stats
     replacement_penalty: Optional[np.ndarray]  # per-bundle-row lean away from replaced tracks; None = inactive
     replacement_weight: float
+
+
+@dataclass(frozen=True)
+class ScoringSpaces:
+    """The similarity spaces and genre material the beam and the reports score in."""
+
+    X_full_norm: np.ndarray  # normalized sonic space for cosine similarity
+    X_full_tr_norm: np.ndarray  # transition-space matrices from metric_context (start/mid/end may be None)
+    X_start_tr_norm: Optional[np.ndarray]
+    X_mid_tr_norm: Optional[np.ndarray]
+    X_end_tr_norm: Optional[np.ndarray]
+    metric_context: TransitionMetricContext  # the final one, carrying X_genre_norm; single source of transition scores
+    X_genre_raw: Optional[np.ndarray]
+    X_genre_smoothed: Optional[np.ndarray]  # the caller's matrix, else the bundle's
+    X_genre_dense: Optional[np.ndarray]
+    X_genre_norm: Optional[np.ndarray]  # row-normalized X_genre_smoothed
+    X_genre_norm_idf: Optional[np.ndarray]  # IDF-weighted X_genre_norm; only with dj_bridging + IDF
+    genre_idf: Optional[np.ndarray]
+    # The genre vocabulary the dj_bridging "ladder" route loaded; None unless that route
+    # ran and found a vocab. NOT bundle.genre_vocab: the beam must get this one.
+    genre_vocab: Optional[np.ndarray]
+    genre_graph: Optional[dict[str, list[tuple[str, float]]]]  # ladder similarity graph (YAML)
+    genre_graph_arc: Optional[dict[str, list[tuple[str, float]]]]  # niche graph for genre-arc steering
+    genre_track_counts: Optional[dict[str, int]]  # tracks per genre, for the taxonomy waypoint mass filter
+    pair_sim_provider: Optional["GenrePairSimProvider"]  # tag-level pairwise genre-edge scorer
+    allowed_set_indices: Optional[Set[int]]  # allowed_track_ids_set as bundle rows, seeds included
