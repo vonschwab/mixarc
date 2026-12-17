@@ -263,3 +263,4 @@ class SegmentBuild:
     relaxation_success_attempt: Optional[int]
     cfg_used: PierBridgeConfig  # the config the attempt ran with
     micro_pier_diag: Dict[str, Any] = field(default_factory=dict)  # filled by a micro-pier split
+    full_segment: List[int] = field(default_factory=list)  # [pier_a, interior..., pier_b]; filled by record_segment
