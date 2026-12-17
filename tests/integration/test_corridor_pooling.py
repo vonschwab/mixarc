@@ -666,7 +666,7 @@ def test_corridor_universe_duration_reference_is_none_dead_knob_trap():
     )
 
     with patch(
-        "src.playlist.pier_bridge_builder.build_eligible_universe",
+        "src.playlist.pier_bridge.stage_universe.build_eligible_universe",
         wraps=build_eligible_universe,
     ) as mock_build:
         build_pier_bridge_playlist(
@@ -724,7 +724,7 @@ def test_corridor_universe_duration_reference_wired_when_enabled():
     )
 
     with patch(
-        "src.playlist.pier_bridge_builder.build_eligible_universe",
+        "src.playlist.pier_bridge.stage_universe.build_eligible_universe",
         wraps=build_eligible_universe,
     ) as mock_build:
         build_pier_bridge_playlist(
@@ -777,7 +777,7 @@ def test_corridor_universe_title_hard_exclude_flags_wired_when_configured():
     )
 
     with patch(
-        "src.playlist.pier_bridge_builder.build_eligible_universe",
+        "src.playlist.pier_bridge.stage_universe.build_eligible_universe",
         wraps=build_eligible_universe,
     ) as mock_build:
         result = build_pier_bridge_playlist(
