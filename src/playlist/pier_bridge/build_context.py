@@ -172,7 +172,7 @@ class RunState:
     recent_boundary_artists: List[str]
     warnings: List[Dict[str, Any]]  # the one list the earlier stages already appended to
     segments: List[List[int]]  # committed segments, each [pier_a, interior..., pier_b]
-    beam_components: List[dict]  # flat per-edge component dicts for audit; REASSIGNED by repair/delete
+    beam_components: List[dict]  # flat per-edge component dicts for audit; repair/delete filter it into FinalPlaylist.beam_components
     diagnostics: List[SegmentDiagnostics]
     soft_genre_penalty_hits_total: int
     soft_genre_penalty_edges_scored_total: int
@@ -264,3 +264,14 @@ class SegmentBuild:
     cfg_used: PierBridgeConfig  # the config the attempt ran with
     micro_pier_diag: Dict[str, Any] = field(default_factory=dict)  # filled by a micro-pier split
     full_segment: List[int] = field(default_factory=list)  # [pier_a, interior..., pier_b]; filled by record_segment
+
+
+@dataclass
+class FinalPlaylist:
+    """The playlist after assembly, edge repair and edge delete."""
+
+    indices: List[int]  # final track indices, in playlist order
+    seed_positions: List[int]  # pier positions found while concatenating (not recomputed after the passes)
+    beam_components: List[dict]  # per-edge components of the edges that survive the passes; the report reads this list
+    repair_log: List[Dict[str, Any]]  # edge repair swap log
+    delete_log: List[Dict[str, Any]]  # edge delete log
