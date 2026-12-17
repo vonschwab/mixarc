@@ -314,7 +314,7 @@ def _probe_tail_dp(monkeypatch, cfg) -> dict:
     as the segment is committed (asking afterwards would double-count the
     segment's own picks).
     """
-    import src.playlist.pier_bridge_builder as builder
+    import src.playlist.pier_bridge.segment_tail as segment_tail
 
     bundle = _bundle(_TAIL_ROWS)
     artist = lambda i: str(bundle.track_artists[int(i)])  # noqa: E731
@@ -341,7 +341,7 @@ def _probe_tail_dp(monkeypatch, cfg) -> dict:
         )
         return None  # never swap; we only want the predicate
 
-    monkeypatch.setattr(builder, "optimize_segment_tail", _spy)
+    monkeypatch.setattr(segment_tail, "optimize_segment_tail", _spy)
     result = _build(bundle, ["t0", "t1"], 6, cfg, min_gap=1)
     assert result.success
     assert answers, "tail-DP was not invoked"
@@ -367,7 +367,7 @@ def test_tail_dp_cannot_repeat_a_prefix_artist_under_one_each(monkeypatch):
 
 
 def test_tail_dp_never_sees_a_seed_artist_under_one_each(monkeypatch):
-    import src.playlist.pier_bridge_builder as builder
+    import src.playlist.pier_bridge.segment_tail as segment_tail
 
     captured: dict = {}
 
@@ -377,7 +377,7 @@ def test_tail_dp_never_sees_a_seed_artist_under_one_each(monkeypatch):
         captured.setdefault("seed_dup_allowed", []).append(is_allowed_pair(3, tail))
         return None
 
-    monkeypatch.setattr(builder, "optimize_segment_tail", _spy)
+    monkeypatch.setattr(segment_tail, "optimize_segment_tail", _spy)
     bundle = _bundle(_DISTINCT_SEED_ROWS)
     result = _build(bundle, ["t0", "t1", "t2"], 5, _cfg(tail_dp_enabled=True))
     assert result.success

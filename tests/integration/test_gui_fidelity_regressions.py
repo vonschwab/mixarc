@@ -20,7 +20,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-import src.playlist.pier_bridge_builder as pier_bridge_builder
+import src.playlist.pier_bridge.segment_tail as segment_tail
 import src.playlist.pipeline.core as _pipeline_core
 from tests.support.gui_fidelity import (
     generate_like_gui,
@@ -219,7 +219,7 @@ def test_tail_dp_respects_forward_pier_gap():
     forward_pier_id = "06c8f67650c464e9825a4f3aa17c801a"
     forward_pier_idx = bundle.track_id_to_index[forward_pier_id]
 
-    real_optimize = pier_bridge_builder.optimize_segment_tail
+    real_optimize = segment_tail.optimize_segment_tail
     seg_counter = {"i": 0}
     probed: dict[str, bool] = {}
 
@@ -253,7 +253,7 @@ def test_tail_dp_respects_forward_pier_gap():
         pace_mode="narrow", artist_spacing="strong",
     )
     with patch(
-        "src.playlist.pier_bridge_builder.optimize_segment_tail", side_effect=_intercept
+        "src.playlist.pier_bridge.segment_tail.optimize_segment_tail", side_effect=_intercept
     ):
         generate_like_gui(seeds=SEEDS, ui=ui, length=30, random_seed=0)
 
