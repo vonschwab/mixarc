@@ -8,7 +8,7 @@ because nothing changes them once their stage has returned.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -262,3 +262,4 @@ class SegmentBuild:
     relaxation_attempts: List[Dict[str, Any]]
     relaxation_success_attempt: Optional[int]
     cfg_used: PierBridgeConfig  # the config the attempt ran with
+    micro_pier_diag: Dict[str, Any] = field(default_factory=dict)  # filled by a micro-pier split
