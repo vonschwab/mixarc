@@ -1,23 +1,29 @@
-"""The segment loop of a pier-bridge build: its starting state and its time budget.
+"""The segment loop of a pier-bridge build: its starting state, its time budget and each segment's start.
 
 ``start_run_state`` creates the accumulators the loop fills (used tracks and track
 keys, segments, diagnostics, penalty totals, corridor diagnostics) and reads the
 clock that anchors the relaxation budget.  It needs the request, the seeds and the
 seed plan, and shares the run's ``warnings`` list with the earlier stages.
+``start_segment`` reads the generation deadline, names the segment's piers and decides
+from the pier pair whether the segment may take dj-bridging detours.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.playlist.identity_keys import identity_keys_for_index
 from src.playlist.pier_bridge.build_context import (
+    BuildContext,
     BuildRequest,
     ResolvedSeeds,
     RunState,
     SeedPlan,
+    SegmentSpec,
+    logger,
 )
+from src.playlist.pier_bridge.seeds import _segment_far_stats
 
 # Hard wall-clock ceiling for the per-segment floor-relaxation tiers (transition
 # floor + genre-arc floor). On a starved/infeasible pool these tiers sweep a large
@@ -90,3 +96,88 @@ def start_run_state(
         ),
     )
     return state
+
+
+def start_segment(ctx: BuildContext, seg_idx: int) -> SegmentSpec:
+    """Read the deadline, name the segment's piers and settle its length-independent settings."""
+    cfg = ctx.cfg
+    bundle = ctx.request.bundle
+    deadline = ctx.request.deadline
+    ordered_seeds = ctx.plan.ordered_seeds
+    segment_lengths = ctx.plan.segment_lengths
+    universe = ctx.tracks.universe
+    global_used = ctx.state.used_tracks
+    X_full_norm = ctx.spaces.X_full_norm
+    X_genre_norm = ctx.spaces.X_genre_norm
+
+    # Shared generation deadline: if the caller passed a deadline (computed
+    # once before all One-Each retries in core.py), mark this segment as
+    # over-budget so all relaxation tiers are skipped and the segment goes
+    # straight to guaranteed-fill fallback. Without this the segment loop
+    # can grind past the deadline on starved pools.
+    _deadline_exceeded_at_segment_start = (
+        deadline is not None and time.monotonic() > deadline
+    )
+    if _deadline_exceeded_at_segment_start:
+        logger.warning(
+            "Generation deadline exceeded at segment %d start — "
+            "forcing remaining segments to fallback placement",
+            seg_idx,
+        )
+    pier_a = ordered_seeds[seg_idx]
+    pier_b = ordered_seeds[seg_idx + 1]
+    interior_len = segment_lengths[seg_idx]
+
+    pier_a_id = str(bundle.track_ids[pier_a])
+    pier_b_id = str(bundle.track_ids[pier_b])
+
+    logger.info("Building segment %d: %s -> %s (interior=%d)",
+               seg_idx, pier_a_id, pier_b_id, interior_len)
+
+    # ── Length-INDEPENDENT per-segment setup (does NOT depend on interior_len) ──
+    # Far-stats (pier-pair only) and the relaxation-attempt plan depend on the
+    # piers + cfg, not on the interior length, so compute them ONCE per segment.
+    # Every length build of the segment reads them.
+    segment_far_stats: Optional[dict[str, Optional[float]]] = None
+    segment_is_far = False
+    if bool(cfg.dj_bridging_enabled) and X_genre_norm is not None:
+        segment_far_stats = _segment_far_stats(
+            pier_a=pier_a,
+            pier_b=pier_b,
+            X_full_norm=X_full_norm,
+            X_genre_norm=X_genre_norm,
+            universe=universe,
+            used_track_ids=global_used,
+            bridge_floor=float(cfg.bridge_floor),
+        )
+        if segment_far_stats:
+            sonic_sim = segment_far_stats.get("sonic_sim")
+            genre_sim = segment_far_stats.get("genre_sim")
+            scarcity = segment_far_stats.get("connector_scarcity")
+            if sonic_sim is not None and (1.0 - float(sonic_sim)) > float(cfg.dj_far_threshold_sonic):
+                segment_is_far = True
+            if genre_sim is not None and (1.0 - float(genre_sim)) > float(cfg.dj_far_threshold_genre):
+                segment_is_far = True
+            if scarcity is not None and float(scarcity) < float(cfg.dj_far_threshold_connector_scarcity):
+                segment_is_far = True
+
+    _steering_source = str(getattr(cfg, "genre_steering_source", "taxonomy"))
+    segment_allow_detours = bool(cfg.dj_allow_detours_when_far) and segment_is_far
+    relaxation_enabled = (
+        bool(cfg.dj_bridging_enabled)
+        and bool(cfg.dj_relaxation_enabled)
+        and str(cfg.dj_route_shape or "linear").strip().lower() == "ladder"
+    )
+
+    return SegmentSpec(
+        index=seg_idx,
+        pier_a=pier_a,
+        pier_b=pier_b,
+        pier_a_id=pier_a_id,
+        pier_b_id=pier_b_id,
+        nominal_length=interior_len,
+        deadline_passed=_deadline_exceeded_at_segment_start,
+        allow_detours=segment_allow_detours,
+        relaxation_enabled=relaxation_enabled,
+        steering_source=_steering_source,
+    )

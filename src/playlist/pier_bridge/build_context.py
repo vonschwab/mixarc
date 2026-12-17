@@ -216,3 +216,49 @@ class BuildContext:
     plan: SeedPlan
     artists: "ArtistRules"
     state: RunState
+
+
+@dataclass(frozen=True)
+class SegmentSpec:
+    """One segment of the loop: its piers and the settings fixed before any length is tried."""
+
+    index: int
+    pier_a: int
+    pier_b: int
+    pier_a_id: str
+    pier_b_id: str
+    nominal_length: int  # interior length from the even split; variable_bridge_length may add to it
+    deadline_passed: bool  # the generation deadline had passed when the segment started
+    allow_detours: bool  # dj_bridging: the pier pair is far apart and detours are allowed
+    relaxation_enabled: bool  # dj_bridging relaxation attempts (ladder route shape) are on
+    steering_source: str  # "taxonomy" or "dense": where the genre-arc targets come from
+
+
+@dataclass
+class SegmentBuild:
+    """The accepted attempt of a segment at its chosen length; fallback, tail and record read and change it."""
+
+    path: Optional[List[int]]  # interior tracks; None when no attempt found a path (an empty list is a valid path)
+    interior_len: int  # the chosen length
+    candidates: List[int]  # the accepted attempt's candidate pool
+    candidate_artist_keys: Dict[int, str]
+    pool_cache: Optional[Dict[str, Any]]
+    failure_reason: Optional[str]
+    bridge_floor: float
+    backoff_attempts: List[float]
+    backoff_used_count: int
+    widened_search_used: bool
+    expansions: int
+    pool_size_initial: int
+    pool_size_final: int
+    beam_width_used: int
+    soft_genre_penalty_hits: int
+    soft_genre_penalty_edges_scored: int
+    local_sonic_stats: Dict[str, Any]
+    waypoint_stats: Dict[str, Any]
+    pool_diag: Dict[str, Any]
+    edge_components: List[dict]
+    ladder_diag: Dict[str, Any]
+    relaxation_attempts: List[Dict[str, Any]]
+    relaxation_success_attempt: Optional[int]
+    cfg_used: PierBridgeConfig  # the config the attempt ran with
