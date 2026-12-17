@@ -452,7 +452,7 @@ class TestAuditEmitter:
         events_ref = em.events
         em.append("preflight", {"x": 1})
         # The list returned earlier must reflect the new append: critical
-        # contract because pier_bridge_builder mutates this list directly.
+        # contract because the pier-bridge build mutates this list directly.
         assert len(events_ref) == 1
         assert events_ref[0].kind == "preflight"
         assert em.has_kind("preflight")

@@ -818,7 +818,7 @@ def test_build_ds_overrides_includes_pier_bridge():
 # cascade (_bridge_floor_attempts), which was the legacy per-segment
 # relaxation ladder Task 4 already gated off for corridor and Task 8 deleted
 # outright -- the corridor widening ladder
-# (_run_corridor_widening_ladder, tested by
+# (run_corridor_widening_ladder, tested by
 # tests/integration/test_corridor_pooling.py's
 # test_corridor_widening_ladder_recovers_stressed_segment) is the sole
 # segment-level recovery mechanism now. `infeasible_handling.enabled`/

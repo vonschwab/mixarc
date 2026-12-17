@@ -92,8 +92,8 @@ def resolve_build_config(
     # Per-mode corridor width (spec section 4, pulled forward from Phase 2 by
     # Dylan's 2026-07-18 decision). Resolved ONCE here, before any corridor
     # code below runs, into a concrete float written back onto
-    # cfg.corridor_width_percentile -- every corridor call site in this
-    # function (the segment-pool closure, the widening ladder, the universe
+    # cfg.corridor_width_percentile -- every corridor call site
+    # (the segment pool, the widening ladder, the universe
     # log line) already reads that field unchanged, so this single
     # replace() is the entire seam; see resolve_corridor_width_percentile's
     # docstring for the priority order (explicit override > sonic_mode > the
@@ -254,7 +254,7 @@ def _eligible_universe(
     # deliberately inert:
     #   - `excluded_track_ids=set()`: recency/blacklist exclusion is already
     #     baked into `bundle` itself by pipeline.core's restrict_bundle() call
-    #     BEFORE bundle reaches this function, so re-passing it here would be
+    #     BEFORE bundle reaches this stage, so re-passing it here would be
     #     redundant, not missing.
     #
     # Task 7 C1 fix: `duration_reference_ms`/`duration_penalty_weight` and
@@ -383,7 +383,7 @@ def _apply_bangers_gate(
     # bypassing _apply_popularity_gate entirely -- the tag guarantee
     # OVERRIDES bangers, not the other way around. Without this exemption,
     # a below-cutoff on-tag track would be dropped from corridor_universe
-    # entirely, and _build_corridor_segment_pool's force_include lookup
+    # entirely, and build_corridor_segment_pool's (segment_pool.py) force_include lookup
     # (scoped to avail_idx, itself derived from corridor_universe.indices)
     # can only skip an id that isn't there -- it has no way to know the id
     # was supposed to be force-included. This exemption, run BEFORE that

@@ -5,7 +5,7 @@ sonic space, pier_a/pier_b at the ends, two otherwise-identical bridge
 candidates) but drives the new duration_penalty_values param instead of
 voice_prob. Unlike voice_prob (a raw probability the beam converts into a
 penalty via compute_instrumental_penalty), duration_penalty_values arrives
-PRE-COMPUTED -- the corridor call site in pier_bridge_builder.py bakes the
+PRE-COMPUTED -- the corridor call site in pier_bridge/stage_universe.py bakes the
 weight in via src.playlist.candidate_pool.compute_duration_penalty before
 threading the array down, so this test only needs to prove the beam's
 consumption side: a positive value in the array demotes that candidate's

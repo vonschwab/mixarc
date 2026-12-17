@@ -2,20 +2,30 @@
 Pier + Bridge Playlist Builder
 ==============================
 
-A new playlist ordering strategy where:
+A playlist ordering strategy where:
 - Each seed track is a fixed "pier"
 - Bridge segments connect consecutive piers
-- No repair pass after ordering
+- Weak edges are repaired after ordering: edge repair, then edge delete (both on in
+  config.example.yaml)
+
+``build_pier_bridge_playlist`` runs the stages in ``src/playlist/pier_bridge/`` in
+order; each stage module's docstring says what it decides. This file keeps the
+signature, the logger name and the re-exports that tests and callers import.
 
 Key features:
 - Candidate pool deduped BEFORE ordering (no duplicate songs by normalized artist+title)
-- Genre gating stays enabled with hard floors (no relaxation)
-- Global used_track_ids prevents duplicates across segments
+- Corridor pooling is the only segment-pool strategy; a genre relevance floor keyed by
+  genre_mode applies to the corridor universe (none when genre_mode is off)
+- A segment with no beam path is widened, split by a micro pier or filled greedily
+- The run's used-track set prevents duplicates across segments
 - One track per artist per segment enforced during beam search
 - Cross-segment min_gap enforced during generation via boundary-aware constraints
-- No post-order filtering or dropping (guarantees exact length)
+- Recency is applied before ordering, never after. Length is a target, not exact:
+  variable_bridge_length may lengthen a segment and edge delete may drop an interior track
 - Single seed mode: seed acts as both start AND end pier, creating an arc structure
-- Seed artist is allowed in bridges with same constraints as other artists
+- The artists of a segment's two piers are kept out of its interior
+  (disallow_pier_artists_in_interiors); the seed artist is otherwise allowed unless
+  disallow_seed_artist_in_interiors is set
 """
 
 from __future__ import annotations
@@ -127,8 +137,9 @@ from src.playlist.replacement_memory import (
     ReplacementLean,
 )
 
-# Phase 1 Task 3: corridor segment pooling (dev flag, default off -- see
-# PierBridgeConfig.pooling). build_corridor / build_eligible_universe are pure.
+# The stage modules, in run order: stage_universe, stage_spaces, stage_seed_plan,
+# artist_rules, segment_loop, segment_length (with segment_pool/segment_search under
+# it), segment_fallback, segment_tail, segment_record, stage_finish, stage_report.
 from src.playlist.pier_bridge.artist_rules import (
     ArtistRules,
     _derive_seed_artist_keys,  # noqa: F401  (re-exported for tests/back-compat)
@@ -264,7 +275,7 @@ def build_pier_bridge_playlist(
             relevance-mask floor fed to build_eligible_universe (see
             ``_corridor_genre_relevance_floor`` in
             ``pier_bridge.stage_universe``). Not consumed anywhere
-            else in this function. Phase 1 Task 5 closed the production gap
+            else in the build. Phase 1 Task 5 closed the production gap
             noted here through Task 4: ``pipeline.core.generate_playlist_ds``'s
             ``_run_pier_bridge`` closure now threads the raw genre_mode string
             (resolved via ``genre_ds_params.resolve_genre_ds_params``, which
@@ -283,9 +294,9 @@ def build_pier_bridge_playlist(
             ``genre_ds_params.resolve_genre_ds_params`` (which reads
             ``playlists_cfg.get("sonic_mode")``) and
             ``ds_pipeline_runner.generate_playlist_ds`` to here. Resolved
-            ONCE, near the top of this function, into a concrete
+            ONCE, by ``resolve_build_config`` (``pier_bridge.stage_universe``) at the start of the build, into a concrete
             ``cfg.corridor_width_percentile`` float (via ``replace(cfg,
-            ...)``) that every downstream corridor call site in this function
+            ...)``) that every downstream corridor call site
             already reads unchanged -- so this is the ONLY place sonic_mode
             is consumed. Before this task, sonic_mode was a near-dead axis
             for corridor generation (it only ever reached the largely-

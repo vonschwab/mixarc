@@ -329,7 +329,7 @@ def resolve_corridor_width_percentile(
          fallback (src/playlist_gui/policy.py:316: ``ui.sonic_mode if
          ui.sonic_mode in VALID_MODES else "dynamic"``). Unlike the genre
          relevance mask (which can be legitimately absent when unspecified —
-         see ``_corridor_genre_relevance_floor`` in pier_bridge_builder.py),
+         see ``_corridor_genre_relevance_floor`` in pier_bridge/stage_universe.py),
          a corridor MUST always resolve to a concrete, usable float: there is
          no "off" fallback for an unspecified/unrecognized mode, only for the
          mode literally named "off".

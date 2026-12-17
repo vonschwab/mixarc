@@ -80,7 +80,7 @@ def test_strong_artist_gap_enforced_across_segments():
     (16,21,'Dylan Golden Aycock',5)] (1-indexed positions). Traced to a
     pre-existing hole in cross-segment min_gap enforcement, exposed (not caused)
     by mini-pier waypoint subdivision: ``recent_boundary_artists``
-    (pier_bridge_builder.py, fixed 2026-06-01) only ever blocked artists BACKWARD
+    (pier_bridge/segment_record.py, fixed 2026-06-01) only ever blocked artists BACKWARD
     (already-placed tracks). ``ordered_seeds`` -- the full pier sequence including
     mini-pier waypoints (SP3, 2026-06-30) -- is fully fixed before the segment
     loop starts, so an early segment could freely place an interior track by the
@@ -88,9 +88,9 @@ def test_strong_artist_gap_enforced_across_segments():
     re-validated that placement once the later pier committed, since piers are
     placed unconditionally (never gated on artist novelty). Fixed by adding a
     FORWARD half to the same mechanism: ``_forward_pier_gap_block_indices`` +
-    ``_pier_nominal_positions`` (pier_bridge_builder.py) compute, once per
+    ``_pier_nominal_positions`` (pier_bridge/artist_rules.py) compute, once per
     generation, which upcoming piers land within ``min_gap`` of each segment and
-    fold their artist keys into ``_recent_artists_for_segment`` -- the single
+    fold their artist keys into ``ArtistRules.recent_for_segment`` -- the single
     choke point every placement mechanism (corridor pool artist-gate, beam,
     micro-pier, terminal-greedy fallback) already reads. See
     .superpowers/sdd/p1-mingap-fix-report.md.
@@ -142,8 +142,8 @@ def test_same_artist_seeds_keep_min_gap_for_other_artists():
 
     Fixed by scoping the exemption to the seed artist's own identity keys
     (PierBridgeConfig.min_gap_exempt_artist_keys, threaded from policy.py
-    through pier_bridge_overrides.py into pier_bridge_builder.py's
-    ``_artist_keys_for_cap``) instead of zeroing min_gap for everyone.
+    through pier_bridge_overrides.py into pier_bridge/artist_rules.py's
+    ``ArtistRules.keys_for_cap``) instead of zeroing min_gap for everyone.
     RED pre-fix: min_gap=0 resolved for the whole generation, so any two
     non-Radiohead artists could land arbitrarily close together. GREEN
     post-fix: min_gap stays at 6 for every artist except Radiohead.
@@ -177,7 +177,7 @@ def test_tail_dp_respects_forward_pier_gap():
     corridor-phase1-pooling, 2026-07-18 -- see
     .superpowers/sdd/p1-final-fixwave-report.md).
 
-    ``_forward_pier_gap_block_indices`` / ``_recent_artists_for_segment`` (the
+    ``_forward_pier_gap_block_indices`` / ``ArtistRules.recent_for_segment`` (the
     choke point 91e7d91 added) IS read by the corridor pool's artist gate,
     the beam, micro-pier, and the terminal-greedy fallback -- but tail-DP's
     own ``_tail_dp_is_allowed_pair`` built a parallel, backward-only
@@ -192,12 +192,11 @@ def test_tail_dp_respects_forward_pier_gap():
     which is one candidate-source change away from admitting a forward-
     conflicting swap (e.g. a wider ``dj_micro_piers_candidate_source`` or a
     future reseat). This test isolates that callback directly -- patching
-    ``optimize_segment_tail`` to intercept segment 1's real
-    ``is_allowed_pair`` closure *synchronously* (must probe it inside the
-    patch callback, before the next loop iteration rebinds the closure's
-    free variables -- Python's classic loop-closure late-binding trap, since
-    ``_tail_dp_is_allowed_pair`` is redefined each segment iteration inside
-    the SAME ``build_pier_bridge_playlist`` frame) -- and asks it directly:
+    ``optimize_segment_tail`` (in ``pier_bridge/segment_tail.py``) to intercept
+    segment 1's real ``is_allowed_pair`` closure (built per segment by
+    ``_tail_pair_check``; it reads the cap ledger when called, so it is probed
+    inside the patch callback, while segment 1 is the current segment) -- and
+    asks it directly:
     would you allow a swap onto the mini-pier waypoint 2 segments ahead
     (Golden Brown, within min_gap=9 of segment 1 -- the exact repro geometry
     from test_strong_artist_gap_enforced_across_segments above and

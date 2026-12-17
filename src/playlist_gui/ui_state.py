@@ -149,7 +149,7 @@ class UIStateModel:
     When True, seeds are reordered for optimal bridging flow.
     When False, seeds are used in the order provided by the user.
 
-    Implementation note (verified from pier_bridge_builder.py):
+    Implementation note (verified from pier_bridge/stage_seed_plan.py):
     - seed_auto_order=True maps to dj_seed_ordering="auto" (optimizes order)
     - seed_auto_order=False maps to dj_seed_ordering="fixed" (preserves order)
     """

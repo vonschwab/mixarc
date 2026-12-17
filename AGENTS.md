@@ -93,7 +93,7 @@ The canonical checkout (this directory) is shared by several sessions at once. S
 
 Read these carefully before editing; prefer extracting helpers over adding to the monoliths:
 
-- `src/playlist/pier_bridge_builder.py` - beam orchestration and pool assembly.
+- `src/playlist/pier_bridge_builder.py` - pier-bridge entry point; the stages it calls live in `src/playlist/pier_bridge/`.
 - `src/playlist_generator.py` - top-level orchestration.
 - `src/playlist/pipeline/` - the DS pipeline package (`core.py` is the entry).
 - `src/playlist_gui/worker.py` - NDJSON worker spawned by the web app.

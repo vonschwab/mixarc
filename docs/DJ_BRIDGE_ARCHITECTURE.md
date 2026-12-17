@@ -213,12 +213,12 @@ max-step gate-or-penalty, autoscaling) sits on top when `progress_arc_enabled` �
 already placed in *this segment's* path. It is seeded from three sources
 (in `_beam_search_segment` setup): the pier artists (if `disallow_pier_artists_in_interiors`), the seed artist
 (if `disallow_seed_artist_in_interiors`), and — the cross-segment interaction point —
-`recent_global_artists`, an artist-key list the **caller** (`pier_bridge_builder.py`) resolves from
+`recent_global_artists`, an artist-key list the **caller** (`ArtistRules.recent_for_segment` in `pier_bridge/artist_rules.py`) resolves from
 the last `min_gap` positions of the playlist prefix built by *prior* segments. The forward
 direction is handled by the caller too: an upcoming pier (or mini-pier waypoint) whose position
 falls within `min_gap` of this segment's **last interior slot** — the interior track closest to
 it — bans that pier's artist from the segment interior
-(`_forward_pier_gap_block_indices`, positions from `_pier_nominal_positions`). `beam.py` does not
+(`_forward_pier_gap_block_indices`, positions from `_pier_nominal_positions`, both in `pier_bridge/artist_rules.py`). `beam.py` does not
 compute the `min_gap` window itself; it treats the carried-in list identically to in-segment usage,
 so within-segment diversity and cross-segment `min_gap` are enforced by the same one mechanism,
 just fed from two different sources. Identity resolution (ensemble suffixes, "feat." collaborators)
@@ -232,11 +232,11 @@ widening happens in the caller:
 
 | Trigger | Mechanism | Site |
 |---|---|---|
-| First attempt | `beam_width = cfg.initial_beam_width` | `pier_bridge_builder.py`, segment loop |
-| Expansion-attempt loop retry | `beam_width = min(beam_width * 2, max_beam_width)` (doubling, paired with `segment_pool_max` doubling) | `pier_bridge_builder.py`, segment loop |
+| First attempt | `beam_width = cfg.initial_beam_width` | `pier_bridge/segment_search.py`, `_run_segment_attempts` |
+| Expansion-attempt loop retry | `beam_width = min(beam_width * 2, max_beam_width)` (doubling, paired with `segment_pool_max` doubling) | `pier_bridge/segment_search.py`, `_run_segment_attempts` |
 
 The older `infeasible_handling` retry (`beam_width += extra_beam_width`) is deleted;
-`_bridge_floor_attempts` returns one attempt and the corridor widening ladder (§1 step 5) is the
+`_bridge_floor_attempts` (`segment_search.py`) returns one attempt and the corridor widening ladder (§1 step 5) is the
 segment recovery mechanism.
 
 `initial_beam_width` / `max_beam_width` are **single top-level fields on `PierBridgeConfig`**
@@ -277,8 +277,8 @@ gate wrapped around a soft bonus, not a pure soft mechanism — worth rememberin
 infeasible on a broad-genre pair.
 
 The target vectors themselves come from one of two sources, chosen by `genre_steering_source`
-(in `build_pier_bridge_playlist`), and — critically — `_require_usable_genre_steering`
-(`pier_bridge_builder.py`, called at construction time) **raises** if the configured source
+(in `pier_bridge/segment_length.py`), and — critically — `_require_usable_genre_steering`
+(`pier_bridge/stage_spaces.py`, called when the scoring spaces are built) **raises** if the configured source
 can't act, rather than silently producing dead targets:
 
 - **`taxonomy`** (canonical default, rebuild-robust): `build_taxonomy_genre_targets`
@@ -315,7 +315,7 @@ seed-ordering weights, connector-bias detour logic, and a proactive relaxation-a
 mechanism — §7.1/§7.2 are — but it remains a fully-wired, tested, opt-in path for anyone who wants direct genre-label ladder
 routing instead of the taxonomy arc. Its targets (`_g_targets`) are computed and passed to the
 beam completely separately from the arc-steering targets (`_g_targets_dense`) of §7.1
-(in `build_pier_bridge_playlist`) — the two systems can coexist but do not share state.
+(in `pier_bridge/segment_length.py`) — the two systems can coexist but do not share state.
 
 ---
 
@@ -354,13 +354,13 @@ floor** — restrict to candidates within `mini_pier_smoothness_margin` (0.12) o
 available `min(sim_to_pier_a, sim_to_pier_b)`, so the pick is genuinely *between* the two piers, not
 just near one of them — then, among those, the **least central** relative to the local
 between-region (the same anti-center idea as §8.1, applied to pick a high-character point rather
-than a generic one). This runs once, unconditionally, in `pier_bridge_builder.py` — **before**
+than a generic one). This runs once, unconditionally, in `pier_bridge/stage_seed_plan.py` — **before**
 segment lengths are even computed (§1, step 3-4) — so a spliced pier is a real pier: it gets its own
 segments on both sides, each independently beam-searched, and the beam structurally cannot drift
 past it.
 
 **Waypoint artist exclusion.** Waypoints are excluded from all seed/pier artists' other tracks
-(`pier_bridge_builder.py`, normalized `track_artists` match) so a mini-pier can't
+(`pier_bridge/stage_seed_plan.py`, normalized `track_artists` match) so a mini-pier can't
 accidentally land on the same artist as an existing pier.
 
 ### 8.3 Micro-piers — a different, older mechanism (don't confuse with 8.2)
@@ -368,7 +368,7 @@ accidentally land on the same artist as an existing pier.
 `src/playlist/pier_bridge/micro_pier.py::_attempt_micro_pier_split` predates SP3 and solves a
 different problem: **reactive** recovery when a segment's beam search fails outright (returns
 `None` after all backoff/expansion attempts), not proactive anti-sag. It is only invoked *inside*
-the per-segment loop, only on beam failure (`pier_bridge_builder.py`), gated by
+the per-segment loop, only on beam failure (`pier_bridge/segment_fallback.py`), gated by
 `dj_micro_piers_enabled` (and, for its "detour" variant, `dj_bridging_enabled` +
 `dj_allow_detours_when_far`). On trigger, it picks an intermediate connector track and runs two
 half-length beam searches around it — a rescue for an infeasible segment, not a quality lever for a
@@ -391,10 +391,10 @@ segment loop, before assembly); two are global (after all segments are assembled
 
 | # | Pass | Scope | Call site | Mechanism | Trigger |
 |---|------|-------|-----------|-----------|---------|
-| 1 | **Variable bridge length** (add-only) | per-segment | `pier_bridge_builder.py` → `var_bridge.choose_segment_length` | Tries every interior length in `[nominal-flex, nominal+flex]`, keeps the best bottleneck (includes the pier-return edge), prefers nominal within `epsilon` | nominal worst edge `< variable_bridge_min_edge` (0.30) |
-| 2 | **Tail-DP** | per-segment (after var-bridge finalizes the path, before segment assembly) | `pier_bridge_builder.py` → `tail_dp.optimize_segment_tail` | Re-opens the last `min(2, interior)` slots and **exactly** maximizes the landing-window min-edge over the segment's own candidate pool (never-worse) | window min-edge `< tail_dp_floor` (0.30; `0` = always) |
-| 3 | **Edge repair** (break-glass) | global, after assembly | `pier_bridge_builder.py` → `repair.edge_repair.repair_playlist_edges` | Swaps **one** interior track per triggered edge for a pool candidate that lifts `min(T_in, T_out)` by ≥ `margin`; length-preserving | `T < edge_repair_t_floor` (0.30) **or** catastrophic `T_centered_cos < centered_cos_floor` (−0.5) |
-| 4 | **Edge delete** (remove-only, last resort) | global, immediately after repair | `pier_bridge_builder.py` → `repair.edge_delete.delete_broken_edges` | Deletes **one** interior endpoint of the worst edge only if the merged edge strictly beats it (never-worse) and doing so won't breach a bystander artist's `min_gap`; up to `max_deletions` (4) | worst `T < edge_delete_floor` (0.30) |
+| 1 | **Variable bridge length** (add-only) | per-segment | `pier_bridge/segment_length.py` → `var_bridge.choose_segment_length` | Tries every interior length in `[nominal-flex, nominal+flex]`, keeps the best bottleneck (includes the pier-return edge), prefers nominal within `epsilon` | nominal worst edge `< variable_bridge_min_edge` (0.30) |
+| 2 | **Tail-DP** | per-segment (after var-bridge finalizes the path, before segment assembly) | `pier_bridge/segment_tail.py` → `tail_dp.optimize_segment_tail` | Re-opens the last `min(2, interior)` slots and **exactly** maximizes the landing-window min-edge over the segment's own candidate pool (never-worse) | window min-edge `< tail_dp_floor` (0.30; `0` = always) |
+| 3 | **Edge repair** (break-glass) | global, after assembly | `pier_bridge/stage_finish.py` → `repair.edge_repair.repair_playlist_edges` | Swaps **one** interior track per triggered edge for a pool candidate that lifts `min(T_in, T_out)` by ≥ `margin`; length-preserving | `T < edge_repair_t_floor` (0.30) **or** catastrophic `T_centered_cos < centered_cos_floor` (−0.5) |
+| 4 | **Edge delete** (remove-only, last resort) | global, immediately after repair | `pier_bridge/stage_finish.py` → `repair.edge_delete.delete_broken_edges` | Deletes **one** interior endpoint of the worst edge only if the merged edge strictly beats it (never-worse) and doing so won't breach a bystander artist's `min_gap`; up to `max_deletions` (4) | worst `T < edge_delete_floor` (0.30) |
 
 Design intent is swap → add → remove, each strictly more destructive than the last, and the
 2026-07-02 reorder rationale (why edge-delete moved to *after* edge-repair, not before) is recorded
@@ -416,7 +416,7 @@ this module, every per-mode pier-bridge knob — `bridge_floor_<mode>`, `weight_
 `weight_transition_<mode>`, `soft_genre_penalty_threshold/strength_<mode>`, `genre_pair_floor_<mode>`,
 `genre_arc_floor_<mode>`, `sonic_admission_percentile_<mode>`, and more — resolves through one
 shared priority chain, `_resolve_mode_number_with_source` (`src/playlist/config.py`), not
-through any logic in `pier_bridge_builder.py` itself (which only ever reads the already-resolved
+through any logic in the pier-bridge build itself (`pier_bridge_builder.py` and the stage modules, which only ever read the already-resolved
 scalar, e.g. `cfg.bridge_floor`):
 
 1. A mode-suffixed override key (`{key}_{cohesion_mode}`) if present and numeric.
@@ -459,7 +459,7 @@ A single shared `deadline` (`time.monotonic()`-based, computed once by the calle
 `None` when `generation_budget_s <= 0`) is threaded into `build_pier_bridge_playlist` as a
 parameter and checked at four points: segment start, the expansion-attempt loop, the bridge-floor
 backoff loop, and micro-pier eligibility. A second, independent, **hardcoded** cap,
-`_SEGMENT_RELAXATION_BUDGET_S = 40.0` (`pier_bridge_builder.py`, marked `TODO: promote to a
+`_SEGMENT_RELAXATION_BUDGET_S = 40.0` (`pier_bridge/segment_loop.py`, marked `TODO: promote to a
 config knob`), bounds cumulative relaxation-tier time across all segments — but it is itself
 disabled (set to infinity) whenever `deadline is None`, i.e. whenever `generation_budget_s` is
 `0`. Shipped `config.example.yaml` sets `generation_budget_s: 0` — **quality-first**: the beam,
@@ -472,7 +472,8 @@ variable-bridge flexing, and mini-piers all run to completion regardless of wall
 
 | File | Role |
 |------|------|
-| `src/playlist/pier_bridge_builder.py` | Top-level orchestrator: pier ordering, mini-pier splicing, segment loop, assembly, cascade dispatch (one large function with nested closures) |
+| `src/playlist/pier_bridge_builder.py` | Entry point: builds the request and runs the stage modules below in order, with the segment loop inline |
+| `src/playlist/pier_bridge/stage_*.py`, `segment_*.py`, `artist_rules.py`, `build_context.py` | The stages (pier ordering and mini-pier splicing, segment pool, search, length, fallback, tail-DP, record, assembly, repair/delete cascade, result report); list in `TECHNICAL_PLAYLIST_GENERATION_FLOW.md`, "Builder stages" |
 | `src/playlist/pier_bridge/beam.py` | The beam search itself: per-step scoring, hard gates, selection objective |
 | `src/playlist/pier_bridge/vec.py` | Single-source transition-cosine calibration (`_calibrate_transition_cos`) |
 | `src/playlist/transition_metrics.py` | Variant-keyed calibration bands, `score_transition_edge`, `is_broken_transition` |

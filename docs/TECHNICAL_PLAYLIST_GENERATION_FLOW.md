@@ -273,8 +273,9 @@ seed is present (inserting it at position 0 if a caller's anchor list omitted it
 
 ### 3.3 Pier ordering
 
-Inside `build_pier_bridge_playlist` (`src/playlist/pier_bridge_builder.py`),
-`_order_seeds_by_bridgeability` (`src/playlist/pier_bridge/seeds.py`) reorders the resolved
+Inside `build_pier_bridge_playlist` (`src/playlist/pier_bridge_builder.py`), the seed-plan stage
+(`plan_seeds`, `src/playlist/pier_bridge/stage_seed_plan.py`) calls
+`_order_seeds_by_bridgeability` (`src/playlist/pier_bridge/seeds.py`) to reorder the resolved
 piers to maximize bridgeability: **exhaustive permutation search for ≤6 seeds**, greedy
 nearest-neighbor for more. The per-pair score is the **whole-track** cosine between the two piers
 (`_compute_bridgeability_score`), optionally blended with sonic and genre cosine
@@ -298,7 +299,7 @@ and moves only the locked seeds. Bridge tracks, mini-pier waypoints and tag anch
 only *between* seeds, so a seed locked first is track 1 and one locked last is the final track.
 
 A single seed becomes both start and end pier — an **arc** — by duplicating it
-(`pier_bridge_builder.py`, `is_single_seed_arc`), producing one segment instead of zero.
+(`pier_bridge/stage_seed_plan.py`, `is_single_seed_arc`), producing one segment instead of zero.
 
 **Arc-aware terminal avoidance** (Phase 2 Task 3, artist mode only —
 `reorder_avoiding_low_support_terminal`, `artist_style.py`): once medoids are ordered and
@@ -547,10 +548,32 @@ best-scored version per group (`dedupe_pool_by_track_key`, `pier_resolver.py`, c
 ## Phase 5 — Per-segment beam search + transition scoring
 
 For each adjacent pier pair (a "segment"), `build_pier_bridge_playlist`
-(`pier_bridge_builder.py`) computes an interior length (even split with remainder to earlier
-segments — see Phase 6.2 for how variable-length flexing overrides this) and calls
-`_beam_search_segment` (`src/playlist/pier_bridge/beam.py`, imported into `pier_bridge_builder.py`)
-to fill it.
+(`pier_bridge_builder.py`) gets an interior length for it (`_segment_lengths` in
+`pier_bridge/stage_seed_plan.py`: even split with remainder to earlier segments — see Phase 6.2 for
+how variable-length flexing overrides this) and the segment stages call `_beam_search_segment`
+(`src/playlist/pier_bridge/beam.py`, called from `pier_bridge/segment_search.py`) to fill it.
+
+**Builder stages (run order).** `build_pier_bridge_playlist` only builds a `BuildRequest` and calls
+these stages, in this order; the records they hand each other are in `pier_bridge/build_context.py`.
+Every stage logs through the one logger `src.playlist.pier_bridge_builder`.
+
+| # | Stage (module in `src/playlist/pier_bridge/`) | What it does |
+|---|---|---|
+| 1 | `resolve_build_config`, `resolve_seeds`, `build_track_universe` (`stage_universe.py`) | Settles the config (transition calibration, corridor width, steering vs dj_bridging), looks the seeds up, and builds the track universe: deduped pool, corridor universe with its relevance mask, duration and popularity gates, identity keys, replacement-memory penalty. |
+| 2 | `apply_pace_gate`, `build_scoring_spaces` (`stage_spaces.py`) | Settles the pace-gate BPM band, then builds the transition metric context, the normalized sonic and genre spaces, genre IDF, the pairwise genre-edge provider and the genre graphs. |
+| 3 | `plan_seeds` (`stage_seed_plan.py`) | Splits seeds from tag anchors, honors seed locks, orders the piers, places anchors, inserts mini-pier waypoints and divides the length over the segments. |
+| 4 | `ArtistRules` (`artist_rules.py`) | Artist identities, the min_gap window (previous boundary plus upcoming piers) and the playlist-wide artist cap ledger. |
+| 5 | `start_run_state` (`segment_loop.py`) | Creates the accumulators the segment loop fills and starts the relaxation clock. |
+| 6 | `start_segment` (`segment_loop.py`) | Per segment: checks the generation deadline, names the piers, decides whether dj detours are allowed. |
+| 7 | `build_segment` (`segment_length.py`) | Builds the genre-arc targets and runs the segment search at the nominal length, or at several lengths with `variable_bridge_length`, keeping the best worst edge. |
+| 8 | `run_corridor_widening_ladder` (`segment_search.py`), `build_corridor_segment_pool` (`segment_pool.py`) | Under stage 7: builds the segment's corridor pool, runs the beam and widens the corridor until the worst edge clears the floor (5.0). |
+| 9 | `note_relaxation_limits`, `place_fallback_path`, `infeasible_result` (`segment_fallback.py`) | Logs the segment's relaxation limits; when no path was found, tries a micro-pier split, then a guaranteed greedy fill, else the build returns the infeasible result. |
+| 10 | `improve_segment_tail` (`segment_tail.py`) | Tail-DP: re-opens the last two interior slots of the accepted path (6.3). |
+| 11 | `add_penalty_totals`, `record_segment`, `commit_segment` (`segment_record.py`) | Adds the penalty counters (just before stage 10), records the segment's diagnostics and logs, then marks its tracks as used and fixes the boundary artists for the next segment. |
+| 12 | `assemble_and_repair` (`stage_finish.py`) | After the last segment: joins the segments, then edge repair and edge delete (6.3). |
+| 13 | `build_result` (`stage_report.py`) | Turns the finished playlist into the `PierBridgeResult`: edge scores, seed positions, counts, lock check, stats. |
+
+Stages 6 to 11 run once per segment, inside the loop in `pier_bridge_builder.py`.
 
 **This doc describes the beam at the level needed to follow scoring; for the full beam-search
 mechanics — the per-step scoring formula, transition calibration, anti-sag levers, and the
@@ -574,7 +597,7 @@ applying only **hard, structural** exclusions: recency/blacklist (already baked 
 `restrict_bundle` before this function ever runs, so it passes `excluded_track_ids=set()` here —
 not a second recency filter), duration hard cutoff, title hygiene, and — when `genre_mode` isn't
 `"off"` — a genre relevance mask keyed to `genre_mode`'s floor (`strict`/`narrow` tighter,
-`dynamic`/`discover` looser; see `pier_bridge_builder.py`). Seeds/piers are exempt from every
+`dynamic`/`discover` looser; see `_corridor_genre_relevance_floor` in `pier_bridge/stage_universe.py`). Seeds/piers are exempt from every
 exclusion. `duration_rank_penalty` is a structural placeholder (always `1.0`; nothing reads it). The
 long-track (C1) and Instrumental-lean (C10) soft penalties are not applied at this layer: C1 is
 enforced by the beam's own per-candidate scoring (`beam.py`'s `duration_penalty_values`) and C10
@@ -617,7 +640,7 @@ flagged for `open`/`wander`). Full calibration method, probe tables, and the wid
 `PLAYLIST_ORDERING_TUNING.md`'s corridor knob table.
 
 **4. The widening ladder — the sole segment-level recovery mechanism.**
-`_run_corridor_widening_ladder` (`pier_bridge_builder.py`) replaced the legacy
+`run_corridor_widening_ladder` (`pier_bridge/segment_search.py`) replaced the legacy
 bridge-floor-backoff / transition-floor-relaxation / genre-arc-floor-relaxation tiers for
 corridor segments (those tiers are gated off under corridor pooling — corridor is the only pooling
 strategy left, so there's no "else" branch to gate). Deterministic, quality-triggered:
@@ -748,7 +771,7 @@ Two *separate* genre mechanisms can influence beam scoring; only the first is on
 
 1. **Taxonomy arc steering** (`genre_steering_enabled: true`, `genre_steering_source: taxonomy` —
    `config.example.yaml`). `_require_usable_genre_steering`
-   (`pier_bridge_builder.py`, called at the start of `build_pier_bridge_playlist`) raises loudly if a configured source
+   (`pier_bridge/stage_spaces.py`, called while the scoring spaces are built) raises loudly if a configured source
    can't act (e.g. `source=dense` with no dense sidecar) rather than silently producing zero
    targets on every segment. Under `taxonomy` (which can always act, reading in-artifact
    `X_genre_raw`), per-segment target vectors are built via
@@ -760,7 +783,7 @@ Two *separate* genre mechanisms can influence beam scoring; only the first is on
    `genre_arc_floor` safeguard (`beam.py`).
 2. A **pairwise genre-edge soft floor** runs alongside arc steering when `genre_pair_floor > 0`:
    built from a **tag-level max-similarity provider**
-   (`taxonomy_steering.build_taxonomy_pair_provider`, wired at `pier_bridge_builder.py`
+   (`taxonomy_steering.build_taxonomy_pair_provider`, wired in `pier_bridge/stage_spaces.py`
    because the *smoothed-vector* cosine was shown unable to separate bad edges from good — see
    `DESIGN_RATIONALE.md` "genre metric = max"). Below-floor adjacent edges are **demoted, not
    rejected** (`genre_pair_penalty`, subtracted in `beam.py`) — a hard gate here was shown
@@ -820,13 +843,13 @@ The "hubness" alternative (kNN in-degree deflation) was tested and retired (weak
 `mini_pier_enabled` (dataclass default `False`, `pier_bridge/config.py`; shipped
 `config.example.yaml` = `true`). Where anti-center *nudges* scoring, mini-piers *structurally*
 prevents sag: after pier ordering (Phase 3.3) and before segment-length allocation,
-`plan_pier_sequence` (`src/playlist/pier_bridge/mini_pier_select.py`, called at
-`pier_bridge_builder.py`) greedily splits the longest segment by pinning a
+`plan_pier_sequence` (`src/playlist/pier_bridge/mini_pier_select.py`, called from
+`pier_bridge/stage_seed_plan.py`) greedily splits the longest segment by pinning a
 `select_waypoint` pick (`mini_pier_select.py`) as an extra pier — chosen as the most
 "between" candidate (within `margin` of the best min-similarity-to-both-piers) that is *also* the
 least central relative to that between-region (an anti-center pick among the smooth set), so the
 inserted waypoint is on-character rather than the wallpaper average. Waypoint artists are excluded
-from being the seed's or an existing pier's artist (`pier_bridge_builder.py`); a hard cap
+from being the seed's or an existing pier's artist (`pier_bridge/stage_seed_plan.py`); a hard cap
 (`total_tracks // 4`) bounds how many waypoints can be inserted.
 
 Variable bridge length (see the cascade below) then still applies per-segment on top of this
@@ -849,10 +872,10 @@ re-optimized by an earlier pass.
 
 | # | Pass | Where | Scope | Trigger |
 |---|------|-----------|-------|---------|
-| 1 | **Variable bridge length** (add-only) | gate check `pier_bridge_builder.py`; mechanics in `src/playlist/pier_bridge/var_bridge.py` | per-segment, pre-assembly | worst edge `< variable_bridge_min_edge` (0.30) |
-| 2 | **Tail-DP** | `pier_bridge_builder.py` (segment loop; trigger resolved from `repair_triggers.compute_relative_trigger_floor`), engine `src/playlist/pier_bridge/tail_dp.py` | per-segment, pre-assembly (re-opens last ≤2 interior slots) | window min-edge below the **relative trigger floor** (Phase 2 Task 2, see below) |
-| 3 | **Edge repair** (break-glass) | `pier_bridge_builder.py` (after assembly; trigger resolved from `repair_triggers.compute_relative_trigger_floor`), engine `src/playlist/repair/edge_repair.py` (`repair_playlist_edges`) | global, post-assembly (swaps ONE interior track, never changes length) | `T <` the **relative trigger floor** (Phase 2 Task 2) **or** catastrophic `T_centered_cos < centered_cos_floor` (−0.5) |
-| 4 | **Edge delete** (remove-only, last resort) | `pier_bridge_builder.py`, engine `src/playlist/repair/edge_delete.py` | global, post-repair (deletes ONE interior endpoint) | worst `T` below `edge_delete.floor`, up to `max_deletions` |
+| 1 | **Variable bridge length** (add-only) | gate check `pier_bridge/segment_length.py`; mechanics in `src/playlist/pier_bridge/var_bridge.py` | per-segment, pre-assembly | worst edge `< variable_bridge_min_edge` (0.30) |
+| 2 | **Tail-DP** | `pier_bridge/segment_tail.py` (trigger resolved from `repair_triggers.compute_relative_trigger_floor`), engine `src/playlist/pier_bridge/tail_dp.py` | per-segment, pre-assembly (re-opens last ≤2 interior slots) | window min-edge below the **relative trigger floor** (Phase 2 Task 2, see below) |
+| 3 | **Edge repair** (break-glass) | `pier_bridge/stage_finish.py` (after assembly; trigger resolved from `repair_triggers.compute_relative_trigger_floor`), engine `src/playlist/repair/edge_repair.py` (`repair_playlist_edges`) | global, post-assembly (swaps ONE interior track, never changes length) | `T <` the **relative trigger floor** (Phase 2 Task 2) **or** catastrophic `T_centered_cos < centered_cos_floor` (−0.5) |
+| 4 | **Edge delete** (remove-only, last resort) | `pier_bridge/stage_finish.py`, engine `src/playlist/repair/edge_delete.py` | global, post-repair (deletes ONE interior endpoint) | worst `T` below `edge_delete.floor`, up to `max_deletions` |
 
 **Relative repair triggers (Phase 2 Task 2).** Tail-DP and edge repair no longer gate on a single
 fixed absolute floor. `compute_relative_trigger_floor` (`src/playlist/pier_bridge/repair_triggers.py`)
@@ -908,7 +931,7 @@ itself a diagnostic signal (see the `T-mismatch` warning below).
 
 `compute_edge_scores_from_artifact` (`reporter.py`) re-loads the artifact, resolves the
 transition calibration for the active variant exactly as the beam did
-(`resolve_transition_calib`, `reporter.py`, mirroring `pier_bridge_builder.py`), builds a
+(`resolve_transition_calib`, `reporter.py`, mirroring `resolve_build_config` in `pier_bridge/stage_universe.py`), builds a
 `TransitionMetricContext` (`reporter.py`), and scores every adjacent pair with
 `score_transition_edge` — the same function the beam and edge-repair use
 (`transition_metrics.score_transition_edge`). Each edge dict carries `T`, `T_raw`,
@@ -954,7 +977,7 @@ the canonical count on the way to the text report and API. A surviving below-tar
 transition gets a quality WARNING separate from hard-invariant degradation; allowed
 variable-length output remains informational.
 
-`build_pier_bridge_playlist`'s own `stats` dict (`pier_bridge_builder.py+`) carries
+`build_pier_bridge_playlist`'s own `stats` dict (`pier_bridge/stage_report.py`) carries
 `min_transition`/`mean_transition`, per-segment bridge-floor/backoff usage, edge-repair and
 edge-delete logs, soft-genre-penalty hit counts, and the full effective config snapshot — this is
 what `docs/run_audits/` audit reports and the GUI diagnostics panel read from.

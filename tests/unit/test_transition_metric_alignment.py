@@ -44,7 +44,7 @@ def _bundle(
 def _matrix_sonic(rows: list[tuple[float, float, float]]) -> np.ndarray:
     """Build sparse muq-shaped (512-dim) rows with three feature-axis sentinels.
 
-    Width intentionally != 137: the beam builder (pier_bridge_builder.py) no
+    Width intentionally != 137: the pier-bridge build (pier_bridge/) no
     longer applies tower transition weights at all (removed in SP-B Task 4 —
     the transition space is now always the raw sonic matrix), but the
     reporter's `compute_edge_scores_from_artifact` still special-cases

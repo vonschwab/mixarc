@@ -11,7 +11,7 @@ callers once the legacy segment-scored pool builder
 (_build_segment_candidate_pool_scored) was deleted along with the legacy/
 corridor pooling selector -- corridor pooling's own genre blend
 (playlist.pier_config.segment_pool_genre_weight, read directly by
-_build_corridor_segment_pool / build_corridor) replaces it. See
+build_corridor_segment_pool / build_corridor) replaces it. See
 src/playlist/pier_bridge/corridor.py.
 """
 

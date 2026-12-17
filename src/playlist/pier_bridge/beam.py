@@ -454,7 +454,7 @@ def _beam_search_segment(
     if _steering_cfg and arc_g_targets is None:
         # Demoted to debug: the beam is invoked many times per segment (relaxation
         # cascade), so warning here floods the log. The segment builder logs this
-        # condition once per segment at WARNING (see pier_bridge_builder.py).
+        # condition once per segment at WARNING (see pier_bridge/segment_length.py).
         logger.debug(
             "genre_steering_enabled but no usable g_targets (interior_length=%d) — "
             "genre arc inactive for this segment",
@@ -1279,8 +1279,8 @@ def _beam_search_segment(
                 # above. `duration_penalty_values` is a
                 # precomputed per-candidate array (weight already baked in,
                 # from src.playlist.candidate_pool.compute_duration_penalty)
-                # threaded ONLY by the corridor call site in
-                # pier_bridge_builder.py; legacy pooling never sets it, so this
+                # computed in pier_bridge/stage_universe.py and threaded ONLY by the
+                # corridor call site in pier_bridge/segment_search.py; legacy pooling never sets it, so this
                 # term is a pure no-op there by construction (legacy already
                 # applies its own duration soft-penalty once, during pool
                 # ranking -- a second beam subtraction would double-penalize).

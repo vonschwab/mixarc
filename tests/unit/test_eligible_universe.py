@@ -16,7 +16,7 @@ dead full-universe pass (final-review finding, corridor-phase1-pooling,
 now always `1.0` (neutral) for every row, with no per-row work; the "penalty-
 vector fidelity" tests below were updated to pin that neutral contract. The
 real math (same formulas, same reference/weight semantics) now lives in
-pier_bridge_builder.py, computed directly over each segment's small accepted
+pier_bridge/segment_pool.py, computed directly over each segment's small accepted
 corridor -- see
 tests/integration/test_corridor_pooling.py::test_mean_duration_penalty_diagnostic_reflects_real_penalty_math
 for its regression coverage.
@@ -201,7 +201,7 @@ def test_seed_exempt_from_every_exclusion():
 # cleanup (corridor-phase1-pooling, 2026-07-18) removed that dead
 # full-universe computation -- nothing ever consumed it except a diagnostic
 # mean now computed directly over each segment's tiny accepted corridor in
-# pier_bridge_builder.py (see
+# pier_bridge/segment_pool.py (see
 # tests/integration/test_corridor_pooling.py::test_mean_duration_penalty_diagnostic_reflects_real_penalty_math).
 # These tests pin the NEW contract: `build_eligible_universe` returns an
 # all-ones vector regardless of duration/instrumental configuration -- a

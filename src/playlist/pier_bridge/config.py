@@ -538,7 +538,7 @@ class PierBridgeConfig:
 
     # ── C1 duration soft-penalty + title-hygiene ON-case (Task 7 fix) ──
     # Corridor-pooling-ONLY seam: build_eligible_universe's corridor call site
-    # (pier_bridge_builder.py) reads these to wire the duration penalty's ON
+    # (pier_bridge/stage_universe.py) reads these to wire the duration penalty's ON
     # case and title hard-exclusion. core.py's generate_playlist_ds populates
     # them from cfg.candidate (the SAME CandidatePoolConfig fields the legacy
     # pool reads: candidate_pool.duration_penalty_enabled/_weight/
@@ -562,7 +562,7 @@ class PierBridgeConfig:
     # "TypeError: Object of type frozenset is not JSON serializable" on EVERY
     # generation, not just corridor -- caught via the corridor_baseline sweep
     # harness during this task. tuple is JSON-safe (serializes as an array) and
-    # still immutable/hashable; the corridor call site (pier_bridge_builder.py)
+    # still immutable/hashable; the corridor call site (pier_bridge/stage_universe.py)
     # wraps it in frozenset(...) only at the point build_eligible_universe needs it.
     title_hard_exclude_flags: tuple[str, ...] = ()
 

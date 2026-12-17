@@ -1017,7 +1017,7 @@ def _populate_last_generation_cache(
 
     # Calib must track the ACTIVE variant's cosine band (MuQ hot vs MERT) or the
     # rescale saturates — resolve from bundle.sonic_variant (authoritative mert/muq),
-    # exactly as the beam does (pier_bridge_builder.py:490); build_transition_metric_context
+    # exactly as the beam does (resolve_build_config in pier_bridge/stage_universe.py); build_transition_metric_context
     # otherwise defaults to muq's 0.594/0.092 and every replacement-scored edge collapses to ~1.0.
     # transition_scoring_kwargs also restores the generation's weights and its
     # end->start sigmoid, so a replacement is scored like the playlist was built.

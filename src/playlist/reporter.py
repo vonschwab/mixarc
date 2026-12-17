@@ -387,7 +387,7 @@ def compute_edge_scores_from_artifact(
     # (MuQ runs hot vs MERT) or the rescale sigmoid saturates and every reported
     # edge collapses to ~1.0 — the diagnostics-panel bug. Resolve from
     # bundle.sonic_variant (the authoritative mert/muq name), exactly as the beam
-    # does (pier_bridge_builder.py:490).
+    # does (resolve_build_config in pier_bridge/stage_universe.py).
     scoring = transition_scoring_kwargs(
         getattr(bundle, "sonic_variant", None), weights=transition_weights, endpoint_calib=transition_endpoint_calib,
     )

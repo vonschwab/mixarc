@@ -147,7 +147,7 @@ world (still the cap on a segment's ranked candidate count after `build_corridor
 ranking, with `force_include` ids exempt from the cap), but now capping a **corridor**'s ranked
 output rather than a KNN-union pool's. `segment_pool_max` defaults to 400, escalating (doubling,
 capped at `max_segment_pool_max`=1200) via the separate, pre-existing expansion-attempts loop
-inside `_run_segment_backoff_attempts` — this is an orthogonal axis from the widening ladder's
+inside `_run_segment_attempts` (`pier_bridge/segment_search.py`) — this is an orthogonal axis from the widening ladder's
 `width_percentile`: widening controls *which* candidates qualify as corridor members; the pool-max
 expansion controls *how many* of the ranked, qualifying members the beam gets to see. Both can fire
 in the same segment build.
@@ -590,7 +590,7 @@ for one run) to activate those per-mode values.
 
 **How to diagnose.** Run with `--log-level DEBUG` and look for per-segment
 `Segment N: soft_genre_penalty_hits=H edges_scored=E threshold=T strength=S` lines
-(`pier_bridge_builder.py`). The post-generation summary also reports total
+(`pier_bridge/segment_record.py`). The post-generation summary also reports total
 `soft_genre_penalty_hits`.
 
 - If `hits == 0` across all segments in a non-discover mode, the threshold is too low to be

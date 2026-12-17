@@ -5,7 +5,7 @@ arrays — no PierBridgeConfig dependency, so this module has no back-reference
 to the parent. The two transition-score functions previously took a
 PierBridgeConfig instance for four fields (center_transitions,
 weight_end_start, weight_mid_mid, weight_full_full); they now take those as
-primitives. Thin back-compat wrappers in pier_bridge_builder.py unpack the
+primitives. Thin back-compat wrappers in pier_bridge/config.py unpack the
 config before forwarding.
 """
 from __future__ import annotations

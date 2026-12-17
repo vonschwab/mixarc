@@ -218,13 +218,13 @@ def build_corridor_segment_pool(
 
     Health-line logging / ``corridor_segments_diag`` are NOT emitted here
     (Task 3 did this inline, gated to fire once per segment). Task 4
-    moved that to the widening-ladder wrapper (``_run_corridor_widening_
+    moved that to the widening-ladder wrapper (``run_corridor_widening_
     ladder``); Task 9 moved it once more, out of that wrapper and into
-    the main segment loop (after the interior length is chosen), because
+    ``build_segment`` in ``segment_length.py`` (after the interior length is chosen), because
     the wrapper itself can be invoked more than once per seg_idx under
     variable_bridge_length (once per candidate length) -- see the
     wrapper's own docstring/comments and the "Health line (Task 9 fix)"
-    comment in the segment loop. The ONE health line + ONE diagnostics
+    comment in ``build_segment``. The ONE health line + ONE diagnostics
     entry per segment now reflect the ACCEPTED length's ACCEPTED
     (widening-ladder) attempt's stats -- never a provisional, un-chosen
     attempt at a different length or width. This function still always

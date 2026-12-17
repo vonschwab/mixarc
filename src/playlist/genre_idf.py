@@ -1,7 +1,7 @@
 """Shared IDF weight computation for the genre vocabulary.
 
 Single source of truth used by:
- - the dj_bridging waypoint scoring in src/playlist/pier_bridge_builder.py
+ - the dj_bridging waypoint scoring in src/playlist/pier_bridge/ (genre_targets.py, stage_spaces.py)
  - the candidate-pool admission genre similarity in src/playlist/candidate_pool.py
 
 Pure function; no I/O, no logging.

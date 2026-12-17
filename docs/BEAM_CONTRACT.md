@@ -3,7 +3,7 @@
 **What this is.** The authoritative, enforced contract for the pier-bridge beam search — the engine
 that fills each segment between two piers with an interior of bridge tracks. The beam is this
 codebase's most delicate hotspot (`src/playlist/pier_bridge/beam.py` + the segment loop and post-beam
-cascade in `src/playlist/pier_bridge_builder.py`, the largest file in the engine). Read this **before** changing anything in
+cascade, which live in the `segment_*` and `stage_finish` modules of `src/playlist/pier_bridge/`). Read this **before** changing anything in
 the beam or its scoring.
 
 **Why a contract.** The beam's per-candidate score is a sum of ~20 optional terms, and it is trivially
@@ -93,7 +93,8 @@ edges_scored, failure_reason | None)` (`beam.py`).
   roam (`roam_detour_sonic`, `roam_dev_energy`); tag-steering (`sonic_tag_affinity`, `sonic_tag_beam_weight`).
 
 `build_pier_bridge_playlist(seed_track_ids, total_tracks, bundle, candidate_pool_indices, **optional)`
-(`pier_bridge_builder.py`) owns the segment loop and the post-beam cascade. It pulls sonic/genre
+(`pier_bridge_builder.py`) runs the segment loop and the post-beam cascade through the stage modules in
+`src/playlist/pier_bridge/` (see `docs/TECHNICAL_PLAYLIST_GENERATION_FLOW.md`, "Builder stages"). It pulls sonic/genre
 matrices off `bundle`, not as raw arrays. It has exactly one production caller
 (`generate_playlist_ds` in `pipeline/core.py`).
 

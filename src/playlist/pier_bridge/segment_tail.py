@@ -275,14 +275,14 @@ def improve_segment_tail(ctx: BuildContext, segment: SegmentSpec, build: Segment
 
     Corridor reseat (Task 5, design spec §3: "candidate universe becomes
     the segment's corridor, including widened material"): the candidates
-    are filtered from ``build.candidates``, which for
-    pooling_mode=="corridor" already IS this segment's FINAL (post-
+    are filtered from ``build.candidates``, which
+    already IS this segment's FINAL (post-
     widening-ladder) corridor membership -- the ladder's accepted
     attempt sets it (see `attempt_result["last_segment_candidates"]`
     unpacked into ``SegmentBuild.candidates``, and `_run_segment_attempts`'s own
     `last_segment_candidates = list(segment_candidates)` assignment,
     where `segment_candidates` came straight from
-    `_build_corridor_segment_pool`). No separate plumbing was needed:
+    `build_corridor_segment_pool` in segment_pool.py). No separate plumbing was needed:
     this reseat was already correct as of Task 3/4's existing
     `last_segment_candidates` chain -- pinned by a regression test
     (test_corridor_pooling.py) rather than new code.

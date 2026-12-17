@@ -1097,7 +1097,7 @@ def _blocked_artist_keys(groups: Sequence[ArtistGroup]) -> frozenset:
     so reading only exclusive groups here would let that chip's tracks seat
     as bridge-interior filler inside its own blend (review Finding 1).
 
-    Becomes pier_bridge_builder._derive_seed_artist_keys's ``override``, which
+    Becomes pier_bridge.artist_rules._derive_seed_artist_keys's ``override``, which
     does ``frozenset(str(k) for k in override if k)`` -- handing it a bare
     string would silently iterate CHARACTERS. Built directly as a frozenset
     comprehension, so the result is never anything else; the caller-side assert
@@ -1105,7 +1105,7 @@ def _blocked_artist_keys(groups: Sequence[ArtistGroup]) -> frozenset:
     in), not the vacuously-true fact that a frozenset() call returns a frozenset.
 
     KEY SPACE (review Finding 1): the consumer of this override,
-    ``pier_bridge_builder._row_ok``, compares each candidate row's key via
+    ``pier_bridge.segment_pool._row_ok``, compares each candidate row's key via
     ``identity_keys_for_index(bundle, idx).artist_key`` -- which normalizes
     through ``normalize_primary_artist_key`` (ensemble-suffix and
     collaboration stripping, e.g. "Bill Evans Trio" -> "bill evans",
@@ -1206,7 +1206,7 @@ def select_multi_artist_piers(
     problem, not a "this artist is thin" problem, and must never be
     misreported to the user as one (Finding 1).
 
-    Relaxation entries mirror the shape pier_bridge_builder already emits for the
+    Relaxation entries mirror the shape pier_bridge/segment_fallback.py already emits for the
     ``RelaxationNotice`` component (``web/src/lib/types.ts::RelaxationEntry``):
     ``{"type": "relaxation", "scope": ..., "bridge": str, "relaxed": [str, ...],
     "severity": str}``. The renderer produces exactly

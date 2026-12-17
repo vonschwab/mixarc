@@ -486,7 +486,7 @@ def derive_runtime_config(
     # ─────────────────────────────────────────────────────────────────────
     # 6. Seed ordering
     # ─────────────────────────────────────────────────────────────────────
-    # Verified from pier_bridge_builder.py:3720-3741:
+    # Verified from pier_bridge/stage_seed_plan.py (_order_artist_piers):
     # - "auto" = optimize order (calls _order_seeds_by_bridgeability)
     # - "fixed" = preserve user order
     if ui.seed_auto_order:

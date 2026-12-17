@@ -31,7 +31,7 @@ but the beam ended up owning BOTH effects' actual selection impact instead
 (`beam.py`'s "Duration soft penalty" / "Instrumental lean" terms, additive
 in transition-score space, matching C10's existing pattern) to avoid
 double-applying the penalty at the segment_pool_max cap margin
-(single-enforcement; see `pier_bridge_builder.py`'s C1-rehome comment and
+(single-enforcement; see `pier_bridge/stage_universe.py`'s C1 beam-rehome comment and
 CLAUDE.md Layer 3 item 18). `build_corridor` never reads
 `duration_rank_penalty` -- it never did, once the beam rehome landed.
 
@@ -44,7 +44,7 @@ WHOLE eligible universe (tens of thousands of rows) purely to feed the
 `mean_duration_penalty` diagnostic (which only ever reads a handful of
 accepted-corridor members, ~2-30 per segment) was a dead full-universe pass
 (final-review finding, corridor-phase1-pooling, 2026-07-18). The real
-per-track math now lives in `pier_bridge_builder.py`, computed directly over
+per-track math now lives in `pier_bridge/segment_pool.py`, computed directly over
 each segment's small accepted corridor at diagnostic time.
 """
 from __future__ import annotations
@@ -164,7 +164,7 @@ def build_eligible_universe(
     # Structural placeholder only -- see the module docstring's C1/C10
     # section. No per-row work: the real duration/instrumental penalty math
     # is computed on demand, over each segment's small accepted corridor, by
-    # pier_bridge_builder.py's diagnostic code, not by looping the whole
+    # pier_bridge/segment_pool.py's diagnostic code, not by looping the whole
     # (tens-of-thousands-of-row) eligible universe here.
     penalty = np.ones(len(indices), dtype=np.float64)
 

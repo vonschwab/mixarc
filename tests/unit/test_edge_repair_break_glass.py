@@ -121,8 +121,7 @@ def test_worst_first_ordering():
 
 def test_min_gap_boundary_distance_equal_min_gap_refused():
     # Boundary case: same-artist candidate sits EXACTLY min_gap positions away
-    # from the replace position. Codebase convention (_enforce_min_gap_global
-    # in pier_bridge_builder.py; docs/CONFIG.md "min_gap: Tracks between same
+    # from the replace position. Codebase convention (docs/CONFIG.md "min_gap: Tracks between same
     # artist") treats distance <= min_gap as a violation (min allowed distance
     # is min_gap+1). Candidate 5 shares an artist with position 1 -- distance
     # |3-1| == 2 == min_gap -- so it must be refused with reason "min_gap";

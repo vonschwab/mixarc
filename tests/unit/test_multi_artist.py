@@ -1106,7 +1106,7 @@ def test_joint_only_chip_still_blends_and_is_blocked():
 def test_blocked_artist_keys_use_the_identity_keys_space():
     """Review Finding 1: _blocked_artist_keys used to key chip names via
     normalize_artist_key (punctuation-only), but the consumer --
-    pier_bridge_builder._row_ok, via _derive_seed_artist_keys's default
+    pier_bridge.segment_pool._row_ok, via _derive_seed_artist_keys's default
     derivation -- compares candidate rows through
     identity_keys_for_index(...).artist_key, which normalizes through
     normalize_primary_artist_key (ensemble-suffix and collaboration

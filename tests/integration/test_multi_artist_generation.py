@@ -190,7 +190,7 @@ def test_success_outcome_blocked_keys_reach_the_builder():
     """MultiArtistPiers success: its ordered_medoids become the exact piers
     handed to the DS pipeline, and its blocked_artist_keys reach
     seed_artist_keys_override -- the parameter
-    ``pier_bridge_builder._derive_seed_artist_keys`` reads as its override.
+    ``pier_bridge.artist_rules._derive_seed_artist_keys`` reads as its override.
     """
     fake_piers, ordered, bundle = _fake_multi_artist_piers()
     expected_pier_ids = [str(bundle.track_ids[i]) for i in ordered]
@@ -213,7 +213,7 @@ def test_success_outcome_blocked_keys_reach_the_builder():
 @pytest.mark.slow
 def test_success_outcome_relaxations_merge_not_replace():
     """MultiArtistPiers.relaxations fold into the SAME warnings list
-    pier_bridge_builder's own relaxations land in -- an existing warning must
+    the pier-bridge build's own relaxations land in -- an existing warning must
     survive alongside the new multi-artist one, never be replaced by it. This
     needs a populated ``self._last_ds_report``, which only exists after a real
     DS pipeline run, so unlike the tests above it cannot use the pier-capture

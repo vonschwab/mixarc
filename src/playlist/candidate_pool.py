@@ -163,7 +163,7 @@ def compute_seed_reference_duration_ms(
     (no durations column, no seeds with a known positive duration). Extracted
     (Phase 1 Task 7, C1 rehome-gap fix -- corridor-pooling never wired the
     duration penalty's ON case) so both the legacy per-pool build below AND
-    the corridor eligible-universe path (pier_bridge_builder.py) compute the
+    the corridor eligible-universe path (pier_bridge/stage_universe.py) compute the
     reference from ONE function, guaranteeing identical semantics rather than
     a parallel re-derivation that could silently drift.
     """

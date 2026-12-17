@@ -8,7 +8,7 @@ losing mert/muq -> tower_pca) but never resolved the calib. Under MuQ that ran
 the rescale sigmoid at MERT's center 0.32, saturating every reported edge to
 ~1.0 — the GUI Diagnostics panel showed mean≈0.99 / min≈0.86 with the true
 worst edge hidden. The beam already resolved per-variant calib
-(pier_bridge_builder.py:490); this guards the report path that builds its own
+(resolve_build_config in pier_bridge/stage_universe.py); this guards the report path that builds its own
 context. Fix: reporter.py resolves ``resolve_transition_calib(bundle.sonic_variant)``.
 """
 from types import SimpleNamespace

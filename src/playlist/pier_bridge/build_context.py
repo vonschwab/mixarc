@@ -1,8 +1,20 @@
 """Records handed between the stages of ``build_pier_bridge_playlist``.
 
 ``BuildRequest`` carries the caller's arguments unchanged; every later record is
-produced by one stage and read by the stages after it.  The records are frozen
-because nothing changes them once their stage has returned.
+produced by one stage and read by the stages after it.
+
+Frozen, fixed once their stage has returned: ``BuildRequest``, ``ResolvedSeeds``,
+``TrackUniverse``, ``ScoringSpaces``, ``SeedPlan``, ``BuildContext`` and
+``SegmentSpec``.  Two lists inside them still grow: the run's ``warnings`` (appended
+to by the spaces, seed-plan, length and fallback stages) and ``SeedPlan.lock_notices``
+(appended to by the report stage).
+
+Plain dataclasses that change: ``RunState`` is filled by the segment stages (length,
+fallback, tail, record, commit) and only read by the finish and report stages;
+``SegmentBuild`` is one segment's attempt: the fallback and tail stages set its
+``path`` and the record stage sets ``full_segment``.  ``FinalPlaylist``
+is built once by the finish stage and not changed afterwards.  The artist-cap ledger in
+``ArtistRules`` also grows: the commit stage adds each segment's tracks to it.
 """
 
 from __future__ import annotations
@@ -187,7 +199,7 @@ class RunState:
     # Edge-repair reseat (Task 5): accumulates every segment's FINAL corridor
     # membership (post-widening-ladder, i.e. the widened corridor if widening
     # fired -- the accepted attempt's candidates at each segment's acceptance
-    # point, see the main segment loop) across the whole generation.
+    # point, see build_segment in segment_length.py) across the whole generation.
     # repair_playlist_edges takes ONE candidate_indices for the entire repair
     # pass (confirmed: src/playlist/repair/edge_repair.py has no per-edge
     # scoping), so per the design spec §3 ("Repair stack ... candidate

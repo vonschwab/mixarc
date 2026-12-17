@@ -155,7 +155,7 @@ def find_artist_gap_violations(
     ``pier_positions`` (0-indexed) marks the STRUCTURAL ANCHORS. A pair is skipped
     only when BOTH endpoints are piers, because min_gap never governed pier
     placement: the beam places piers unconditionally from the topology and applies
-    min_gap to what it puts BETWEEN them (pier_bridge_builder.py — "piers are placed
+    min_gap to what it puts BETWEEN them (pier_bridge/artist_rules.py — "piers are placed
     unconditionally (never gated on novelty)"). In artist mode every pier is the
     seed artist by construction, so checking pier-vs-pier reported the seed artist
     against itself on every run. It was also unsatisfiable by arithmetic: P piers at

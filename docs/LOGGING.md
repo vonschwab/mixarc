@@ -43,8 +43,9 @@ logger.info(f"Processed {len(tracks)} tracks")
 
 Every module gets its own logger via `__name__`, so the hierarchy mirrors the package tree
 (`src.playlist.pipeline.core`, `src.playlist.pier_bridge_builder`, `src.playlist_web.app`, ...).
-This is universal in `src/` — there is no module in the codebase that instantiates a
-custom-named logger instead.
+The pier-bridge stage modules are the deliberate exception: they all log through one logger,
+`src.playlist.pier_bridge_builder` (defined in `pier_bridge/build_context.py`), so log filters and
+saved-log recipes that select on that name keep working.
 
 ```python
 # CORRECT
@@ -297,7 +298,7 @@ in the module.
 
 ## Corridor / CorridorWiden health lines (Phase 1, 2026-07)
 
-`src.playlist.pier_bridge_builder`, INFO level. Every pier-bridge generation (corridor pooling is
+`src.playlist.pier_bridge_builder` (the logger of every pier-bridge stage module), INFO level. Every pier-bridge generation (corridor pooling is
 the sole path since Task 8) emits these per segment — read them, not summary metrics alone, per
 CLAUDE.md's session-discipline rule ("to explain WHY a playlist came out the way it did, read the
 generation logs"). See `docs/TECHNICAL_PLAYLIST_GENERATION_FLOW.md` §5.0 for the mechanism these
@@ -327,9 +328,9 @@ Corridor[seg 2]: size=248 width=0.97 widened=0 support_a=0.15 support_b=0.55 thr
 invocation. Through Task 9, the once-per-segment gate on this health line latched onto the
 **first** attempt tried — not necessarily the length var-bridge ultimately picked — so the line
 could describe a different corridor (different `width`/`threshold`) than the one that actually
-supplied the segment's emitted tracks. Fixed: `_run_corridor_widening_ladder` no longer logs/records
-the health line itself; it attaches its stats to the returned attempt, and the segment loop in
-`pier_bridge_builder.py` emits the line exactly once, **after** `choose_segment_length` has picked
+supplied the segment's emitted tracks. Fixed: `run_corridor_widening_ladder` (`pier_bridge/segment_search.py`) no longer logs/records
+the health line itself; it attaches its stats to the returned attempt, and `build_segment` in
+`pier_bridge/segment_length.py` emits the line exactly once, **after** `choose_segment_length` has picked
 the accepted length, from that accepted attempt's own stats. The line (and `corridor_segments` in
 the playlist stats) now always describes the corridor that actually supplied the segment's emitted
 tracks, including under variable-bridge-length re-entry — see

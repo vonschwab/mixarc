@@ -793,12 +793,10 @@ def run_corridor_widening_ladder(
     recent_boundary_artists: Optional[List[str]],
 ) -> dict[str, Any]:
     """Quality-triggered corridor width-widening ladder (Phase 1 Task 4,
-    spec section 4). THE segment-level recovery mechanism for
-    pooling=="corridor" -- replaces the legacy bridge_floor-backoff /
-    transition-floor-relaxation / genre-arc-floor-relaxation tiers for
-    corridor segments (those tiers are gated off for pooling=="corridor"
-    at their own call sites below; see the double-ladder comments there
-    and on ``_bridge_floor_attempts``).
+    spec section 4). THE segment-level recovery mechanism -- it replaced
+    the legacy bridge_floor-backoff / transition-floor-relaxation /
+    genre-arc-floor-relaxation tiers, which no longer exist (see the
+    comment on ``_bridge_floor_attempts``).
 
     ::
 
@@ -978,10 +976,10 @@ def run_corridor_widening_ladder(
     # accepts, so the recorded diagnostics/health line could describe a
     # different corridor than the one that actually supplied the
     # segment's emitted tracks. Instead, attach this attempt's stats onto
-    # the returned result; the seg_idx loop emits the health line exactly
+    # the returned result; build_segment (segment_length.py) emits the health line exactly
     # once, AFTER choose_segment_length has picked the accepted length,
     # using THAT accepted attempt's stats (see the "Health line (Task 9
-    # fix)" comment in the main segment loop below). `corridor_pool_diag`
+    # fix)" comment in build_segment). `corridor_pool_diag`
     # already carries the resolved `width` for this attempt; keep that
     # value if present, otherwise fall back to this attempt's own width.
     _diag = dict(best_result.get("corridor_pool_diag") or {})

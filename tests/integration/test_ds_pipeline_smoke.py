@@ -180,7 +180,7 @@ class TestDSPipelineSmoke:
         # one-per-artist-per-segment interior slot count; the builder
         # already handles this as a KNOWN, LOGGED fallback ("Pier-bridge
         # length mismatch ... Proceeding with actual length" --
-        # pier_bridge_builder.py), not a crash or a silent drop. Real
+        # pier_bridge/stage_report.py), not a crash or a silent drop. Real
         # libraries (tens of thousands of tracks, a genuine sonic manifold)
         # don't hit this; tolerate a 1-track shortfall here rather than
         # widening the fixture, which would just move the edge elsewhere.

@@ -137,7 +137,7 @@ def _banger_gate_inputs(
 # universe mechanism. The One-Each retry ladder below (this function's sole
 # caller) is gated on `pb_cfg.max_non_seed_tracks_per_artist == 1`, a field
 # still threaded end-to-end from the GUI (src/playlist_gui/policy.py) through
-# pier_bridge_overrides.py to both pier_bridge_builder.py's cap enforcement and
+# pier_bridge_overrides.py to both the pier-bridge build's cap enforcement (pier_bridge/artist_rules.py) and
 # repair/edge_repair.py's repair-time enforcement -- reachable, not dead.
 # Nothing in this area is pier-bridge-orphaned; correctly left untouched.
 def _relaxed_one_each_candidate_attempts(
@@ -811,7 +811,7 @@ def generate_playlist_ds(
         )
     except (TypeError, ValueError):
         _anchor_gap_insertion = True
-    # Generated waypoints lean toward the steered tags (see pier_bridge_builder):
+    # Generated waypoints lean toward the steered tags (see pier_bridge/stage_seed_plan.py):
     # picked from the most tag-like fraction of the smooth candidates. Live
     # default per principle #22; 1.0 = tag-blind waypoints (rollback). Inert
     # unless a tag affinity resolves, i.e. never on for a non-steered run.
@@ -1315,8 +1315,8 @@ def generate_playlist_ds(
                     # universe. Same (ranks, cutoff) pair already resolved
                     # once above via _banger_gate_inputs for the legacy pool
                     # (aligned to the FULL bundle) -- inert on the legacy path
-                    # (pier_bridge_builder.py only reads these inside its
-                    # pooling=="corridor" branch).
+                    # (pier_bridge/stage_universe.py reads these when it builds the
+                    # corridor universe).
                     popularity_ranks=_banger_ranks,
                     popularity_rank_cutoff=_banger_cutoff,
                     seed_artist_keys_override=seed_artist_keys_override,

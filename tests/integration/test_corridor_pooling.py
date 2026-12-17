@@ -167,7 +167,7 @@ def _cached_reentry_generation():
     SEPARATE re-entry axis from variable_bridge_min_edge: the latter drives
     ``choose_segment_length`` to try more than one interior LENGTH for
     segment 2 (nominal=4, chosen=5); the former is what
-    ``_run_corridor_widening_ladder`` compares its own min_edge_T against
+    ``run_corridor_widening_ladder`` (pier_bridge/segment_search.py) compares its own min_edge_T against
     (see that function's ``floor = cfg_base.transition_floor``) -- at this
     fixture's production-default floor (0.20, or even 0.55-0.72), segment 2's
     corridor already clears the floor at attempt 0 for BOTH candidate
@@ -250,8 +250,8 @@ def test_corridor_pooling_generation_completes_with_corridor_membership_and_heal
     segment health-line/diagnostics gate could latch onto a DIFFERENT
     (narrower, earlier-tried) widening-ladder attempt than the one that
     actually supplied the segment's emitted tracks -- see
-    `_run_corridor_widening_ladder`'s docstring/comments and the "Health line
-    (Task 9 fix)" comment in `pier_bridge_builder.py`'s main segment loop.
+    `run_corridor_widening_ladder`'s docstring/comments and the "Health line
+    (Task 9 fix)" comment in `build_segment` (`pier_bridge/segment_length.py`).
     The membership recheck below now additionally asserts that the recorded
     threshold is independently reproducible from the recorded `size`/`width`
     (i.e. the diagnostics genuinely describe the attempt that supplied the
@@ -395,7 +395,7 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry()
     Same real 5-seed fixture as the test above (its segment 2 deterministically
     forces variable_bridge_length re-entry: `choose_segment_length` tries the
     nominal interior length first, then a longer flexed length, each running
-    its OWN independent `_run_corridor_widening_ladder` invocation -- see that
+    its OWN independent `run_corridor_widening_ladder` invocation -- see that
     function's docstring/comments). This test pins the exact bug geometry from
     `.superpowers/sdd/p1-task-9-report.md`: pre-fix, the recorded health line/
     diagnostics for the re-entered segment described the FIRST (nominal-length)
@@ -426,7 +426,7 @@ def test_corridor_widening_ladder_health_line_survives_variable_bridge_reentry()
 
     # Find a segment that actually re-entered the ladder: chosen != nominal
     # length (var-bridge flexed it), evidenced by the "Var-bridge seg N:
-    # nominal=X chosen=Y flexed=True" summary line pier_bridge_builder.py logs
+    # nominal=X chosen=Y flexed=True" summary line build_segment (segment_length.py) logs
     # once the interior length is picked (after however many lengths
     # choose_segment_length tried).
     var_bridge_lines = [
@@ -649,7 +649,7 @@ def test_corridor_filters_track_key_collisions_before_capping_not_after():
 
 
 def test_corridor_universe_duration_reference_is_none_dead_knob_trap():
-    """Phase 1 scope (see pier_bridge_builder.py's corridor-universe comment):
+    """Phase 1 scope (see the corridor-universe comment in pier_bridge/stage_universe.py):
     the corridor path never wires a real duration soft-penalty reference --
     this is a deliberate, documented off-state, not an oversight. Regression
     guard: nothing before Task 4/5 wires real duration data should start
@@ -810,7 +810,7 @@ def test_mean_duration_penalty_diagnostic_reflects_real_penalty_math():
     instrumental penalty over the whole eligible universe -- it was a dead
     pass (`build_corridor` never read `duration_rank_penalty`; the beam owns
     C1's actual selection effect via its own separate additive term). The
-    real per-track math moved to pier_bridge_builder.py's diagnostic point,
+    real per-track math moved to pier_bridge/segment_pool.py's diagnostic point,
     computed directly over the tiny accepted-corridor set instead. This pins
     that the relocation still produces the SAME real value (not a stub 1.0)
     for the segment's `mean_duration_penalty` diagnostic -- "SOME C1
@@ -870,7 +870,7 @@ def test_mean_duration_penalty_diagnostic_reflects_real_penalty_math():
 # collision (disallow_pier_artists_in_interiors), not track-key collision --
 # the Task 3 re-review's Minor finding: the filter-before-cap fix folds BOTH
 # exclusion kinds into the same one-mask-before-build_corridor pass
-# (_build_corridor_segment_pool's _row_ok closure), but only the track-key
+# (build_corridor_segment_pool's _row_ok closure, pier_bridge/segment_pool.py), but only the track-key
 # half had a regression test. Distinct titles here (unlike the track-key
 # fixture) so this test isolates the artist-key path specifically.
 _S = 10
@@ -1737,7 +1737,7 @@ def test_corridor_repair_stack_draws_only_from_corridor_union():
     # mechanisms, or the membership recheck above is vacuous (every track
     # trivially self-satisfies its own un-repaired segment). Evidence, not
     # member-id dumps: edge_repair_applied is a diagnostics boolean; tail-DP
-    # has no stats-dict entry (see pier_bridge_builder.py's tail-DP comment),
+    # has no stats-dict entry (see improve_segment_tail in pier_bridge/segment_tail.py),
     # so its evidence is the log line it already emits on every real swap.
     assert playlist_stats.get("repair_applied") is True, (
         "expected this stressed config to actually trigger edge repair -- "

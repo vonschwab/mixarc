@@ -875,7 +875,7 @@ def seed_genre_relevance_mask(
 
     Public module-level function (no leading underscore, no ``__all__``
     restricting this module's exports) — reused as-is by
-    ``pier_bridge_builder.build_pier_bridge_playlist``'s corridor-pooling path
+    ``pier_bridge.stage_universe`` (the corridor universe build)
     (Phase 1 Task 4) to build the genre-mode-keyed relevance mask fed into
     ``build_eligible_universe(relevance_mask=...)``. ``artist_indices`` there is
     the run's seed/pier track indices (not a single artist's full catalog) —

@@ -54,7 +54,7 @@ class AuditEmitter:
     def events(self) -> Optional[List[RunAuditEvent]]:
         """The events list (None if audit disabled).
 
-        Returned by reference because pier_bridge_builder needs to
+        Returned by reference because the pier-bridge build needs to
         append segment-level events directly.
         """
         return self._events

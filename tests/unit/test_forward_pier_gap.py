@@ -1,7 +1,7 @@
 """Regression guard for the forward half of cross-segment min_gap enforcement
 (Phase 1 min_gap fix, 2026-07-18).
 
-``recent_boundary_artists`` (pier_bridge_builder.py, fixed 2026-06-01) only ever
+``recent_boundary_artists`` (pier_bridge/segment_record.py, fixed 2026-06-01) only ever
 blocked artists BACKWARD (already-placed tracks) from the next segment. Mini-pier
 waypoints (SP3, 2026-06-30) made the full pier sequence (``ordered_seeds``) fixed
 and known BEFORE the segment loop starts, but nothing used that knowledge: an
