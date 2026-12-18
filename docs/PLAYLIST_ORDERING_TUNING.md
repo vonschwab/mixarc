@@ -423,6 +423,10 @@ and no earlier pass re-runs, so a late deletion is never re-optimized by tail-DP
 | 3 | **edge repair** (break-glass) | global, post-assembly | swaps ONE interior track for a pool candidate that lifts the local `min(T_in, T_out)` by ≥ `margin` (never changes length) | `T <` the **relative trigger floor** (below); absolute component `t_floor` (0.30) **or** catastrophic `T_centered_cos < centered_cos_floor` (−0.5) | `edge_repair: {enabled: true, t_floor: 0.3, centered_cos_floor: -0.5, margin: 0.05, relative_epsilon: 0.25}` |
 | 4 | **edge delete** (remove-only, last resort) | global, post-repair | deletes ONE interior endpoint of the worst edge — only if the merged edge strictly beats it (never-worse) and it won't breach a bystander artist's `min_gap` | worst `T < edge_delete.floor` (0.30), up to `max_deletions` (4) | `edge_delete: {enabled: true, floor: 0.3, max_deletions: 4}` |
 
+Edge repair (and the manual Replace window's suggestions) also refuse a candidate whose artist is
+sibling-linked (`data/artist_aliases.yaml`) to the track directly before or after the slot — siblings
+may share a playlist, never sit side by side (`sibling_adjacent` in the refusal tally).
+
 Each pass is independently disableable via its `*_enabled` key. Dataclass rollback defaults are
 **off** for variable-bridge and edge-repair, **on** for tail-DP and edge-delete; shipped
 `config.example.yaml` turns all four on, including edge-repair — like tail-DP and edge-delete, it

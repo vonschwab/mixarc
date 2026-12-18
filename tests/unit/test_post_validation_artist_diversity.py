@@ -174,3 +174,61 @@ def test_identity_count_log_says_it_counts_every_credited_artist(caplog):
     assert v.summary["distinct_artist_identities"] > 3  # collaborators count, so it can exceed the track count
     line = next(r.getMessage() for r in caplog.records if "distinct_artist_identities=" in r.getMessage())
     assert "collaborators included" in line and "primary credits only" in line
+
+
+# ── Siblings directly next to each other ─────────────────────────────────────
+# (2026-12-17, Bummer Camp run 3720dc.) Christopher Owens landed right after the
+# Girls seed and the validator, which only knew artist keys, reported nothing.
+
+from src.playlist.pipeline.post_validation import find_sibling_adjacent_violations  # noqa: E402
+
+_GIRLS_OWENS = [{"type": "sibling", "members": ["Christopher Owens", "Girls"]}]
+
+
+def _sib(*groups):
+    return [frozenset(f"sibling:{g}" for g in gs) for gs in groups]
+
+
+def test_adjacent_sibling_pair_is_a_violation():
+    """Fails if find_sibling_adjacent_violations does not compare neighbours."""
+    tokens = _sib({"g"}, {"g"}, set())
+    assert find_sibling_adjacent_violations(tokens, pier_positions=[]) == [(1, 2, "sibling:g")]
+
+
+def test_sibling_two_slots_apart_is_fine():
+    """Fails if the check looks beyond the next slot."""
+    assert find_sibling_adjacent_violations(_sib({"g"}, set(), {"g"}), pier_positions=[]) == []
+
+
+def test_two_adjacent_seeds_are_the_users_choice():
+    """Fails if a pier-vs-pier pair is not exempt (same exemption as the artist-gap check)."""
+    tokens = _sib({"g"}, {"g"})
+    assert find_sibling_adjacent_violations(tokens, pier_positions=[0, 1]) == []
+    assert find_sibling_adjacent_violations(tokens, pier_positions=[0]) == [(1, 2, "sibling:g")]
+
+
+def test_validation_flags_a_generated_sibling_next_to_a_seed():
+    """Fails if run_post_order_validation does not call the check or record it in warnings and summary."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    v = _validate(["Girls", "Christopher Owens", "Filler", "B", "C"], ["t0", "t3", "t4"], cap=None)
+    hits = [w for w in v.warnings if w.startswith("sibling_adjacent_violation")]
+    assert len(hits) == 1 and "positions=[1, 2]" in hits[0]
+    assert v.summary["sibling_adjacent_violations"] == 1
+
+
+def test_validation_accepts_siblings_that_are_not_adjacent_or_have_no_links():
+    """Fails if siblings are flagged merely for sharing a playlist, or when no links exist."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    v = _validate(["Girls", "Filler", "Christopher Owens", "B", "C"], ["t0", "t3", "t4"], cap=None)
+    assert not [w for w in v.warnings if w.startswith("sibling_adjacent_violation")]
+    assert v.summary["sibling_adjacent_violations"] == 0
+    set_artist_link_map_for_testing([])
+    v = _validate(["Girls", "Christopher Owens", "Filler", "B", "C"], ["t0", "t3", "t4"], cap=None)
+    assert v.summary["sibling_adjacent_violations"] == 0
+
+
+def test_validation_exempts_two_adjacent_seed_siblings():
+    """Fails if the seed exemption is not applied by run_post_order_validation."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    v = _validate(["Girls", "Christopher Owens", "Filler", "B", "C"], ["t0", "t1", "t4"], cap=None)
+    assert v.summary["sibling_adjacent_violations"] == 0

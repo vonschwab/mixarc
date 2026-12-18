@@ -316,3 +316,132 @@ def test_edge_repair_still_works_when_explicit_seeds_repeat_an_artist():
     refused = _cap_repair(["Twin", "Broken Artist", "Twin", "Other", "Twin"])
     assert refused.indices == [0, 1, 3, 2]
     assert "max_non_seed_artist_cap" in {entry["reason"] for entry in refused.swap_log}
+
+
+# ── Siblings may share a playlist but never sit directly next to each other ──
+# (2026-12-17, Bummer Camp run 3720dc.) The repair pass swapped Christopher Owens
+# in right after the Girls seed: sibling links are deliberately not folded into
+# the artist keys the min_gap check reads, so only the beam knew about them.
+
+import pytest  # noqa: E402
+
+from src.playlist.artist_aliases import set_artist_link_map_for_testing  # noqa: E402
+from src.playlist.repair.edge_repair import (  # noqa: E402
+    _candidate_refusal_reasons,
+    replacement_rule_checker,
+)
+
+_GIRLS_OWENS = [{"type": "sibling", "members": ["Christopher Owens", "Girls"]}]
+
+
+def _sibling_reasons(artists, current, position, candidate, *, min_gap=0, seeds=(), piers=(),
+                     identity=False):
+    bundle = _repair_bundle(artists=artists)
+    return _candidate_refusal_reasons(
+        candidate=candidate, current_indices=current, replace_position=position, bundle=bundle,
+        seed_indices=set(seeds), pier_indices=set(piers), allowed_indices=None,
+        disallowed_artist_keys=set(), metric_context=_context(bundle),
+        variety_guard_enabled=False, variety_guard_threshold=1.0,
+        max_non_seed_tracks_per_artist=None,
+        artist_identity_cfg=ArtistIdentityConfig(enabled=True) if identity else None,
+        min_gap=min_gap,
+    )
+
+
+_SIB_ARTISTS = ["Girls", "Filler One", "Filler Two", "Christopher Owens", "Filler Three"]
+
+
+@pytest.mark.parametrize("min_gap", [0, 1, 9])
+def test_sibling_of_the_previous_track_is_refused(min_gap):
+    """Fails if the new reason is missing, or if it only fires when min_gap > 0."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    reasons = _sibling_reasons(_SIB_ARTISTS, [0, 1, 2], 1, 3, min_gap=min_gap)
+    assert "sibling_adjacent" in reasons
+
+
+@pytest.mark.parametrize("min_gap", [0, 9])
+def test_sibling_of_the_next_track_is_refused(min_gap):
+    """Fails if only position-1 is looked at."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    reasons = _sibling_reasons(_SIB_ARTISTS, [1, 2, 0], 1, 3, min_gap=min_gap)
+    assert "sibling_adjacent" in reasons
+
+
+def test_sibling_two_slots_away_is_not_refused_for_this_reason():
+    """Fails if the rule is widened to the whole min_gap window."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    before = _sibling_reasons(_SIB_ARTISTS, [0, 1, 2], 2, 3, min_gap=9)
+    after = _sibling_reasons(_SIB_ARTISTS, [2, 1, 0], 0, 3, min_gap=9)
+    assert "sibling_adjacent" not in before
+    assert "sibling_adjacent" not in after
+
+
+def test_a_seed_or_pier_neighbour_does_not_exempt_the_sibling_rule():
+    """Fails if neighbours in seed_indices / pier_indices are skipped."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    reasons = _sibling_reasons(_SIB_ARTISTS, [0, 1, 2], 1, 3, seeds={0}, piers={0})
+    assert "sibling_adjacent" in reasons
+
+
+def test_unlinked_artists_are_unaffected_by_the_sibling_rule():
+    """Fails if the check refuses on anything but a shared sibling group."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    assert _sibling_reasons(_SIB_ARTISTS, [0, 1, 2], 1, 4) == []
+
+
+def test_no_links_configured_leaves_the_reasons_unchanged():
+    """Fails if the rule fires without any sibling link (Girls next to Owens is legal then)."""
+    set_artist_link_map_for_testing([])
+    assert _sibling_reasons(_SIB_ARTISTS, [0, 1, 2], 1, 3, min_gap=9) == []
+    assert _sibling_reasons(_SIB_ARTISTS, [1, 2, 0], 1, 3, min_gap=0) == []
+
+
+def test_a_collaboration_credit_that_includes_a_sibling_is_refused():
+    """Fails if collaborations are not split into participants (spacing.py does that)."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    artists = ["Girls", "Filler One", "Filler Two", "Christopher Owens & Some Guest"]
+    reasons = _sibling_reasons(artists, [0, 1, 2], 1, 3, identity=True)
+    assert "sibling_adjacent" in reasons
+    reasons = _sibling_reasons(["Girls feat. Some Guest", "Filler One", "Filler Two", "Christopher Owens"],
+                               [0, 1, 2], 1, 3, identity=True)
+    assert "sibling_adjacent" in reasons
+
+
+def test_replacement_rule_checker_rejects_an_adjacent_sibling_and_allows_one_two_slots_away():
+    """Fails if "sibling_adjacent" is missing from the checker's hard set."""
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    bundle = _repair_bundle(artists=_SIB_ARTISTS)
+    check = replacement_rule_checker(
+        bundle=bundle, playlist_indices=[0, 1, 2], position=1, metric_context=_context(bundle),
+        artist_cap=None, min_gap=0, artist_identity_cfg=None,
+    )
+    assert check(3) is False  # Owens between Girls and a filler
+    assert check(4) is True
+    far = replacement_rule_checker(
+        bundle=bundle, playlist_indices=[0, 1, 2], position=2, metric_context=_context(bundle),
+        artist_cap=None, min_gap=0, artist_identity_cfg=None,
+    )
+    assert far(3) is True  # Girls is two slots away
+
+
+def test_repair_pass_skips_an_adjacent_sibling_for_the_next_best_candidate_and_tallies_it():
+    """Fails if repair_playlist_edges ignores the reason: it would take candidate 3."""
+    X = [[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.9, 0.436]]
+    artists = ["Girls", "Broken Artist", "Pier B", "Christopher Owens", "Other"]
+
+    def run():
+        bundle = _repair_bundle(X=X, artists=artists)
+        return repair_playlist_edges(
+            final_indices=[0, 1, 2], candidate_indices=[3, 4], metric_context=_context(bundle),
+            bundle=bundle, seed_indices={0, 2}, pier_positions={0, 2},
+            transition_floor=0.2, centered_cos_floor=-0.5, margin=0.05,
+        )
+
+    set_artist_link_map_for_testing([])
+    assert run().indices == [0, 3, 2]  # control: Owens is the best candidate without the link
+
+    set_artist_link_map_for_testing(_GIRLS_OWENS)
+    result = run()
+    assert result.indices == [0, 4, 2]
+    refused = [e for e in result.swap_log if e.get("reason") == "sibling_adjacent"]
+    assert [e["candidate_idx"] for e in refused] == [3]

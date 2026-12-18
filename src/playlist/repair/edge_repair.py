@@ -7,9 +7,11 @@ from typing import Callable, Iterable, Optional, Sequence
 import numpy as np
 
 from src.features.artifacts import ArtifactBundle
+from src.playlist.artist_aliases import sibling_links_configured
 from src.playlist.artist_identity_resolver import ArtistIdentityConfig, resolve_canonical_artist_keys
 from src.playlist.identity_keys import TrackIdentityKeys, identity_keys_for_index
 from src.playlist.replacement_memory import drop_full_strength
+from src.playlist.spacing import sibling_tokens_for_index
 from src.playlist.title_quality import detect_title_artifacts
 from src.playlist.transition_metrics import (
     TransitionMetricContext,
@@ -182,6 +184,7 @@ class _IdentityMemo:
 
     _ident: dict[int, TrackIdentityKeys] = field(default_factory=dict)
     _cap: dict[int, set[str]] = field(default_factory=dict)
+    _sibling: dict[int, frozenset[str]] = field(default_factory=dict)
 
     def keys_for_index(self, bundle: ArtifactBundle, idx: int) -> TrackIdentityKeys:
         i = int(idx)
@@ -201,6 +204,18 @@ class _IdentityMemo:
         if i not in self._cap:  # membership, not truthiness: an empty set is a valid value
             self._cap[i] = _cap_artist_keys_for_idx(bundle, i, artist_identity_cfg)
         return self._cap[i]
+
+    def sibling_tokens(
+        self,
+        bundle: ArtifactBundle,
+        idx: int,
+        artist_identity_cfg: Optional[ArtistIdentityConfig],
+    ) -> frozenset[str]:
+        """``sibling:<group>`` tokens for a track (see ``spacing.sibling_tokens_for_index``)."""
+        i = int(idx)
+        if i not in self._sibling:
+            self._sibling[i] = sibling_tokens_for_index(bundle, i, artist_identity_cfg)
+        return self._sibling[i]
 
 
 def _candidate_refusal_reasons(
@@ -282,6 +297,20 @@ def _candidate_refusal_reasons(
                     reasons.append("min_gap")
                     break
 
+    # Siblings (one person, two names) may share a playlist but never sit directly
+    # next to each other. Sibling groups are not folded into the artist keys above,
+    # so the min_gap check cannot see them. Adjacent slots only, whatever min_gap is,
+    # and a seed or pier neighbour counts like any other.
+    if sibling_links_configured():
+        cand_groups = memo.sibling_tokens(bundle, candidate, artist_identity_cfg)
+        if cand_groups:
+            for pos in (int(replace_position) - 1, int(replace_position) + 1):
+                if 0 <= pos < len(current_indices) and cand_groups & memo.sibling_tokens(
+                    bundle, int(current_indices[pos]), artist_identity_cfg
+                ):
+                    reasons.append("sibling_adjacent")
+                    break
+
     if detect_title_artifacts(_title_for_idx(bundle, candidate)):
         reasons.append("title_artifact")
     if variety_guard_enabled and replace_position > 0:
@@ -305,11 +334,12 @@ def replacement_rule_checker(
     """Would a manual swap at ``position`` keep the playlist's hard rules?
 
     Same checks the repair pass applies to its own swaps, limited to the rules a
-    listener set or would notice: the per-artist cap, the artist gap, and the same
-    song twice. Repair-only preferences (title hygiene, variety) don't veto.
+    listener set or would notice: the per-artist cap, the artist gap, the same
+    song twice, and a sibling artist (same person under another name) directly
+    next to the new track. Repair-only preferences (title hygiene, variety) don't veto.
     """
     memo = _IdentityMemo()
-    hard = {"max_non_seed_artist_cap", "min_gap", "duplicate_track_key"}
+    hard = {"max_non_seed_artist_cap", "min_gap", "duplicate_track_key", "sibling_adjacent"}
 
     def allowed(candidate: int) -> bool:
         return hard.isdisjoint(_candidate_refusal_reasons(

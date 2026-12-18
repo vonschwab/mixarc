@@ -346,9 +346,14 @@ Each member is registered under **both** normalization families (`normalize_arti
 same name. The builder must use the *raw* semantic key, not `normalize_primary_artist_key` (which
 itself applies `resolve_alias`), or loading a non-empty map recurses.
 
-> **Known v1 limitations (Plan-1b backlog).** Sibling spacing is enforced at the beam admission gate
-> — the same best-effort strength as normal artist `min_gap`; post-beam passes (tail-DP,
-> guaranteed-fill) are not yet sibling-aware. Full design + backlog:
+> **Known v1 limitations (Plan-1b backlog).** Sibling spacing (`min_gap`) is enforced at the beam
+> admission gate — the same best-effort strength as normal artist `min_gap`; tail-DP and
+> guaranteed-fill are not sibling-aware. The one hard sibling rule is **never directly adjacent**
+> (siblings may share a playlist): edge repair and the manual Replace window refuse a candidate
+> that shares a sibling group with the track before or after its slot (`sibling_adjacent`, in the
+> `Edge repair decisions: ... refusal_reasons` tally; seed and pier neighbours count), edge delete
+> checks sibling keys when it compresses a gap, and post-order validation warns on an adjacent pair
+> (`sibling_adjacent_violation`; two adjacent seeds are the user's choice). Full design + backlog:
 > `docs/archive/superpowers/specs/2026-07-09-artist-alias-linking-design.md`.
 
 ---

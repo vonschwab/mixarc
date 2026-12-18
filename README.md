@@ -117,7 +117,8 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   hand-link names no algorithm can reconcile: an **alias** (same act, different spelling — "Alex G"
   / "(Sandy) Alex G") merges into one identity everywhere, while a **sibling** link (one person,
   distinct projects — "Smog" / "Bill Callahan", "Mount Eerie" / "The Microphones") keeps each
-  project independent but never places them within `min_gap` of each other. Curated in the GUI's
+  project independent: the beam spaces them `min_gap` apart where it can, and no repair swap or manual
+  replacement ever puts them directly next to each other (they may still share a playlist). Curated in the GUI's
   "Artist Links" tab, stored in a local `data/artist_aliases.yaml` (not under version control); empty file = no effect,
   no database or artifact rebuild.
 - **Multisource genre enrichment.** `scripts/analyze_library.py` runs the full pipeline —

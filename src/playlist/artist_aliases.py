@@ -227,5 +227,10 @@ def sibling_group_of(value: str) -> Optional[str]:
     return m.sibling_key.get(norm_sem(value)) or m.sibling_key.get(norm_struct(value))
 
 
+def sibling_links_configured() -> bool:
+    """True when at least one sibling link is active (a cheap guard for sibling-only work)."""
+    return bool(get_active_map().sibling_key)
+
+
 def alias_group_member_names(resolved_key: str) -> List[str]:
     return list(get_active_map().alias_members.get(resolved_key, []))

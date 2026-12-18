@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.features.artifacts import ArtifactBundle
+from src.playlist.artist_aliases import sibling_links_configured
+from src.playlist.spacing import sibling_tokens_for_index
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +184,30 @@ def find_artist_gap_violations(
             shared = sets[i] & sets[j]
             if shared:
                 out.append((i + 1, j + 1, min(shared), j - i))
+    return out
+
+
+def find_sibling_adjacent_violations(sibling_token_sets, *, pier_positions=None) -> List[tuple]:
+    """Directly adjacent tracks that share a sibling group (one person, two names).
+
+    Siblings may share a playlist; they may not be neighbours. Returns
+    ``(pos_i, pos_j, shared_token)`` with 1-indexed positions, ``pos_j == pos_i + 1``.
+
+    Each element is one track's ``sibling:<group>`` tokens
+    (``spacing.sibling_tokens_for_index``). Sibling groups are deliberately not part
+    of the artist identity keys, so ``find_artist_gap_violations`` cannot see them.
+    The exemption matches that check: a pair is skipped only when BOTH tracks are
+    piers (the user's own seeds), which is their request, not the generator's doing.
+    """
+    sets = [set(s) for s in sibling_token_sets]
+    piers = {int(p) for p in (pier_positions or ())}
+    out: List[tuple] = []
+    for i in range(len(sets) - 1):
+        if i in piers and (i + 1) in piers:
+            continue
+        shared = sets[i] & sets[i + 1]
+        if shared:
+            out.append((i + 1, i + 2, min(shared)))
     return out
 
 
@@ -384,6 +410,9 @@ def run_post_order_validation(
     Soft checks (appended to ``warnings``; the run is marked degraded but still
     returns a playlist — see spec 2026-07-25-genre-mode-pass1-invariants.md §4.2):
       * Artist gap: same-identity tracks closer than ``min_gap``.
+      * Sibling adjacency: tracks by sibling-linked artists (one person, two
+        names) directly next to each other, unless both are seeds -- see
+        ``find_sibling_adjacent_violations``.
       * Per-artist cap: an identity appearing more than ``max_tracks_per_artist``
         times. Pass the beam's DERIVED cap, not the raw config literal.
         ``max_tracks_per_artist_overrides`` (xhigh review Finding 6) lets
@@ -465,6 +494,26 @@ def run_post_order_validation(
             warnings.append(msg)
             logger.warning("post_order_validation: %s", msg)
 
+    sibling_violations: List[tuple] = []
+    if sibling_links_configured():
+        sibling_tokens = []
+        for tid in ordered_track_ids:
+            idx = bundle.track_id_to_index.get(str(tid))
+            sibling_tokens.append(
+                frozenset() if idx is None
+                else sibling_tokens_for_index(bundle, int(idx), artist_identity_cfg)
+            )
+        sibling_violations = find_sibling_adjacent_violations(
+            sibling_tokens, pier_positions=pier_positions
+        )
+    for i, j, token in sibling_violations:
+        msg = (
+            f"sibling_adjacent_violation: group={token.removeprefix('sibling:')} "
+            f"positions={[i, j]}"
+        )
+        warnings.append(msg)
+        logger.warning("post_order_validation: %s", msg)
+
     cap_violations = find_artist_cap_violations(
         identities, max_tracks_per_artist, max_tracks_per_artist_overrides,
     )
@@ -498,6 +547,7 @@ def run_post_order_validation(
 
     summary["artist_gap_violations"] = int(len(gap_violations))
     summary["artist_cap_violations"] = int(len(cap_violations))
+    summary["sibling_adjacent_violations"] = int(len(sibling_violations))
 
     # Artist-identity report + the playlist-wide artist cap ("One Each").
     # `pier_positions` are the user's seeds (seed_track_ids_for_pier), not the
@@ -532,13 +582,15 @@ def run_post_order_validation(
         "post_order_validation: artists | total_tracks=%d distinct_artist_identities=%d "
         "(every credited artist, collaborators included, so it can exceed total_tracks; "
         "the playlist's distinct_artists counts primary credits only) "
-        "duplicate_identities=%d (requested_by_seeds=%d) artist_cap=%s diversity_violations=%d",
+        "duplicate_identities=%d (requested_by_seeds=%d) artist_cap=%s diversity_violations=%d "
+        "sibling_adjacent_violations=%d",
         int(artist_report["total_tracks"]),
         int(artist_report["distinct_artist_identities"]),
         len(duplicates),
         len(requested),
         (int(playlist_artist_cap) if playlist_artist_cap else "none"),
         len(diversity_violations),
+        len(sibling_violations),
     )
     for dup in duplicates:
         logger.info(
