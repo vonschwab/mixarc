@@ -1,0 +1,117 @@
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { Section } from "./Section";
+
+afterEach(() => cleanup());
+
+function renderSection(over: Partial<React.ComponentProps<typeof Section>> = {}) {
+  const onToggle = vi.fn();
+  render(
+    <Section id="x" title="Things" folded={false} onToggle={onToggle} bodyMin={72} {...over}>
+      <p>inside</p>
+    </Section>,
+  );
+  return { onToggle };
+}
+
+describe("Section", () => {
+  it("reports open and folded through aria-expanded", () => {
+    renderSection();
+    expect(screen.getByTestId("fold-x").getAttribute("aria-expanded")).toBe("true");
+    cleanup();
+    renderSection({ folded: true });
+    expect(screen.getByTestId("fold-x").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("wires the button to its body", () => {
+    renderSection();
+    const btn = screen.getByTestId("fold-x");
+    expect(btn.getAttribute("aria-controls")).toBe("x-body");
+    expect(screen.getByTestId("body-x").id).toBe("x-body");
+    expect(btn.getAttribute("type")).toBe("button");
+  });
+
+  it("calls onToggle once per click", () => {
+    const { onToggle } = renderSection();
+    fireEvent.click(screen.getByTestId("fold-x"));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the body mounted but hidden when folded", () => {
+    renderSection({ folded: true });
+    const body = screen.getByTestId("body-x");
+    expect(body.hasAttribute("hidden")).toBe(true);
+    expect(screen.getByText("inside")).toBeTruthy();
+    expect(screen.getByTestId("section-x").hasAttribute("data-folded")).toBe(true);
+  });
+
+  it("shows the body when open", () => {
+    renderSection();
+    expect(screen.getByTestId("body-x").hasAttribute("hidden")).toBe(false);
+    expect(screen.getByTestId("section-x").hasAttribute("data-folded")).toBe(false);
+  });
+
+  it("keeps the right slot outside the fold button", () => {
+    renderSection({ right: <button type="button">Clear</button> });
+    const clear = screen.getByRole("button", { name: "Clear" });
+    expect(screen.getByTestId("fold-x").contains(clear)).toBe(false);
+    fireEvent.click(clear);
+  });
+
+  it("clicking the right slot does not fold the section", () => {
+    const { onToggle } = renderSection({ right: <button type="button">Clear</button> });
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(onToggle).not.toHaveBeenCalled();
+  });
+
+  it("shows title and summary inside the fold button", () => {
+    renderSection({ summary: "8 seeds" });
+    const btn = screen.getByTestId("fold-x");
+    expect(btn.textContent).toContain("Things");
+    expect(btn.textContent).toContain("8 seeds");
+  });
+
+  it("is a native focusable button, so Enter and Space operate it in a browser", () => {
+    // jsdom does not turn Enter on a button into a click and there is no
+    // user-event here, so pin the facts that make the native behaviour work.
+    renderSection();
+    const btn = screen.getByTestId("fold-x");
+    btn.focus();
+    expect(document.activeElement).toBe(btn);
+    expect(btn.tagName).toBe("BUTTON");
+    expect((btn as HTMLButtonElement).disabled).toBe(false);
+    expect(btn.getAttribute("tabindex")).not.toBe("-1");
+  });
+
+  it("sizes a fixed body in px with its minimum, and hands out the body ref", () => {
+    const ref = { current: null as HTMLDivElement | null };
+    renderSection({ bodyHeight: 166, bodyRef: ref });
+    const body = screen.getByTestId("body-x");
+    expect(body.style.height).toBe("166px");
+    expect(body.style.minHeight).toBe("72px");
+    expect(ref.current).toBe(body);
+  });
+
+  it("lets a growing body take what is left instead of a fixed height", () => {
+    renderSection({ grow: true, bodyHeight: 166 });
+    const body = screen.getByTestId("body-x");
+    expect(body.style.height).toBe("");
+    expect(body.className).toContain("flex-1");
+  });
+
+  it("scrolls the body by default, containing the overscroll, and can opt out", () => {
+    renderSection();
+    expect(screen.getByTestId("body-x").className).toContain("overflow-y-auto");
+    expect(screen.getByTestId("body-x").className).toContain("overscroll-contain");
+    cleanup();
+    renderSection({ bodyScrolls: false });
+    expect(screen.getByTestId("body-x").className).not.toContain("overflow-y-auto");
+  });
+
+  it("never clips its header or makes a stacking context", () => {
+    renderSection();
+    const cls = screen.getByTestId("section-x").className;
+    expect(cls).not.toContain("overflow-hidden");
+    expect(cls).not.toMatch(/\bz-\d|\bisolate\b|\bopacity-|\btransform\b/);
+  });
+});
