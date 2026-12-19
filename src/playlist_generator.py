@@ -1,7 +1,7 @@
 """
 Playlist Generator - Core logic for creating Data Science-powered playlists
 """
-from typing import List, Dict, Any, Optional, Set, Sequence, Tuple
+from typing import List, Dict, Any, Iterable, Optional, Set, Sequence, Tuple
 from collections import Counter
 from dataclasses import replace
 import random
@@ -45,6 +45,18 @@ from src.playlist import reporter
 from src.playlist.title_quality import detect_title_artifacts
 
 logger = logging.getLogger(__name__)
+
+
+def anchor_ids_for_report(anchor_ids: Optional[Iterable[Any]], fallback_seed: Optional[Any] = None) -> List[str]:
+    """Sorted, de-duplicated anchor ids for the report's ``pier_seed_ids``.
+
+    ``fallback_seed`` stands in when there are no anchors (a single-seed run).
+    Empty and None entries are dropped.
+    """
+    ids = {str(a).strip() for a in (anchor_ids or ()) if a is not None and str(a).strip()}
+    if not ids and fallback_seed is not None and str(fallback_seed).strip():
+        ids = {str(fallback_seed).strip()}
+    return sorted(ids)
 
 
 # DS pipeline config wiring helper (CLI/GUI share this codepath).
@@ -1194,6 +1206,10 @@ class PlaylistGenerator:
             "transition_endpoint_calib": playlist_stats_only.get("transition_endpoint_calib"),
             "random_seed": random_seed,
             "cohesion_mode": mode,
+            # Baseline for the playlist Map's seed marks, for every mode that runs the
+            # pipeline (bundle ids = the returned tracks' rating_key). Paths that run
+            # post-order validation overwrite it with their exempt-pier set.
+            "pier_seed_ids": anchor_ids_for_report(anchor_seed_ids_resolved, seed_to_use),
         }
         # Log candidate pool stats for diagnostics
         pool_stats = ds_stats.get("candidate_pool", {})
@@ -1452,9 +1468,10 @@ class PlaylistGenerator:
         Invariant: recency filtering must occur pre-order (candidate selection).
         After DS ordering completes, we validate only; we never filter/drop/reorder.
         """
-        # The playlist Map marks seeds from this set; recorded here so no call site can forget it.
+        # The playlist Map marks seeds from this set. _maybe_generate_ds_playlist records a
+        # baseline; the validating call sites overwrite it with their exempt-pier set.
         if getattr(self, "_last_ds_report", None) is not None:
-            self._last_ds_report["pier_seed_ids"] = sorted(str(t) for t in exempt_pier_track_ids)
+            self._last_ds_report["pier_seed_ids"] = anchor_ids_for_report(exempt_pier_track_ids)
 
         ordered_ids: List[str] = []
         for t in ordered_tracks:
@@ -3574,6 +3591,7 @@ class PlaylistGenerator:
             )
             if not tracks:
                 return None
+            report["pier_seed_ids"] = anchor_ids_for_report(seed_member_ids)  # no pipeline run: the shortlist anchors
             self._last_ds_report = report
             self._last_invariant_warnings = []
             return finish_character(tracks, short=True)
@@ -4435,6 +4453,7 @@ class PlaylistGenerator:
                     'artists': (artist,),
                     'genres': unique_genres,
                     'tracks': final_tracks,
+                    'ds_report': getattr(self, "_last_ds_report", None),
                 }
             )
             logger.info(f"  Title: {title}")

@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from src import playlist_generator as playlist_generator_module
 from src.playlist.energy_loader import load_energy_matrix
 from src.playlist_gui import map_fields
 from src.playlist_gui.map_fields import energy_sidecar_path, stamp_energy, stamp_map_fields
 from src.playlist_web.schemas import PlaylistOut, ReplaceSuggestionsResponse
+from src.playlist_generator import anchor_ids_for_report
 from tests.conftest_playlist_generator import make_synthetic_generator
+from tests.unit.test_anchor_ids_threaded import _build_anchor_narrowing_test_generator
 
 
 def _sidecar(tmp_path, ids, values):
@@ -100,3 +104,45 @@ def test_post_order_validation_without_a_report_does_not_crash():
         ordered_tracks=[{"rating_key": "a"}], expected_length=1,
         excluded_track_ids=set(), exempt_pier_track_ids={"a"})
     assert gen._last_ds_report is None
+
+
+# ── the report's baseline: the anchors this run handed to the pipeline ───────
+
+def test_report_anchor_ids_are_the_sorted_anchors():
+    assert anchor_ids_for_report(["k1", "t0", "k0"], "t0") == ["k0", "k1", "t0"]
+
+
+def test_report_anchor_ids_fall_back_to_the_single_seed():
+    assert anchor_ids_for_report(None, "t0") == ["t0"]
+    assert anchor_ids_for_report([], "t0") == ["t0"]
+
+
+def test_report_anchor_ids_drop_empty_entries_and_collapse_duplicates():
+    assert anchor_ids_for_report(["b", None, "", "  ", "a", "b"], "t0") == ["a", "b"]
+    assert anchor_ids_for_report(None, None) == []
+    assert anchor_ids_for_report([7, "7"], None) == ["7"]
+
+
+def _genre_shaped_run(monkeypatch, *, anchors):
+    """The real `_maybe_generate_ds_playlist`, called the way genre mode's run_bridge calls it."""
+    gen, anchor_tracks, _ = _build_anchor_narrowing_test_generator(monkeypatch, blacklisted_ids=())
+    ds_result = SimpleNamespace(track_ids=["k0", "t0", "k1"], metrics={}, playlist_stats={"playlist": {}})
+    monkeypatch.setattr(playlist_generator_module, "run_ds_pipeline", lambda **kw: ds_result)
+    gen.library.get_tracks_by_ids.return_value = [{"rating_key": t} for t in ds_result.track_ids]
+    chosen = anchor_tracks[:anchors]
+    gen._maybe_generate_ds_playlist(
+        seed_track_id=chosen[0]["rating_key"], target_length=3,
+        anchor_seed_tracks=chosen, anchor_seed_ids=[t["rating_key"] for t in chosen],
+        pool_source="genre_mode", artist_style_enabled=False, artist_playlist=False,
+    )
+    return gen
+
+
+def test_a_genre_shaped_run_records_its_resolved_anchors_on_the_report(monkeypatch):
+    gen = _genre_shaped_run(monkeypatch, anchors=3)
+    assert gen._last_ds_report["pier_seed_ids"] == ["k0", "k1", "t0"]
+
+
+def test_a_single_anchor_run_records_the_seed_it_used(monkeypatch):
+    gen = _genre_shaped_run(monkeypatch, anchors=1)
+    assert gen._last_ds_report["pier_seed_ids"] == ["t0"]
