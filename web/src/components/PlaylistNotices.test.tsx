@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import { vi } from "vitest";
 import { PlaylistNotices, noticeCount } from "./PlaylistNotices";
 import type { PlaylistOut } from "../lib/types";
 
@@ -31,6 +32,33 @@ describe("noticeCount", () => {
 
   it("is 0 for a clean playlist", () => {
     expect(noticeCount(playlist({ warnings: [], relaxations: [], history_status: null }), null)).toBe(0);
+  });
+});
+
+describe("noticeCount with a dismissed relaxation notice", () => {
+  it("drops by one when the relaxations were dismissed", () => {
+    expect(noticeCount(NOISY, null, true)).toBe(2);
+    expect(noticeCount(NOISY, null, false)).toBe(3);
+  });
+
+  it("does not go negative for a playlist with no relaxations", () => {
+    expect(noticeCount(playlist({ warnings: ["x"] }), null, true)).toBe(1);
+  });
+});
+
+describe("PlaylistNotices relaxation dismissal", () => {
+  it("hides the relaxation notice while dismissed and keeps the others", () => {
+    render(<PlaylistNotices playlist={NOISY} saveProblem={null} relaxationsDismissed onDismissRelaxations={() => {}} />);
+    expect(screen.queryByText(/Relaxed to fit/)).toBeNull();
+    expect(screen.getByTestId("degraded-notice")).toBeTruthy();
+  });
+
+  it("reports the dismissal to its owner instead of keeping it", () => {
+    const onDismiss = vi.fn();
+    render(<PlaylistNotices playlist={NOISY} saveProblem={null} onDismissRelaxations={onDismiss} />);
+    fireEvent.click(screen.getByLabelText("Dismiss"));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Relaxed to fit/)).toBeTruthy(); // still shown until the owner says so
   });
 });
 

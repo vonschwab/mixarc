@@ -128,3 +128,23 @@ describe("desktop Seeds section", () => {
     expect(screen.getByTestId("centre-stack")).toBeTruthy();
   });
 });
+
+describe("desktop Tracks warning mark", () => {
+  const withRelaxation = {
+    ...STORED_PLAYLIST,
+    relaxations: [{ bridge: "a to b", relaxed: ["min_gap"], severity: "guideline" }],
+  };
+  const foldedTracks = { seedsH: 166, mapH: 224, folded: { seeds: false, map: false, tracks: true }, settingsFoldedWithPlaylist: null };
+
+  it("stops counting a relaxation notice the listener dismissed", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(withRelaxation));
+    localStorage.setItem("pg_centre_layout", JSON.stringify(foldedTracks));
+    await mountApp();
+    expect(screen.getByTestId("tracks-warnings").textContent).toBe("\u26a0 1");
+    fireEvent.click(screen.getByTestId("fold-tracks")); // open
+    fireEvent.click(screen.getByLabelText("Dismiss"));
+    expect(screen.queryByText(/Relaxed to fit/)).toBeNull();
+    fireEvent.click(screen.getByTestId("fold-tracks")); // fold again
+    expect(screen.queryByTestId("tracks-warnings")).toBeNull();
+  });
+});

@@ -2,10 +2,10 @@ import type { ReactNode, Ref } from "react";
 
 /**
  * A foldable section: a header row (fold button + optional right slot) over a body.
- * When the summary and the right slot do not fit on one line the right slot drops to a second
- * line of the header instead of squeezing the summary. The body stays mounted when folded so its state survives. The section sets no
- * overflow and no z-index/opacity/transform, so a suggestion list opened from the
- * header can paint over the section below it.
+ * When the summary and the right slot do not fit on one line, the right slot drops to a second
+ * line of the header instead of squeezing the summary. The body stays mounted when folded so
+ * its state survives. The section sets no overflow and no z-index/opacity/transform, so a
+ * suggestion list opened from the header can paint over the section below it.
  */
 export function Section(p: {
   id: string;
@@ -36,7 +36,8 @@ export function Section(p: {
       data-folded={p.folded ? "" : undefined}
       className={`flex flex-col border-b border-border ${takesRest ? "flex-1" : "shrink-0"}`}
     >
-      {/* relative: the drag bar above overlaps this header by 4 px; the header wins that overlap so a click near its top edge folds. */}
+      {/* relative: the drag bar above overlaps this header by 4 px; the header wins that overlap,
+          so a click near its top edge folds. */}
       <div className="relative flex flex-wrap items-center border-b border-hairline bg-panel">
         <button
           type="button"

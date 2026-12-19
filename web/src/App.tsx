@@ -113,6 +113,8 @@ export default function App() {
   const [unsavedJobId, setUnsavedJobId] = useLocalStorage<string | null>("pg_unsaved_edit", null);
   const unsavedJobRef = useRef(unsavedJobId);
   unsavedJobRef.current = unsavedJobId;
+  // The playlist (by job) whose relaxation notice he dismissed; a new playlist shows it again.
+  const [dismissedRelaxationsFor, setDismissedRelaxationsFor] = useState<string | null>(null);
   const [saveProblem, setSaveProblem] = useState<{ jobId: string; message: string } | null>(null);
   const displayedTrackIds = useMemo(() => playlist?.tracks.map((track) => track.rating_key ?? "") ?? [], [playlist]);
   // Persist the current playlist so it survives a reload; clear on reset.
@@ -412,6 +414,14 @@ export default function App() {
     return <SetupPage status={setupStatus} onSetupComplete={refetchSetupStatus} />;
   }
 
+  const relaxationKey = playlist?.job_id ?? "";
+  const noticeProps = {
+    playlist,
+    saveProblem,
+    relaxationsDismissed: playlist != null && dismissedRelaxationsFor === relaxationKey,
+    onDismissRelaxations: () => setDismissedRelaxationsFor(relaxationKey),
+  };
+
   const trackTable = (stickyHeader: boolean) => (
     <TrackTable
       tracks={playlist?.tracks ?? []}
@@ -445,13 +455,13 @@ export default function App() {
           tidalButtonRef={tidalButton}
         />
       ),
-      warnings: noticeCount(playlist, saveProblem),
+      warnings: noticeCount(playlist, saveProblem, noticeProps.relaxationsDismissed),
     },
     body: (
       <div className="flex h-full min-h-0 flex-col">
         <div className="shrink-0 px-3 empty:hidden"><ReceiptLine receipt={playlist?.receipt} /></div>
-        <div className="max-h-[50%] shrink-0 overflow-y-auto overscroll-contain empty:hidden">
-          <PlaylistNotices playlist={playlist} saveProblem={saveProblem} />
+        <div data-testid="tracks-notices" className="max-h-[50%] shrink-0 overflow-y-auto overscroll-contain empty:hidden">
+          <PlaylistNotices {...noticeProps} />
         </div>
         <div data-testid="tracks-scroll" className="isolate min-h-0 flex-1 overflow-auto overscroll-contain">
           {trackTable(true)}
@@ -479,7 +489,7 @@ export default function App() {
         radioChannelName={playlist?.radio_channel?.name}
         tidalButtonRef={tidalButton}
       />
-      <PlaylistNotices playlist={playlist} saveProblem={saveProblem} />
+      <PlaylistNotices {...noticeProps} />
       <div className="min-h-0 flex-1 overflow-auto overscroll-contain">{trackTable(false)}</div>
     </>
   );

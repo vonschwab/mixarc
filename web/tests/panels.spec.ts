@@ -452,3 +452,45 @@ test("a playlist with a warning shows the mark on the folded Tracks header", asy
   await expect(page.getByTestId("degraded-notice")).toBeVisible();
   await expect(mark).toHaveCount(0);
 });
+
+// ---- Tall notices above the list (Task 6 fix round 1) ----------------------------------------
+
+const MANY_WARNINGS = Array.from({ length: 40 }, (_, i) =>
+  `Warning ${i + 1}: the artist gap rule was broken between tracks ${i + 3} and ${i + 5}, and the per-artist cap was exceeded for an artist whose name is long enough to wrap onto a second line`);
+const WARNED_PLAYLIST = { ...LONG_PLAYLIST, job_id: "j-notices", warnings: MANY_WARNINGS };
+
+for (const [width, height, settingsOpen] of [[1400, 1000, false], [1024, 600, true]] as const) {
+  test(`notices taller than half the Tracks body are capped and scroll alone, at ${width} x ${height}`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    await openSeedsMode(page, {}, WARNED_PLAYLIST);
+    if (settingsOpen) await page.getByTestId("fold-settings").click();
+    const notices = page.getByTestId("tracks-notices");
+    await expect(notices).toBeVisible();
+    const body = await heightOf(page, "body-tracks");
+    const cap = await heightOf(page, "tracks-notices");
+    expect(cap, "the notices take no more than half the body").toBeLessThanOrEqual(Math.floor(body / 2) + 1);
+    expect(await notices.evaluate((el) => el.scrollHeight > el.clientHeight), "the notices have their own scroll").toBe(true);
+    // The list keeps room: at 96 px the body can give it about half (header plus a sliver of a row);
+    // a whole row (69 px) does not fit under notices that are capped at half of 96, so the floor is 40 px.
+    const list = await heightOf(page, "tracks-scroll");
+    expect(list, "the track list is not squeezed out").toBeGreaterThanOrEqual(settingsOpen ? 40 : 120);
+    expect(await page.getByTestId("tracks-scroll").evaluate((el) => el.scrollHeight > el.clientHeight), "the list scrolls").toBe(true);
+
+    // Scrolling the list leaves the notices where they are.
+    const before = await notices.evaluate((el) => ({ top: Math.round(el.getBoundingClientRect().top), scroll: el.scrollTop }));
+    await page.getByTestId("tracks-scroll").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    const after = await notices.evaluate((el) => ({ top: Math.round(el.getBoundingClientRect().top), scroll: el.scrollTop }));
+    expect(after).toEqual(before);
+
+    // Nothing is cut off without a scrollbar: the last warning can be scrolled to inside the wrapper.
+    await notices.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    const visible = await notices.evaluate((el) => {
+      const last = [...el.querySelectorAll('[data-testid="degraded-notice"] .font-mono')].pop()!.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      return last.top >= box.top - 1 && last.bottom <= box.bottom + 1;
+    });
+    expect(visible, "the last warning is reachable inside the notices").toBe(true);
+    await notices.evaluate((el) => { el.scrollTop = 0; });
+    await page.screenshot({ path: testInfo.outputPath(`tall-notices-${width}.png`) });
+  });
+}

@@ -1,14 +1,13 @@
-import { useState } from "react";
 import type { RelaxationEntry } from "../lib/types";
 
 interface RelaxationNoticeProps {
   relaxations: RelaxationEntry[];
+  /** The owner hides the notice (and stops counting it); this component keeps no state of its own. */
+  onDismiss?: () => void;
 }
 
-export function RelaxationNotice({ relaxations }: RelaxationNoticeProps) {
-  const [dismissed, setDismissed] = useState(false);
-
-  if (!relaxations || relaxations.length === 0 || dismissed) return null;
+export function RelaxationNotice({ relaxations, onDismiss }: RelaxationNoticeProps) {
+  if (!relaxations || relaxations.length === 0) return null;
 
   const hasInvariant = relaxations.some((r) => r.severity === "invariant");
 
@@ -33,7 +32,7 @@ export function RelaxationNotice({ relaxations }: RelaxationNoticeProps) {
         ))}
       </div>
       <button
-        onClick={() => setDismissed(true)}
+        onClick={onDismiss}
         aria-label="Dismiss"
         className="shrink-0 text-muted hover:text-text leading-none"
       >
