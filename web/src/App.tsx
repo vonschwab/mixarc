@@ -16,6 +16,7 @@ import { useWorkerEvents } from "./lib/ws";
 import { useJobReconcile } from "./lib/useJobReconcile";
 import { useLocalStorage } from "./lib/useLocalStorage";
 import { useMediaQuery } from "./lib/useMediaQuery";
+import { useCentreLayout } from "./lib/useCentreLayout";
 import type { CandidateOut, GenerateRequestBody, JobOut, Mode, PlaylistOut, SeedPositions, SeedTrack, SetupStatus, TrackOut, WsEvent } from "./lib/types";
 import { sanitizeSeedLocks, toggleSeedLock, type SeedLockSlot } from "./lib/seedLocks";
 import { TrackContextMenu, type MenuTarget } from "./components/TrackContextMenu";
@@ -142,6 +143,7 @@ export default function App() {
     if (!desktopRef.current) setControlsOpen(false);
   }, [setUnsavedJobId]);
   const controlsCollapsed = !isDesktop && !controlsOpen && playlist != null;
+  const { settingsFolded, toggleSettings } = useCentreLayout(playlist != null);
   const [logs, setLogs] = useState<string[]>([]);
   const logRequest = useRef(0);
   // The Jobs list is the server's list (live jobs plus saved playlists); nothing is
@@ -481,7 +483,7 @@ export default function App() {
               {/* Hidden, not unmounted: the form state must survive the collapse. */}
               <div className={controlsCollapsed || (!isDesktop && busy)
                 ? "hidden"
-                : isDesktop ? "contents" : "flex min-h-0 flex-1 flex-col"}>
+                : isDesktop ? "shrink-0" : "flex min-h-0 flex-1 flex-col"}>
                 <GenerateControls
                   mode={mode}
                   onModeChange={setMode}
@@ -491,6 +493,10 @@ export default function App() {
                   onSubmit={submit}
                   busy={busy}
                   mobile={!isDesktop}
+                  fold={isDesktop ? { folded: settingsFolded, onToggle: toggleSettings } : undefined}
+                  playlistRequest={isDesktop
+                    ? (busy ? null : (jobs.find((j) => j.job_id === playlist?.job_id)?.request_params ?? null))
+                    : undefined}
                 >
                   {mode === "seeds" && (
                     <SeedTrackSection

@@ -1,0 +1,103 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
+
+// Desktop centre column: Settings folds to a reminder line, and the choice is remembered.
+
+const fixtures = vi.hoisted(() => {
+  const impl: Record<string, ReturnType<typeof vi.fn>> = {
+    generate: vi.fn(async () => ({ job_id: "j-1" })),
+    jobs: vi.fn(async () => []),
+    autocomplete: vi.fn(async () => ({ items: [], has_more: false })),
+  };
+  const api = new Proxy(impl, {
+    get: (t, p: string) => (t[p] ??= vi.fn(async () => ({}))),
+  });
+  return { api: api as typeof impl };
+});
+
+vi.mock("./lib/api", () => ({ api: fixtures.api }));
+
+import App from "./App";
+
+class DeadWebSocket {
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  readyState = 0;
+  constructor() {}
+  send() {}
+  close() {}
+}
+
+const STORED_PLAYLIST = {
+  name: "Acetone — mix",
+  track_count: 1,
+  job_id: "j-1",
+  tracks: [
+    { position: 0, rating_key: "t1", artist: "Acetone", title: "Sundown", album: "York Blvd", duration_ms: 1000, file_path: "x/y.flac", genres: [] },
+  ],
+  metrics: {},
+};
+
+async function mountApp() {
+  const view = render(<App />);
+  // Flush the setup gate: until getSetupStatus resolves the generator tree is not mounted.
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  return view;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", DeadWebSocket);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  Element.prototype.scrollIntoView = () => {};
+  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    matches: true,
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })) as unknown as typeof window.matchMedia;
+  localStorage.clear();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+describe("desktop Settings fold", () => {
+  it("starts open when there is no playlist", async () => {
+    await mountApp();
+    expect(screen.getByTestId("fold-settings").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("starts folded when a playlist is on screen", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(STORED_PLAYLIST));
+    await mountApp();
+    expect(screen.getByTestId("fold-settings").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByTestId("settings-summary")).toBeTruthy();
+  });
+
+  it("remembers the listener's choice across a reload", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(STORED_PLAYLIST));
+    const view = await mountApp();
+    fireEvent.click(screen.getByTestId("fold-settings"));
+    expect(screen.getByTestId("fold-settings").getAttribute("aria-expanded")).toBe("true");
+    view.unmount();
+    await mountApp();
+    expect(screen.getByTestId("fold-settings").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps an artist typed before folding", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(STORED_PLAYLIST));
+    await mountApp();
+    fireEvent.click(screen.getByTestId("fold-settings")); // open
+    fireEvent.change(screen.getByTestId("seed-input"), { target: { value: "Acetone" } });
+    fireEvent.click(screen.getByTestId("fold-settings")); // fold
+    fireEvent.click(screen.getByTestId("fold-settings")); // open again
+    expect((screen.getByTestId("seed-input") as HTMLInputElement).value).toBe("Acetone");
+  });
+});

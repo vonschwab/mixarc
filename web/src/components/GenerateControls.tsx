@@ -10,6 +10,7 @@ import { GenreAutocomplete } from "./GenreAutocomplete";
 import { RadioChannelControl } from "./RadioChannelControl";
 import { RadioProgrammingSummary } from "./RadioProgrammingSummary";
 import { btnCompact, btnPrimary, toolbarLabel } from "../lib/ui";
+import { sameRequest, summarizeFolded } from "../lib/settingsSummary";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -76,6 +77,8 @@ export function GenerateControls({
   onSubmit,
   busy,
   mobile = false,
+  fold,
+  playlistRequest,
   children,
 }: {
   mode: Mode;
@@ -90,6 +93,12 @@ export function GenerateControls({
   onSubmit: (body: GenerateRequestBody) => void;
   busy: boolean;
   mobile?: boolean;
+  // Desktop only: lets the optional rows fold away behind a one-line reminder. The rows stay
+  // mounted while folded, so nothing typed in them is lost.
+  fold?: { folded: boolean; onToggle: () => void };
+  // The request that made the playlist on screen (null = not known). When the controls no
+  // longer match it, a "Changed since this playlist" tag shows beside Generate.
+  playlistRequest?: Record<string, unknown> | null;
   children?: React.ReactNode;
 }) {
   const [seed, setSeed] = useLocalStorage("pg_seed_text", "");
@@ -99,6 +108,8 @@ export function GenerateControls({
   // Bumped when the Archives dialog changes a channel's rules or history, so the
   // programming readout below re-reads them.
   const [radioRevision, setRadioRevision] = useState(0);
+  // The selected channel's name, reported by the channel control once its list has loaded.
+  const [radioChannelName, setRadioChannelName] = useState<string | null>(null);
   const DIAL_DEFAULTS = { range: "open", flow: "normal", pace: "natural" } as const;
   // Forward-migrate dial values saved before the 2026-07-06 Flow/Pace rename so a
   // stale localStorage entry can't silently no-op or leave a detent un-highlighted.
@@ -320,7 +331,7 @@ export function GenerateControls({
   // Shared visual style for the artist-name input and the genre autocomplete input.
   const inputClassName = "w-full min-w-0 bg-well border border-border rounded text-xs text-text px-2.5 py-[3px] pointer-coarse:min-h-9";
 
-  function submit(epoch: number = seedEpoch) {
+  function buildBody(epoch: number): GenerateRequestBody {
     // Only non-blank extra chips count, and only in artist mode. Kept empty
     // (=> `artists` omitted below, and JSON.stringify drops undefined keys)
     // for the plain single-artist case so that request is byte-identical to
@@ -329,7 +340,7 @@ export function GenerateControls({
     // Only locks of staged seeds are sent, and only in seeds mode; the field is
     // left out entirely when nothing is locked.
     const seedLocks = mode === "seeds" ? sanitizeSeedLocks(seedPositions, seedTrackIds) : {};
-    const body: GenerateRequestBody = {
+    return {
       mode,
       tracks,
       ...(radioChannel ? { radio_channel_id: radioChannel } : {}),
@@ -358,8 +369,16 @@ export function GenerateControls({
       seed_epoch: epoch,
       steering_tags: (mode === "artist" || mode === "seeds") && steeringTags.length ? steeringTags : undefined,
     };
-    onSubmit(body);
   }
+
+  function submit(epoch: number = seedEpoch) {
+    onSubmit(buildBody(epoch));
+  }
+
+  const changedSincePlaylist = playlistRequest != null && !sameRequest(buildBody(seedEpoch), playlistRequest);
+  const folded = fold?.folded === true;
+  // Only the rows that exist in this mode: the Artist-options row is Artist mode's alone.
+  const settingsRows = ["settings-row-radio", ...(mode === "artist" ? ["settings-row-artist"] : []), "settings-row-freshness"].join(" ");
 
   const generate = (
     <button
@@ -379,6 +398,22 @@ export function GenerateControls({
       {/* Mode and seed stay together as the actions wrap. */}
       <div className="flex flex-wrap items-start bg-panel border-b border-hairline">
         <div className="flex min-w-0 flex-[1_1_17rem] items-start">
+
+          {fold && (
+            <Cell className="pr-0">
+              <button
+                type="button"
+                data-testid="fold-settings"
+                aria-expanded={!folded}
+                aria-controls={settingsRows}
+                onClick={fold.onToggle}
+                className={`${btnCompact} min-h-6`}
+                title={folded ? "Show all the settings" : "Fold the settings to a reminder line"}
+              >
+                Settings {folded ? "▸" : "▾"}
+              </button>
+            </Cell>
+          )}
 
           {/* Mode selector */}
           <Cell className="pr-2">
@@ -589,6 +624,13 @@ export function GenerateControls({
             </select>
           </Cell>
         )}
+        {changedSincePlaylist && (
+          <Cell>
+            <span data-testid="settings-changed" className="text-xs text-warn whitespace-nowrap">
+              Changed since this playlist
+            </span>
+          </Cell>
+        )}
         {!mobile && <Cell>{generate}</Cell>}
         {(mode === "artist" || mode === "genre") && (
           <Cell>
@@ -614,10 +656,13 @@ export function GenerateControls({
         </Cell>
       </div>
 
-      <div className="bg-panel2 border-b border-hairline">
+      <div
+        {...(fold ? { id: "settings-row-radio", "data-testid": "settings-row-radio" } : {})}
+        className={`bg-panel2 border-b border-hairline${folded ? " hidden" : ""}`}
+      >
         <Cell>
           <RadioChannelControl value={radioChannel} onChange={setRadioChannel} selectClass={SEL}
-            onHistoryChange={() => setRadioRevision((n) => n + 1)} />
+            onHistoryChange={() => setRadioRevision((n) => n + 1)} onNameChange={setRadioChannelName} />
         </Cell>
         <RadioProgrammingSummary
           channel={radioChannel}
@@ -630,7 +675,10 @@ export function GenerateControls({
 
       <div id="advanced-controls-region" data-testid="advanced-controls" className={showMore ? "" : "@max-md:hidden"}>
         {mode === "artist" && (
-          <div className="flex flex-wrap items-center bg-panel2 border-b border-hairline">
+          <div
+            {...(fold ? { id: "settings-row-artist", "data-testid": "settings-row-artist" } : {})}
+            className={folded ? "hidden" : "flex flex-wrap items-center bg-panel2 border-b border-hairline"}
+          >
             <Cell>
               <Lbl title="Target share of the playlist from the seed artist. Very Low ≈ 5%, Low ≈ 10%, Medium ≈ 12%, High ≈ 20%, Very High ≈ 33%.">
                 artist presence
@@ -765,8 +813,24 @@ export function GenerateControls({
         </Cell>
       </div>
 
+      {/* Folded: one line that says what the hidden rows hold. */}
+      {folded && fold && (
+        <button
+          type="button"
+          data-testid="settings-summary"
+          onClick={fold.onToggle}
+          title="Show all the settings"
+          className="block w-full min-h-6 pointer-coarse:min-h-11 border-b border-hairline bg-bg px-3 py-1 text-left text-xs text-muted hover:text-text"
+        >
+          {summarizeFolded(buildBody(seedEpoch), { radioChannelName })}
+        </button>
+      )}
+
       {/* ── Freshness + spacing ──────────────────────────────────────────── */}
-      <div className="flex flex-wrap items-center bg-bg">
+      <div
+        {...(fold ? { id: "settings-row-freshness", "data-testid": "settings-row-freshness" } : {})}
+        className={folded ? "hidden" : "flex flex-wrap items-center bg-bg"}
+      >
         <Cell>
           <label
             className="flex items-center gap-1.5 cursor-pointer select-none"

@@ -17,9 +17,11 @@ interface Props {
   selectClass: string;
   /** Called after a channel's rules or finalized history change. */
   onHistoryChange?: () => void;
+  /** Reports the selected channel's name (null when none is selected or the list has not loaded). */
+  onNameChange?: (name: string | null) => void;
 }
 
-export function RadioChannelControl({ value, onChange, selectClass, onHistoryChange }: Props) {
+export function RadioChannelControl({ value, onChange, selectClass, onHistoryChange, onNameChange }: Props) {
   const id = useId();
   const [channels, setChannels] = useState<RadioChannel[]>([]);
   const [open, setOpen] = useState(false);
@@ -66,6 +68,8 @@ export function RadioChannelControl({ value, onChange, selectClass, onHistoryCha
   }
 
   const selected = channels.find((channel) => channel.id === value);
+  const selectedName = selected?.name ?? null;
+  useEffect(() => { onNameChange?.(selectedName); }, [selectedName, onNameChange]);
   const savedRules = channels.find((channel) => channel.id === archiveChannel)?.rules ?? DEFAULT_RADIO_RULES;
   const rules = rulesDraft?.channel === archiveChannel ? rulesDraft.rules : savedRules;
   const rulesDirty = JSON.stringify(rules) !== JSON.stringify(savedRules);
