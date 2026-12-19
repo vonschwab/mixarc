@@ -1452,6 +1452,10 @@ class PlaylistGenerator:
         Invariant: recency filtering must occur pre-order (candidate selection).
         After DS ordering completes, we validate only; we never filter/drop/reorder.
         """
+        # The playlist Map marks seeds from this set; recorded here so no call site can forget it.
+        if getattr(self, "_last_ds_report", None) is not None:
+            self._last_ds_report["pier_seed_ids"] = sorted(str(t) for t in exempt_pier_track_ids)
+
         ordered_ids: List[str] = []
         for t in ordered_tracks:
             tid = t.get("rating_key") or t.get("id") or t.get("track_id")

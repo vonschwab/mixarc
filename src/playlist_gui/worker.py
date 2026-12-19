@@ -1176,6 +1176,7 @@ def _enrich_replacement_candidates(
     candidates: list[dict[str, Any]], cache: _LastGenerationCache
 ) -> list[dict[str, Any]]:
     from src.playlist.identity_keys import identity_keys_for_index
+    from src.playlist_gui.map_fields import stamp_energy
 
     track_ids = [str(candidate.get("track_id")) for candidate in candidates]
     display_rows = _fetch_replacement_display_rows(track_ids, cache.db_path)
@@ -1198,6 +1199,7 @@ def _enrich_replacement_candidates(
         if cache.artifact_bundle is not None:
             entry["artist_key"] = identity_keys_for_index(cache.artifact_bundle, entry["index"]).artist_key
         enriched.append(entry)
+    stamp_energy(enriched, artifact_path=cache.artifact_path)  # entries carry rating_key (set above)
     return enriched
 
 
@@ -1872,6 +1874,19 @@ def handle_generate_playlist(cmd_data: Dict[str, Any]) -> None:
                         "genres": genres,
                         "transition_score": edge.get("T"),
                     })
+
+                # Playlist Map: library-wide energy + seed flag on every track.
+                from src.playlist_gui.map_fields import stamp_map_fields
+                stamp_map_fields(
+                    formatted_tracks,
+                    pier_seed_ids=ds_report.get("pier_seed_ids"),
+                    artifact_path=ds_report.get("artifact_path"),
+                )
+                emit_log(
+                    "INFO",
+                    f"Map fields: {sum(t['energy'] is not None for t in formatted_tracks)}/{len(formatted_tracks)} "
+                    f"tracks with energy, {sum(t['is_seed'] is True for t in formatted_tracks)} seeds marked",
+                )
 
                 # Oops, All Bangers: annotate each track with its Last.fm popularity rank
                 # (sets track['popularity_rank']) and log it, when Bangers is on.

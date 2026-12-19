@@ -90,6 +90,10 @@ class TrackOut(BaseModel):
     transition_score: Optional[float] = None
     popularity_rank: Optional[int] = None  # Oops All Bangers: Last.fm rank (1-based), or null
     bpm: Optional[float] = None  # perceptual BPM; the GUI refreshes Pace from it after a swap
+    # Playlist Map: library-wide energy z-score and the seed flag. None = not known
+    # (a playlist from before the Map, or a report without pier_seed_ids).
+    energy: Optional[float] = None
+    is_seed: Optional[bool] = None
     genres: list[str] = Field(default_factory=list)
 
 
@@ -146,6 +150,8 @@ class PlaylistOut(BaseModel):
                 transition_score=t.get("transition_score"),
                 popularity_rank=t.get("popularity_rank"),
                 bpm=t.get("bpm"),
+                energy=t.get("energy"),
+                is_seed=t.get("is_seed"),
                 genres=t.get("genres", []),
             )
             for t in tracks_raw
@@ -215,6 +221,7 @@ class CandidateOut(BaseModel):
     incoming_transition: Optional[float] = None
     outgoing_transition: Optional[float] = None
     bpm: Optional[float] = None
+    energy: Optional[float] = None  # library-wide z-score, for the playlist Map's preview
     # file_path is the identity the Plex/M3U exporters resolve on; it must reach the
     # GUI so a replacement stamps the new track's path onto the playlist. Without it
     # the export resolves the OLD track's path and the replacement is lost.
@@ -247,6 +254,7 @@ class ReplaceSuggestionsResponse(BaseModel):
                 incoming_transition=c.get("t_prev"),
                 outgoing_transition=c.get("t_next"),
                 bpm=c.get("perceptual_bpm"),
+                energy=c.get("energy"),
                 file_path=str(c.get("file_path", "") or ""),
                 duration_ms=int(c.get("duration_ms", 0) or 0),
             )

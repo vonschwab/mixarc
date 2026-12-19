@@ -19,12 +19,14 @@ _TRACKS = [
      "title": "Sundown", "album": "Cindy", "duration_ms": 200000, "file_path": "/0.flac",
      "sonic_similarity": 0.91, "genre_similarity": 0.8,
      "sonic_similarity_components": None, "genre_similarity_components": None,
-     "genres": ["slowcore"], "transition_score": 0.62, "popularity_rank": None, "bpm": None},
+     "genres": ["slowcore"], "transition_score": 0.62, "popularity_rank": None, "bpm": None,
+     "is_seed": True, "energy": -0.4},
     {"position": 1, "rating_key": "k1", "artist": "Mazzy Star", "artist_key": "mazzy star",
      "title": "Taxi", "album": "So Tonight", "duration_ms": 210000, "file_path": "/1.flac",
      "sonic_similarity": 0.87, "genre_similarity": 0.7,
      "sonic_similarity_components": None, "genre_similarity_components": None,
-     "genres": ["dreampop"], "transition_score": None, "popularity_rank": None, "bpm": None},
+     "genres": ["dreampop"], "transition_score": None, "popularity_rank": None, "bpm": None,
+     "is_seed": True, "energy": 0.6},
 ]
 
 # Live-album marks survive across commands like the real worker's yaml file does.
@@ -81,7 +83,8 @@ def _playlist():
     for i in range(len(tracks), int(os.environ.get("FAKE_WORKER_PLAYLIST_TRACKS", "0"))):
         tracks.append({**_TRACKS[1], "position": i, "rating_key": f"k{i}", "artist": f"Artist {i}",
                        "artist_key": f"artist {i}", "title": f"Song {i}", "file_path": f"/{i}.flac",
-                       "transition_score": round(0.5 + i / 100, 2)})
+                       "transition_score": round(0.5 + i / 100, 2),
+                       "is_seed": False, "energy": round(((i * 37) % 21 - 10) / 10, 1)})
     metrics = _metrics(tracks)
     return {
         "name": "Fake Playlist", "track_count": len(tracks), "tracks": tracks,
