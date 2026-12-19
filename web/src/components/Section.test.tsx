@@ -114,4 +114,17 @@ describe("Section", () => {
     expect(cls).not.toContain("overflow-hidden");
     expect(cls).not.toMatch(/\bz-\d|\bisolate\b|\bopacity-|\btransform\b/);
   });
+
+  it("keeps the fold button 44 px tall on any pointer when asked, and leaves other sections alone", () => {
+    renderSection({ tallHeader: true });
+    const tall = screen.getByTestId("fold-x").className.split(/\s+/);
+    expect(tall).toContain("min-h-11");
+    expect(tall).not.toContain("min-h-9");
+    cleanup();
+    renderSection();
+    const plain = screen.getByTestId("fold-x").className.split(/\s+/);
+    expect(plain).toContain("min-h-9");
+    expect(plain).toContain("pointer-coarse:min-h-11");
+    expect(plain).not.toContain("min-h-11");
+  });
 });

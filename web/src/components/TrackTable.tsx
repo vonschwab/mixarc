@@ -6,7 +6,7 @@ import {
   useReactTable,
   type SortingState,
 } from "@tanstack/react-table";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TrackOut } from "../lib/types";
 import { usePlayer } from "../contexts/PlayerContext";
 import { formatDuration } from "../lib/duration";
@@ -23,10 +23,27 @@ export interface TrackTableProps {
   onContextAction?: (track: TrackOut, index: number, x: number, y: number) => void;
   // The column headers stick to the top of the scroll area that holds the table.
   stickyHeader?: boolean;
+  // Rows (by playlist order, inclusive) the Map has picked. They are marked and, when the range
+  // changes, the first one is scrolled into view.
+  highlight?: { start: number; end: number } | null;
+  // A click on a row, with the track's index in the playlist (not its place in a sorted table).
+  onRowSelect?: (index: number) => void;
 }
 
-export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader }: TrackTableProps) {
+export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader, highlight, onRowSelect }: TrackTableProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const start = highlight?.start ?? null;
+  const end = highlight?.end ?? null;
+  useEffect(() => {
+    if (start === null) return;
+    const table = tableRef.current;
+    const row = table?.querySelector<HTMLElement>(`tr[data-index="${start}"]`);
+    if (!table || !row || typeof row.scrollIntoView !== "function") return;
+    // A pinned header covers the top of the scroll box: keep the row clear of it.
+    row.style.scrollMarginTop = stickyHeader ? `${table.tHead?.offsetHeight ?? 0}px` : "";
+    row.scrollIntoView({ block: "nearest" });
+  }, [start, end, stickyHeader]);
   const player = usePlayer();
   // Fewer genre chips on the narrow phone column; the rest fold into "+N".
   const isDesktop = useMediaQuery("(min-width: 1024px)");
@@ -159,7 +176,7 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader 
 
   return (
     <div className="@container">
-      <table className="w-full text-left" data-testid="track-table">
+      <table ref={tableRef} className="w-full text-left" data-testid="track-table">
         <thead>
           {table.getHeaderGroups().map((hg) => (
             <tr key={hg.id} className="border-b border-border">
@@ -183,16 +200,20 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader 
         <tbody>
           {table.getRowModel().rows.map((r) => {
             const isCurrent = player.current?.rating_key === r.original.rating_key;
+            const marked = start !== null && end !== null && r.index >= start && r.index <= end;
             return (
               <tr
                 key={r.id}
+                data-index={r.index}
+                data-highlighted={marked ? "true" : undefined}
+                onClick={onRowSelect ? () => onRowSelect(r.index) : undefined}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   onContextAction?.(r.original, r.index, e.clientX, e.clientY);
                 }}
-                className={`group border-b border-hairline ${
-                  isCurrent ? "bg-rowsel" : "odd:bg-panel2 hover:bg-rowsel"
-                }`}
+                className={`group border-b border-hairline ${onRowSelect ? "cursor-pointer" : ""} ${
+                  isCurrent || marked ? "bg-rowsel" : "odd:bg-panel2 hover:bg-rowsel"
+                } ${marked ? "[&>td:first-child]:shadow-[inset_3px_0_0_var(--color-accent)]" : ""}`}
               >
                 {r.getVisibleCells().map((cell) => {
                   const extra = (cell.column.columnDef.meta as { cellClass?: string } | undefined)?.cellClass ?? "";

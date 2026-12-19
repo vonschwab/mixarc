@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { TrackTable } from "./TrackTable";
 import { PlayerProvider } from "../contexts/PlayerContext";
@@ -106,5 +106,77 @@ describe("TrackTable sticky header", () => {
       </PlayerProvider>,
     );
     for (const th of headers()) expect(th.className.split(/\s+/)).not.toContain("sticky");
+  });
+});
+
+describe("TrackTable highlight", () => {
+  const four = () => ["Alpha", "Bravo", "Charlie", "Delta"].map((title, position) => track({ position, title, artist: `Artist ${position}`, duration_ms: 100_000 * (4 - position) }));
+  const highlighted = () => screen.getAllByRole("row").slice(1).filter((r) => r.getAttribute("data-highlighted") === "true");
+  const titles = (rows: HTMLElement[]) => rows.map((r) => ["Alpha", "Bravo", "Charlie", "Delta"].find((t) => r.textContent?.includes(t)));
+
+  it("marks exactly the rows inside the range, with a visible highlight", () => {
+    render(<PlayerProvider><TrackTable tracks={four()} highlight={{ start: 1, end: 2 }} /></PlayerProvider>);
+    expect(titles(highlighted())).toEqual(["Bravo", "Charlie"]);
+    expect(highlighted()[0].className).toContain("bg-rowsel");
+    expect(highlighted()[0].className).toContain("shadow-[inset_3px_0_0_var(--color-accent)]");
+  });
+
+  it("marks nothing without a range", () => {
+    render(<PlayerProvider><TrackTable tracks={four()} /></PlayerProvider>);
+    expect(highlighted()).toHaveLength(0);
+  });
+
+  it("follows the tracks, not the row positions, when the table is sorted", () => {
+    render(<PlayerProvider><TrackTable tracks={four()} highlight={{ start: 1, end: 2 }} /></PlayerProvider>);
+    fireEvent.click(screen.getByText("Length")); // longest first, which is the order it already has
+    fireEvent.click(screen.getByText("Length")); // shortest first: the rows are now in reverse
+    const order = screen.getAllByRole("row").slice(1).map((r) => ["Alpha", "Bravo", "Charlie", "Delta"].find((t) => r.textContent?.includes(t)));
+    expect(order).not.toEqual(["Alpha", "Bravo", "Charlie", "Delta"]);
+    expect(titles(highlighted()).sort()).toEqual(["Bravo", "Charlie"]);
+  });
+
+  it("reports the original index of a clicked row, even after sorting", () => {
+    const onRowSelect = vi.fn();
+    render(<PlayerProvider><TrackTable tracks={four()} onRowSelect={onRowSelect} /></PlayerProvider>);
+    fireEvent.click(screen.getAllByRole("row")[4]);
+    expect(onRowSelect).toHaveBeenCalledWith(3);
+    fireEvent.click(screen.getByText("Length"));
+    fireEvent.click(screen.getByText("Length"));
+    const first = screen.getAllByRole("row")[1];
+    const expectedIndex = ["Alpha", "Bravo", "Charlie", "Delta"].findIndex((t) => first.textContent?.includes(t));
+    fireEvent.click(first);
+    expect(onRowSelect).toHaveBeenLastCalledWith(expectedIndex);
+  });
+
+  it("does not report a click on the play button or the row menu", () => {
+    const onRowSelect = vi.fn();
+    render(<PlayerProvider><TrackTable tracks={four()} onRowSelect={onRowSelect} onContextAction={() => {}} /></PlayerProvider>);
+    fireEvent.click(screen.getAllByTestId("play-btn")[2]);
+    fireEvent.click(screen.getAllByTestId("kebab-btn")[2]);
+    expect(onRowSelect).not.toHaveBeenCalled();
+  });
+
+  it("scrolls the first row of a new range into view, clear of a pinned header", () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const view = render(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={null} /></PlayerProvider>);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={{ start: 2, end: 3 }} /></PlayerProvider>);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoView.mock.contexts[0]).toBe(screen.getAllByRole("row")[3]);
+    // A pinned header covers the top of the scroll box: the row keeps a margin of its height.
+    expect((scrollIntoView.mock.contexts[0] as HTMLElement).style.scrollMarginTop).toMatch(/px$/);
+    // The same range again, or a range cleared, does not scroll.
+    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={{ start: 2, end: 3 }} /></PlayerProvider>);
+    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={null} /></PlayerProvider>);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+
+  it("does not fail where the browser has no scrollIntoView", () => {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    const view = render(<PlayerProvider><TrackTable tracks={four()} highlight={null} /></PlayerProvider>);
+    expect(() => view.rerender(<PlayerProvider><TrackTable tracks={four()} highlight={{ start: 1, end: 1 }} /></PlayerProvider>)).not.toThrow();
   });
 });

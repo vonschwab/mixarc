@@ -20,9 +20,10 @@ test("controls collapse after generation so the playlist owns the screen", async
   await generate(page);
   await expect(page.getByTestId("controls-summary")).toBeVisible();
   await expect(page.getByTestId("seed-input")).toBeHidden();
-  // The playlist starts in the top third of the screen, not below the fold.
+  // The playlist starts in the top third of the screen, not below the fold. The Map strip's
+  // 44 px header (folded) sits above the table, so the limit is 300 + 44.
   const table = await page.getByTestId("track-table").boundingBox();
-  expect(table!.y).toBeLessThan(300);
+  expect(table!.y).toBeLessThan(300 + 44);
 });
 
 test("the summary bar reopens the controls with form state intact", async ({ page }) => {

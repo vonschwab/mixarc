@@ -5,6 +5,8 @@ import { AdvancedPanel } from "./components/AdvancedPanel";
 import { GenerateControls } from "./components/GenerateControls";
 import { SeedTrackSection } from "./components/SeedTrackSection";
 import { CentreStack } from "./components/CentreStack";
+import { PlaylistMap } from "./components/PlaylistMap";
+import { Section } from "./components/Section";
 import { TrackTable } from "./components/TrackTable";
 import { ExportButtons, PlaylistStats, QualityStats, ReceiptLine } from "./components/QualityStats";
 import { PlaylistNotices, noticeCount } from "./components/PlaylistNotices";
@@ -33,6 +35,7 @@ import { ExportM3U8Dialog } from "./components/ExportM3U8Dialog";
 import { GeneratingIndicator } from "./components/GeneratingIndicator";
 import { defaultPlaylistName, defaultRadioShowName } from "./lib/playlistName";
 import { replacePlaylistTrack } from "./lib/playlistEdit";
+import { buildMapModel, selectionRange, type MapSelection } from "./lib/playlistMap";
 import { createPlaylistSaver, type SaveOutcome } from "./lib/playlistSaver";
 import SetupPage from "./components/SetupPage";
 
@@ -45,6 +48,29 @@ function loadStoredPlaylist(): PlaylistOut | null {
   } catch {
     return null;
   }
+}
+
+// The phone's Map: a display-only strip under the notices. It starts folded every time it appears
+// (nothing is remembered), has no drag bar, and its dots are not targets (they could not be 24 px).
+function PhoneMap(p: { tracks: TrackOut[]; summary: string }) {
+  const [folded, setFolded] = useState(true);
+  return (
+    <div className="shrink-0">
+      <Section
+        id="map-phone"
+        title="Map"
+        summary={p.summary}
+        folded={folded}
+        onToggle={() => setFolded((f) => !f)}
+        bodyHeight={160}
+        bodyMin={160}
+        bodyScrolls={false}
+        tallHeader
+      >
+        <PlaylistMap tracks={p.tracks} selection={null} onSelect={() => {}} interactive={false} />
+      </Section>
+    </div>
+  );
 }
 
 const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
@@ -116,6 +142,10 @@ export default function App() {
   // The playlist (by job) whose relaxation notice he dismissed; a new playlist shows it again.
   const [dismissedRelaxationsFor, setDismissedRelaxationsFor] = useState<string | null>(null);
   const [saveProblem, setSaveProblem] = useState<{ jobId: string; message: string } | null>(null);
+  // What the Map has picked (a seed, a bridge or a track). A different playlist clears it (see
+  // showPlaylist); a replacement keeps the same playlist, so the pick stays on its slot.
+  const [mapSelection, setMapSelection] = useState<MapSelection | null>(null);
+  const mapModel = useMemo(() => buildMapModel(playlist?.tracks ?? []), [playlist]);
   const displayedTrackIds = useMemo(() => playlist?.tracks.map((track) => track.rating_key ?? "") ?? [], [playlist]);
   // Persist the current playlist so it survives a reload; clear on reset.
   useEffect(() => {
@@ -141,6 +171,7 @@ export default function App() {
     // Whatever was only on screen is gone now, so there is nothing left to warn about.
     if (unsavedJobRef.current) setUnsavedJobId(null);
     setSaveProblem(null);
+    setMapSelection(null);
     setPlaylist({ ...pl, job_id: jobId });
     if (!desktopRef.current) setControlsOpen(false);
   }, [setUnsavedJobId]);
@@ -422,14 +453,28 @@ export default function App() {
     onDismissRelaxations: () => setDismissedRelaxationsFor(relaxationKey),
   };
 
-  const trackTable = (stickyHeader: boolean) => (
+  const trackTable = (desktop: boolean) => (
     <TrackTable
       tracks={playlist?.tracks ?? []}
       blacklisted={blacklisted}
       onContextAction={openMenu}
-      stickyHeader={stickyHeader}
+      stickyHeader={desktop}
+      highlight={desktop ? selectionRange(mapModel, mapSelection) : null}
+      onRowSelect={desktop ? (index) => setMapSelection({ kind: "track", index }) : undefined}
     />
   );
+
+  // "30 tracks · weakest handoff 0.47"; no score, no second half.
+  const mapSummary = playlist
+    ? `${playlist.tracks.length} ${playlist.tracks.length === 1 ? "track" : "tracks"}${
+      mapModel.weakest !== null ? ` \u00b7 weakest handoff ${mapModel.weakest.toFixed(2)}` : ""}`
+    : "";
+  const desktopMap = playlist
+    ? {
+      summary: mapSummary,
+      body: <PlaylistMap tracks={playlist.tracks} selection={mapSelection} onSelect={setMapSelection} />,
+    }
+    : null;
 
   // Desktop: the Tracks section. The header carries the stats and the exports; the body is the
   // receipt line, the notices and the one scroll area that holds the table.
@@ -490,6 +535,7 @@ export default function App() {
         tidalButtonRef={tidalButton}
       />
       <PlaylistNotices {...noticeProps} />
+      {playlist && <PhoneMap tracks={playlist.tracks} summary={mapSummary} />}
       <div className="min-h-0 flex-1 overflow-auto overscroll-contain">{trackTable(false)}</div>
     </>
   );
@@ -613,6 +659,7 @@ export default function App() {
                     : null}
                   busy={busy}
                   busyStatus={logs[logs.length - 1]}
+                  map={desktopMap}
                   tracks={tracksSection}
                 />
               ) : phoneBelowControls}

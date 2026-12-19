@@ -129,3 +129,53 @@ describe("desktop never collapses", () => {
     expect(screen.queryByTestId("controls-summary")).toBeNull();
   });
 });
+
+describe("the phone's Map strip", () => {
+  const stored = {
+    name: "Mapped mix", track_count: 3, job_id: "j-1", metrics: {},
+    tracks: [0, 1, 2].map((position) => ({
+      position, rating_key: `m${position}`, artist: `Artist ${position}`, title: `Song ${position}`, album: "Album",
+      duration_ms: 1000, file_path: `x/${position}.flac`, genres: [], is_seed: position !== 1, energy: position / 2,
+      transition_score: position === 0 ? null : 0.5,
+    })),
+  };
+
+  async function openOnPhone() {
+    Reflect.deleteProperty(window, "matchMedia"); // an earlier test installed a desktop one; no matchMedia = phone
+    localStorage.setItem("pg_current_playlist", JSON.stringify(stored));
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByTestId("tab-mobile-playlist"));
+  }
+
+  it("is folded and display-only, with a tall header, between the notices and the table", async () => {
+    await openOnPhone();
+    const fold = screen.getByTestId("fold-map-phone");
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    expect(fold.className.split(/\s+/)).toContain("min-h-11");
+    expect(fold.textContent).toContain("3 tracks \u00b7 weakest handoff 0.50");
+    expect(screen.getByTestId("body-map-phone").hasAttribute("hidden")).toBe(true);
+    expect(screen.getByTestId("body-map-phone").style.height).toBe("160px");
+    expect(screen.queryByTestId("resize-map-phone")).toBeNull();
+    expect(screen.queryByTestId("section-map")).toBeNull();
+    const section = screen.getByTestId("section-map-phone");
+    expect(Boolean(section.compareDocumentPosition(screen.getByTestId("track-table")) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    fireEvent.click(fold);
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByTestId("map-dot")).toHaveLength(3);
+    expect(screen.queryAllByRole("button").filter((b) => b.getAttribute("data-testid") === "map-dot" || b.getAttribute("data-testid") === "map-band")).toEqual([]);
+    expect(screen.queryByTestId("map-caption")).toBeNull();
+  });
+
+  it("starts folded again each time it is mounted, and remembers nothing", async () => {
+    await openOnPhone();
+    fireEvent.click(screen.getByTestId("fold-map-phone"));
+    expect(screen.getByTestId("fold-map-phone").getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByTestId("controls-summary-open")); // controls replace the playlist view...
+    fireEvent.click(screen.getByText("Back to playlist")); // ...and back again
+    expect(screen.getByTestId("fold-map-phone").getAttribute("aria-expanded")).toBe("false");
+    expect(localStorage.getItem("pg_centre_layout")).toBeNull();
+  });
+});
+

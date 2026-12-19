@@ -23,6 +23,8 @@ export function Section(p: {
   bodyMin: number;
   bodyRef?: Ref<HTMLDivElement>;
   bodyScrolls?: boolean; // default true
+  // The fold button is 44 px tall on every pointer, not only a coarse one (the phone's Map strip).
+  tallHeader?: boolean;
   children: ReactNode;
 }) {
   const scrolls = p.bodyScrolls ?? true;
@@ -45,7 +47,9 @@ export function Section(p: {
           aria-expanded={!p.folded}
           aria-controls={`${p.id}-body`}
           onClick={p.onToggle}
-          className="flex min-h-9 min-w-0 flex-auto items-center gap-2 px-3 text-left text-xs enabled:hover:bg-rowsel pointer-coarse:min-h-11"
+          className={`flex min-w-0 flex-auto items-center gap-2 px-3 text-left text-xs enabled:hover:bg-rowsel ${
+            p.tallHeader ? "min-h-11" : "min-h-9 pointer-coarse:min-h-11"
+          }`}
         >
           <span aria-hidden="true" className="w-3 shrink-0 text-faint">
             {p.folded ? "▸" : "▾"}

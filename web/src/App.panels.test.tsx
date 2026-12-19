@@ -4,9 +4,27 @@ import { render, screen, fireEvent, cleanup, act } from "@testing-library/react"
 // Desktop centre column: Settings folds to a reminder line, and the choice is remembered.
 
 const fixtures = vi.hoisted(() => {
+  // What a generation returns: a second playlist, with the map fields.
+  const second = {
+    name: "Second mix", track_count: 3, metrics: {},
+    tracks: ["Uno", "Dos", "Tres"].map((title, position) => ({
+      position, rating_key: `n${position}`, artist: "Other Artist", title, album: "Album", duration_ms: 1000,
+      file_path: `x/${position}.flac`, genres: [], is_seed: position !== 1, energy: position / 2,
+      transition_score: position === 0 ? null : 0.9,
+    })),
+  };
   const impl: Record<string, ReturnType<typeof vi.fn>> = {
-    generate: vi.fn(async () => ({ job_id: "j-1" })),
+    generate: vi.fn(async () => ({ job_id: "j-2" })),
+    job: vi.fn(async () => ({ job_id: "j-2", status: "success", stage: "done", playlist: second })),
     jobs: vi.fn(async () => []),
+    savePlaylist: vi.fn(async () => ({ job_id: "j-1", edited: true, replacement_count: 1, updated_at: 1 })),
+    replaceSuggestions: vi.fn(async () => ({
+      position: 2,
+      candidates: [{
+        track_id: "new-1", title: "Newcomer", artist: "By Newcomer", artist_key: "new-1", album: "New", genres: [],
+        file_path: "/new-1.flac", duration_ms: 1000, incoming_transition: 0.6, outgoing_transition: 0.7, fit_score: 0.65, energy: 0.3,
+      }],
+    })),
     autocomplete: vi.fn(async () => ({ items: [], has_more: false })),
   };
   const api = new Proxy(impl, {
@@ -146,5 +164,99 @@ describe("desktop Tracks warning mark", () => {
     expect(screen.queryByText(/Relaxed to fit/)).toBeNull();
     fireEvent.click(screen.getByTestId("fold-tracks")); // fold again
     expect(screen.queryByTestId("tracks-warnings")).toBeNull();
+  });
+});
+
+describe("desktop Map section", () => {
+  // Seeds at 0 and 3 and 5 (as in the Map's own tests): two bridges, one weak handoff.
+  const MAPPED = {
+    name: "Mapped mix", track_count: 6, job_id: "j-1", metrics: {},
+    tracks: [0, 1, 2, 3, 4, 5].map((position) => ({
+      position, rating_key: `m${position}`, artist: `Artist ${position}`, title: `Song ${position}`, album: "Album",
+      duration_ms: 1000, file_path: `x/${position}.flac`, genres: [],
+      is_seed: [0, 3, 5].includes(position), energy: [0, 0.2, 0.4, 1, 0.5, 0][position],
+      transition_score: position === 0 ? null : [0, 0.9, 0.8, 0.6, 0.75, 0.95][position],
+    })),
+  };
+  const rows = () => screen.getAllByRole("row").slice(1);
+  const lit = () => rows().filter((r) => r.getAttribute("data-highlighted") === "true").map((r) => r.textContent?.match(/Song \d/)?.[0]);
+
+  it("shows the Map between Seeds and Tracks with its summary", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(MAPPED));
+    await mountApp();
+    expect(screen.getByTestId("section-map")).toBeTruthy();
+    expect(screen.getByTestId("fold-map").textContent).toContain("6 tracks \u00b7 weakest handoff 0.60");
+    expect(screen.getAllByTestId("map-dot")).toHaveLength(6);
+  });
+
+  it("highlights a bridge's rows when its band is clicked, and marks a row's dot when the row is clicked", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(MAPPED));
+    await mountApp();
+    expect(lit()).toEqual([]);
+    fireEvent.click(screen.getAllByTestId("map-band")[0]);
+    expect(lit()).toEqual(["Song 1", "Song 2"]);
+    expect(screen.getByTestId("map-caption").textContent).toBe("Bridge 1, tracks 2 to 3");
+    fireEvent.click(screen.getAllByTestId("map-band")[0]); // again: cleared
+    expect(lit()).toEqual([]);
+
+    fireEvent.click(rows()[4]);
+    expect(lit()).toEqual(["Song 4"]);
+    expect(screen.getAllByTestId("map-dot")[4].getAttribute("aria-pressed")).toBe("true");
+    // A seed row marks its seed dot.
+    fireEvent.click(rows()[3]);
+    expect(screen.getAllByTestId("map-dot")[3].getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getAllByTestId("map-dot")[4].getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("clears the highlight when a different playlist is generated", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(MAPPED));
+    await mountApp();
+    fireEvent.click(screen.getAllByTestId("map-band")[1]);
+    expect(lit()).toEqual(["Song 4"]);
+
+    fireEvent.click(screen.getByTestId("fold-settings")); // open Settings to reach Generate
+    fireEvent.change(screen.getByTestId("seed-input"), { target: { value: "Acetone" } });
+    fireEvent.click(screen.getByRole("button", { name: "▸ Generate" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+
+    expect(screen.getByText("Uno")).toBeTruthy();
+    expect(screen.getAllByTestId("map-dot")).toHaveLength(3);
+    expect(rows().filter((r) => r.getAttribute("data-highlighted") === "true")).toEqual([]);
+    expect(screen.getByTestId("map-caption").textContent).toBe("");
+    expect(screen.queryAllByTestId("map-dot").filter((d) => d.getAttribute("aria-pressed") === "true")).toEqual([]);
+  });
+
+  it("keeps the picked bridge on its slots when one of its tracks is replaced", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(MAPPED));
+    await mountApp();
+    fireEvent.click(screen.getAllByTestId("map-band")[0]);
+    expect(lit()).toEqual(["Song 1", "Song 2"]);
+    fireEvent.contextMenu(screen.getByText("Song 2").closest("tr")!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByText("Replace this track…"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole("button", { name: "Newcomer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText("Newcomer")).toBeTruthy();
+    expect(rows().filter((r) => r.getAttribute("data-highlighted") === "true").map((r) => r.textContent?.match(/Song 1|Newcomer/)?.[0])).toEqual(["Song 1", "Newcomer"]);
+    expect(screen.getAllByTestId("map-band")[0].getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("says there is no map for a playlist without map fields, and still shows the tracks", async () => {
+    localStorage.setItem("pg_current_playlist", JSON.stringify(STORED_PLAYLIST));
+    await mountApp();
+    expect(screen.getByTestId("map-message").textContent).toContain("No map for this playlist");
+    expect(screen.queryByTestId("map-plot")).toBeNull();
+    expect(screen.getByTestId("track-table")).toBeTruthy();
+    expect(screen.getByText("Sundown")).toBeTruthy();
+    expect(screen.getByTestId("fold-map").textContent).toContain("1 track");
+  });
+
+  it("has no Map section before there is a playlist", async () => {
+    await mountApp();
+    expect(screen.queryByTestId("section-map")).toBeNull();
   });
 });

@@ -14,6 +14,7 @@ function renderStack(over: {
   busy?: boolean;
   busyStatus?: string;
   warnings?: number;
+  map?: { summary: string; body: React.ReactNode } | null;
 } = {}) {
   const setHeight = over.setHeight ?? vi.fn();
   const toggleFold = over.toggleFold ?? vi.fn();
@@ -34,6 +35,7 @@ function renderStack(over: {
       seeds={seeds}
       busy={over.busy ?? false}
       busyStatus={over.busyStatus}
+      map={over.map ?? null}
       tracks={{
         header: {
           summary: <span data-testid="tracks-summary">30 tracks</span>,
@@ -149,5 +151,72 @@ describe("CentreStack", () => {
     renderStack({ layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, tracks: true } } });
     expect(screen.getByTestId("below")).toBeTruthy();
     expect(screen.getByTestId("body-tracks").hasAttribute("hidden")).toBe(true);
+  });
+});
+
+describe("CentreStack Map section", () => {
+  const map = { summary: "30 tracks \u00b7 weakest handoff 0.47", body: <p data-testid="map-body">the map</p> };
+  const before = (a: HTMLElement, b: HTMLElement) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("has no Map section without a playlist", () => {
+    renderStack({ map: null });
+    expect(screen.queryByTestId("section-map")).toBeNull();
+    expect(screen.queryByTestId("resize-map")).toBeNull();
+  });
+
+  it("puts the Map between Seeds and Tracks, with its summary and its own drag bar", () => {
+    renderStack({ map });
+    const seeds = screen.getByTestId("section-seeds");
+    const section = screen.getByTestId("section-map");
+    const tracks = screen.getByTestId("section-tracks");
+    expect(before(seeds, section)).toBe(true);
+    expect(before(section, tracks)).toBe(true);
+    expect(screen.getByTestId("fold-map").textContent).toContain("30 tracks \u00b7 weakest handoff 0.47");
+    expect(screen.getByTestId("map-body")).toBeTruthy();
+    expect(screen.getByTestId("resize-map").getAttribute("aria-label")).toBe("Resize the map");
+    expect(before(section, screen.getByTestId("resize-map"))).toBe(true);
+    expect(before(screen.getByTestId("resize-map"), tracks)).toBe(true);
+  });
+
+  it("gives the Map its wanted height when nothing can be measured, with its minimum", () => {
+    renderStack({ map });
+    const body = screen.getByTestId("body-map");
+    expect(body.style.height).toBe(`${DEFAULT_LAYOUT.mapH}px`);
+    expect(body.style.minHeight).toBe("120px");
+  });
+
+  it("shows the Map in modes with no Seeds section", () => {
+    renderStack({ map, seeds: null });
+    expect(screen.getByTestId("section-map")).toBeTruthy();
+  });
+
+  it("folds the Map through toggleFold and drops its drag bar while folded", () => {
+    const { toggleFold } = renderStack({ map });
+    fireEvent.click(screen.getByTestId("fold-map"));
+    expect(toggleFold).toHaveBeenCalledWith("map");
+    cleanup();
+    renderStack({ map, layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, map: true } } });
+    expect(screen.getByTestId("body-map").hasAttribute("hidden")).toBe(true);
+    expect(screen.queryByTestId("resize-map")).toBeNull();
+    expect(screen.getByTestId("map-body")).toBeTruthy(); // stays mounted
+  });
+
+  it("reports a keyboard resize of the Map through setHeight", () => {
+    const { setHeight } = renderStack({ map });
+    // Nothing is measured here, so there is no room to grow; shrinking by one step always works.
+    fireEvent.keyDown(screen.getByTestId("resize-map"), { key: "ArrowUp" });
+    expect(setHeight).toHaveBeenCalledWith("map", DEFAULT_LAYOUT.mapH - 16);
+    expect(setHeight).not.toHaveBeenCalledWith("seeds", expect.anything());
+  });
+
+  it("hides the Map while a generation is running", () => {
+    renderStack({ map, busy: true });
+    expect(screen.queryByTestId("section-map")).toBeNull();
+    expect(screen.queryByTestId("resize-map")).toBeNull();
+  });
+
+  it("does not scroll the Map body: the plot fits it", () => {
+    renderStack({ map });
+    expect(screen.getByTestId("body-map").className).not.toContain("overflow-y-auto");
   });
 });

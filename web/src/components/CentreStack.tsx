@@ -1,14 +1,14 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { DEFAULT_LAYOUT, fitHeights, SEEDS_MIN, TRACKS_MIN, type CentreLayout, type SectionId } from "../lib/centreLayout";
+import { DEFAULT_LAYOUT, fitHeights, MAP_MIN, SEEDS_MIN, TRACKS_MIN, type CentreLayout, type SectionId } from "../lib/centreLayout";
 import { GeneratingIndicator } from "./GeneratingIndicator";
 import { ResizeBar } from "./ResizeBar";
 import { Section } from "./Section";
 import type { SeedPanel } from "./SeedTrackSection";
 
 /**
- * The desktop centre column under Settings: Seeds (foldable, resizable) over Tracks, or over the
- * progress indicator while a playlist is being built. It fills the rest of the column, keeps at
+ * The desktop centre column under Settings: Seeds and the Map (each foldable, resizable) over
+ * Tracks, or over the progress indicator while a playlist is being built (the Map waits for it). It fills the rest of the column, keeps at
  * least 132 px, and scrolls on its own when the minimum heights of its sections do not fit.
  *
  * "Free" is the height left for section bodies: this column's height minus the headers and drag
@@ -22,6 +22,7 @@ export function CentreStack(p: {
   seeds: ((panel: SeedPanel) => ReactNode) | null; // null outside Seeds mode
   busy: boolean; // a generation is running: the progress indicator replaces Tracks
   busyStatus?: string;
+  map: { summary: string; body: ReactNode } | null; // null = no playlist, so no Map section
   tracks: {
     header: { summary: ReactNode; right: ReactNode; warnings: number };
     body: ReactNode;
@@ -30,6 +31,8 @@ export function CentreStack(p: {
   const stackRef = useRef<HTMLDivElement>(null);
   const seedsBodyRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
+  const mapBodyRef = useRef<HTMLDivElement>(null);
+  const mapBarRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef<HTMLDivElement>(null);
   const tracksBodyRef = useRef<HTMLDivElement>(null);
   const [free, setFree] = useState(0);
@@ -38,6 +41,9 @@ export function CentreStack(p: {
   const seedsFolded = p.layout.folded.seeds;
   const seedsOpen = hasSeeds && !seedsFolded;
   const tracksFolded = p.layout.folded.tracks;
+  const mapFolded = p.layout.folded.map;
+  const hasMap = p.map !== null && !p.busy;
+  const mapOpen = hasMap && !mapFolded;
 
   // Re-measure after every commit (a header, a bar or the notices above can change size) and
   // whenever the column itself is resized. Only a changed value causes another render.
@@ -54,9 +60,12 @@ export function CentreStack(p: {
       const section = body?.closest("section") ?? null;
       return section && body ? Math.max(section.offsetHeight - body.offsetHeight, 0) : 0;
     };
-    const bar = barRef.current?.offsetHeight ?? 0;
+    const bars = (barRef.current?.offsetHeight ?? 0) + (mapBarRef.current?.offsetHeight ?? 0);
     // 1 rather than 0 when the chrome fills the column: 0 would read as "not measured".
-    const next = Math.max(total - chrome(seedsBodyRef.current) - chrome(tracksBodyRef.current) - bar, 1);
+    const next = Math.max(
+      total - chrome(seedsBodyRef.current) - chrome(mapBodyRef.current) - chrome(tracksBodyRef.current) - bars,
+      1,
+    );
     setFree((f) => (f === next ? f : next));
   }, []);
 
@@ -73,10 +82,11 @@ export function CentreStack(p: {
   const fitted = fitHeights({
     free,
     seeds: seedsOpen ? p.layout.seedsH : null,
-    map: null,
+    map: mapOpen ? p.layout.mapH : null,
     tracksOpen: !tracksFolded,
   });
   const seedsHeight = fitted.seeds ?? p.layout.seedsH;
+  const mapHeight = fitted.map ?? p.layout.mapH;
 
   const panel: SeedPanel = {
     folded: seedsFolded,
@@ -87,17 +97,24 @@ export function CentreStack(p: {
 
   // Both are read by the drag bar after each commit and when a drag starts, so they must
   // survive a body that is not mounted yet.
-  const getActual = () => {
-    const h = seedsBodyRef.current?.offsetHeight ?? 0;
-    return h > 0 ? h : seedsHeight;
+  const shown = (body: HTMLElement | null, fallback: number) => {
+    const h = body?.offsetHeight ?? 0;
+    return h > 0 ? h : fallback;
   };
-  // How far a bar may still grow Seeds: what the Tracks body (or the progress area) has beyond its
-  // minimum; with Tracks folded, the empty space under its header.
-  const getRoom = () => {
+  const getSeedsActual = () => shown(seedsBodyRef.current, seedsHeight);
+  const getMapActual = () => shown(mapBodyRef.current, mapHeight);
+  // What the Tracks body (or the progress area) has beyond its minimum; with Tracks folded, the
+  // empty space under its header.
+  const spare = () => {
     if (p.busy) return Math.max((busyRef.current?.offsetHeight ?? 0) - TRACKS_MIN, 0);
     if (!tracksFolded) return Math.max((tracksBodyRef.current?.offsetHeight ?? 0) - TRACKS_MIN, 0);
-    return Math.max(free - getActual(), 0);
+    return Math.max(free - (seedsOpen ? getSeedsActual() : 0) - (mapOpen ? getMapActual() : 0), 0);
   };
+  // How far a bar may still grow its section. Seeds may also take what the Map has above its
+  // minimum (fitHeights gives the Map way first). The Map may not take from Seeds: a Map that is
+  // squeezed already has no room, and a taller wish would only be squeezed back.
+  const getSeedsRoom = () => spare() + (mapOpen ? Math.max(getMapActual() - MAP_MIN, 0) : 0);
+  const getMapRoom = () => spare();
 
   const { header } = p.tracks;
   const warned = tracksFolded && header.warnings > 0;
@@ -117,11 +134,42 @@ export function CentreStack(p: {
             controls="seeds-body"
             min={SEEDS_MIN}
             defaultValue={DEFAULT_LAYOUT.seedsH}
-            getActual={getActual}
-            getRoom={getRoom}
+            getActual={getSeedsActual}
+            getRoom={getSeedsRoom}
             onChange={(px) => p.setHeight("seeds", px)}
           />
         </div>
+      )}
+      {hasMap && p.map && (
+        <>
+          <Section
+            id="map"
+            title="Map"
+            summary={p.map.summary}
+            folded={mapFolded}
+            onToggle={() => p.toggleFold("map")}
+            bodyHeight={mapHeight}
+            bodyMin={MAP_MIN}
+            bodyScrolls={false}
+            bodyRef={mapBodyRef}
+          >
+            {p.map.body}
+          </Section>
+          {mapOpen && (
+            <div ref={mapBarRef} className="shrink-0">
+              <ResizeBar
+                id="map"
+                label="Resize the map"
+                controls="map-body"
+                min={MAP_MIN}
+                defaultValue={DEFAULT_LAYOUT.mapH}
+                getActual={getMapActual}
+                getRoom={getMapRoom}
+                onChange={(px) => p.setHeight("map", px)}
+              />
+            </div>
+          )}
+        </>
       )}
       {p.busy ? (
         <div ref={busyRef} className="flex-1 overflow-auto overscroll-contain" style={{ minHeight: TRACKS_MIN }}>
