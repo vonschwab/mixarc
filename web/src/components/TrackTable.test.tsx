@@ -4,7 +4,14 @@ import { TrackTable } from "./TrackTable";
 import { PlayerProvider } from "../contexts/PlayerContext";
 import type { TrackOut } from "../lib/types";
 
-afterEach(() => cleanup());
+// Tests here stub scrollIntoView; whatever they leave behind must not leak into later tests,
+// even when an assertion fails halfway.
+const realScrollIntoView = Element.prototype.scrollIntoView;
+afterEach(() => {
+  cleanup();
+  if (realScrollIntoView) Element.prototype.scrollIntoView = realScrollIntoView;
+  else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+});
 
 function track(overrides: Partial<TrackOut> = {}): TrackOut {
   return {
@@ -156,22 +163,95 @@ describe("TrackTable highlight", () => {
     expect(onRowSelect).not.toHaveBeenCalled();
   });
 
-  it("scrolls the first row of a new range into view, clear of a pinned header", () => {
-    const scrollIntoView = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoView;
-    const view = render(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={null} /></PlayerProvider>);
-    expect(scrollIntoView).not.toHaveBeenCalled();
-    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={{ start: 2, end: 3 }} /></PlayerProvider>);
-    expect(scrollIntoView).toHaveBeenCalledTimes(1);
-    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
-    expect(scrollIntoView.mock.contexts[0]).toBe(screen.getAllByRole("row")[3]);
-    // A pinned header covers the top of the scroll box: the row keeps a margin of its height.
-    expect((scrollIntoView.mock.contexts[0] as HTMLElement).style.scrollMarginTop).toMatch(/px$/);
-    // The same range again, or a range cleared, does not scroll.
-    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={{ start: 2, end: 3 }} /></PlayerProvider>);
-    view.rerender(<PlayerProvider><TrackTable tracks={four()} stickyHeader highlight={null} /></PlayerProvider>);
-    expect(scrollIntoView).toHaveBeenCalledTimes(1);
-    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  describe("scrolling a new range into view", () => {
+    // jsdom lays nothing out, so each test gives the scroll box, the pinned header and the rows a
+    // position. The box shows y 100..400 and the pinned header covers 100..130.
+    const rect = (el: Element, top: number, bottom: number) => {
+      (el as HTMLElement).getBoundingClientRect = () =>
+        ({ top, bottom, left: 0, right: 0, width: 0, height: bottom - top, x: 0, y: top, toJSON() {} }) as DOMRect;
+    };
+    const place = (rowTops: number[]) => {
+      rect(screen.getByTestId("scroller"), 100, 400);
+      rect(document.querySelector("thead th")!, 100, 130); // the cells stick; the thead itself scrolls away
+      screen.getAllByRole("row").slice(1).forEach((row, i) => rect(row, rowTops[i], rowTops[i] + 60));
+    };
+    const scrolling = (highlight: { start: number; end: number } | null, rowTops: number[] | null, sticky = true) => {
+      const ui = (h: typeof highlight) => (
+        <PlayerProvider>
+          <div data-testid="scroller" style={{ overflowY: "auto" }}>
+            <TrackTable tracks={four()} stickyHeader={sticky} highlight={h} />
+          </div>
+        </PlayerProvider>
+      );
+      const view = render(ui(null));
+      if (rowTops) place(rowTops);
+      view.rerender(ui(highlight));
+      return { view, ui };
+    };
+    const calls = () => (Element.prototype.scrollIntoView as unknown as ReturnType<typeof vi.fn>).mock;
+
+    it("does not scroll when the whole range is already between the pinned header and the bottom of the box", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      scrolling({ start: 1, end: 2 }, [140, 200, 260, 320]); // rows 1 and 2 sit at 200..320
+      expect(calls().calls).toHaveLength(0);
+    });
+
+    it("scrolls the first highlighted row to the top, under the pinned header, when the last row is below the box", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]); // row 3 ends at 420 > 400
+      expect(calls().calls).toEqual([[{ block: "start" }]]);
+      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[3]);
+      expect((calls().contexts[0] as HTMLElement).style.scrollMarginTop).toMatch(/px$/);
+    });
+
+    it("scrolls when the first row is hidden behind the pinned header", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      scrolling({ start: 1, end: 1 }, [0, 110, 200, 260]); // row 1 starts at 110 < 130
+      expect(calls().calls).toEqual([[{ block: "start" }]]);
+    });
+
+    it("scrolls a range taller than the box, starting at its top", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      scrolling({ start: 0, end: 3 }, [300, 360, 420, 480]);
+      expect(calls().calls).toEqual([[{ block: "start" }]]);
+      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[1]);
+    });
+
+    it("takes the first and last highlighted rows as they are in the table now, when it is sorted", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const ui = (h: { start: number; end: number } | null) => (
+        <PlayerProvider>
+          <div data-testid="scroller" style={{ overflowY: "auto" }}>
+            <TrackTable tracks={four()} stickyHeader highlight={h} />
+          </div>
+        </PlayerProvider>
+      );
+      const view = render(ui(null));
+      fireEvent.click(screen.getByText("Length"));
+      fireEvent.click(screen.getByText("Length")); // shortest first: Delta, Charlie, Bravo, Alpha
+      place([140, 200, 260, 320]);
+      rect(screen.getAllByRole("row")[2], 150, 210); // Charlie stays inside the box ...
+      rect(screen.getAllByRole("row")[3], 500, 560); // ... Bravo, the last highlighted row in the table, is far below
+      view.rerender(ui({ start: 1, end: 2 }));
+      expect(calls().calls).toHaveLength(1);
+      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[2]); // Charlie is first in the table now
+    });
+
+    it("scrolls only when the range changes, not on the same range again, a clear, or a re-render", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const { view, ui } = scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]);
+      expect(calls().calls).toHaveLength(1);
+      view.rerender(ui({ start: 2, end: 3 }));
+      view.rerender(ui(null));
+      expect(calls().calls).toHaveLength(1);
+    });
+
+    it("falls back to scrolling the row into view when no ancestor scrolls", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const view = render(<PlayerProvider><TrackTable tracks={four()} highlight={null} /></PlayerProvider>);
+      view.rerender(<PlayerProvider><TrackTable tracks={four()} highlight={{ start: 1, end: 1 }} /></PlayerProvider>);
+      expect(calls().calls).toEqual([[{ block: "nearest" }]]);
+    });
   });
 
   it("does not fail where the browser has no scrollIntoView", () => {

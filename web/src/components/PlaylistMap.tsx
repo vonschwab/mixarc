@@ -1,9 +1,9 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { buildMapModel, selectionRange, type MapModel, type MapSelection } from "../lib/playlistMap";
 import {
   FALLBACK_BOX, LABEL_H, MAX_HIT, bandLabel, bandLabelFits, bandSpan, dotLabel, dotRadius, energyRuns,
-  hitWidth, keepSeedLabels, linePath, nullY, placeBadges, plotX, plotY, stepOf,
+  hitWidths, keepSeedLabels, linePath, nullY, placeBadges, plotX, plotY, stepOf,
 } from "../lib/playlistMapLayout";
 import type { TrackOut } from "../lib/types";
 import type { WithDataAttrs } from "../lib/dataAttrs";
@@ -40,11 +40,13 @@ function Hit(p: WithDataAttrs<{
   label: string;
   pressed: boolean;
   onActivate: () => void;
+  tabStop: boolean; // the one member of its group that Tab reaches
+  onFocusMember: () => void;
   className: string;
   style: CSSProperties;
   children?: ReactNode;
 }>) {
-  const { interactive, label, pressed, onActivate, className, style, children, ...data } = p;
+  const { interactive, label, pressed, onActivate, tabStop, onFocusMember, className, style, children, ...data } = p;
   if (!interactive) return <div {...data} className={className} style={style}>{children}</div>;
   return (
     <button
@@ -53,12 +55,15 @@ function Hit(p: WithDataAttrs<{
       aria-label={label}
       title={label}
       aria-pressed={pressed}
+      tabIndex={tabStop ? 0 : -1}
+      onFocus={onFocusMember}
       onClick={onActivate}
       onKeyDown={(e: KeyboardEvent<HTMLButtonElement>) => {
-        // Enter selects here and the browser's own Enter-click is suppressed, so it never fires twice.
-        if (e.key === "Enter") { e.preventDefault(); onActivate(); }
+        // Enter selects here and the browser's own Enter-click is suppressed, so it never fires
+        // twice; a held-down Enter (key repeat) selects once, it does not flicker.
+        if (e.key === "Enter") { e.preventDefault(); if (!e.repeat) onActivate(); }
       }}
-      className={className}
+      className={`pointer-events-auto ${className}`}
       style={style}
     >
       {children}
@@ -66,10 +71,37 @@ function Hit(p: WithDataAttrs<{
   );
 }
 
+/**
+ * The bands, or the dots, as one Tab stop: the member that holds tabIndex 0 is Tab's way in, and
+ * the arrow keys, Home and End move focus between members without selecting anything.
+ */
+function RovingGroup(p: { interactive: boolean; label: string; children: ReactNode }) {
+  const className = "pointer-events-none absolute inset-0";
+  if (!p.interactive) return <div className={className}>{p.children}</div>;
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const members = [...e.currentTarget.querySelectorAll<HTMLElement>("button")];
+    const at = members.indexOf(e.target as HTMLElement);
+    if (at < 0) return;
+    const to = e.key === "Home" ? 0 : e.key === "End" ? members.length - 1
+      : Math.min(Math.max(at + (e.key === "ArrowRight" ? 1 : -1), 0), members.length - 1);
+    e.preventDefault();
+    members[to].focus();
+  };
+  return <div role="group" aria-label={p.label} onKeyDown={onKeyDown} className={className}>{p.children}</div>;
+}
+
 function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect: (s: MapSelection | null) => void; interactive: boolean }) {
   const { model, selection, interactive } = p;
   const plotRef = useRef<HTMLDivElement>(null);
   const [measured, setMeasured] = useState({ w: 0, h: 0, font: 10 });
+  // Which band and which dot Tab lands on: the last one focused or selected (first by default).
+  const [bandStop, setBandStop] = useState(() => (selection?.kind === "bridge" ? selection.bridge : 0));
+  const [dotStop, setDotStop] = useState(() => (selection && selection.kind !== "bridge" ? selection.index : 0));
+  useEffect(() => {
+    if (selection?.kind === "bridge") setBandStop(selection.bridge);
+    else if (selection) setDotStop(selection.index);
+  }, [selection]);
 
   // The plot measures itself after every commit that could change it and whenever it is resized.
   // A folded (hidden) or unlaid-out box measures 0, and then the assumed size is drawn.
@@ -95,11 +127,11 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
 
   const count = model.points.length;
   const step = stepOf(count, width);
-  const hit = hitWidth(step);
   const scale = model.scale!; // "ok" always has one
   const xs = model.points.map((point) => plotX(point.x, width));
   const ys = model.points.map((point) => (point.energy === null ? nullY(height) : plotY(point.energy, scale, height)));
   const radii = model.points.map((point) => dotRadius(step, point.isSeed));
+  const hits = hitWidths(xs, model.points.map((point) => point.isSeed), step);
   const runs = energyRuns(model.points.map((point) => point.energy));
 
   const bands = model.bridges.map((bridge) => {
@@ -123,7 +155,8 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
 
   return (
     <div data-testid="map-plot" role="group" aria-label="Playlist map: energy by track" className="flex h-full min-h-0 flex-col overflow-hidden">
-      <div ref={plotRef} className="relative min-h-0 flex-1 overflow-hidden text-2xs">
+      <div ref={plotRef} className="relative isolate min-h-0 flex-1 overflow-hidden text-2xs">
+        <RovingGroup interactive={interactive} label="Bridges">
         {bands.map((band, i) => {
           const pressed = selection?.kind === "bridge" && selection.bridge === i;
           return (
@@ -133,6 +166,8 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
               label={band.label}
               pressed={pressed}
               onActivate={() => p.onSelect(pressed ? null : { kind: "bridge", bridge: i })}
+              tabStop={i === Math.min(bandStop, bands.length - 1)}
+              onFocusMember={() => setBandStop(i)}
               data-testid="map-band"
               className={`absolute inset-y-0 text-left ${
                 pressed ? "bg-accent/20 ring-1 ring-inset ring-accent" : i % 2 === 0 ? "bg-panel" : "bg-hairline"
@@ -145,6 +180,7 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
             </Hit>
           );
         })}
+        </RovingGroup>
 
         <svg width={width} height={height} aria-hidden="true" className="pointer-events-none absolute inset-0">
           <path
@@ -159,8 +195,10 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
           />
         </svg>
 
+        <RovingGroup interactive={interactive} label="Tracks">
         {model.points.map((point, i) => {
           const pressed = pressedPoint(i);
+          const hit = hits[i];
           const r = radii[i];
           const look = point.energy === null
             ? "border border-muted"
@@ -173,10 +211,12 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
               label={dotLabel(point)}
               pressed={pressed}
               onActivate={() => p.onSelect(pressed ? null : { kind: point.isSeed ? "seed" : "track", index: i })}
+              tabStop={i === Math.min(dotStop, count - 1)}
+              onFocusMember={() => setDotStop(i)}
               data-testid="map-dot"
               data-seed={point.isSeed ? "true" : undefined}
               data-energy={point.energy === null ? "none" : undefined}
-              className="group absolute"
+              className={`group absolute ${point.isSeed ? "z-10" : ""}`}
               style={{ left: xs[i] - hit / 2, top: ys[i] - MAX_HIT / 2, width: hit, height: MAX_HIT, minWidth: 0, minHeight: 0 }}
             >
               <span
@@ -187,6 +227,7 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
             </Hit>
           );
         })}
+        </RovingGroup>
 
         {badges.map((badge) => (
           <span
@@ -215,7 +256,7 @@ function MapPlot(p: { model: MapModel; selection: MapSelection | null; onSelect:
       </div>
 
       {interactive && (
-        <p data-testid="map-caption" aria-live="polite" className="h-5 shrink-0 truncate px-3 text-xs leading-5 text-muted">
+        <p data-testid="map-caption" aria-live="polite" title={caption || undefined} className="h-5 shrink-0 truncate px-3 text-xs leading-5 text-muted">
           {caption}
         </p>
       )}

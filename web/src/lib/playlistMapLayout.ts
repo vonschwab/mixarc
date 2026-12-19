@@ -55,6 +55,25 @@ export function hitWidth(step: number): number {
   return step > 0 ? Math.min(MAX_HIT, step) : MAX_HIT;
 }
 
+/**
+ * Click width of every dot. An ordinary dot keeps `hitWidth(step)`. A seed's is at least as wide as
+ * its visible dot (a click on something visible must select it), up to 24 px, and is stacked above
+ * the ordinary dots; it is held back only so two seeds' click areas never overlap (each seed keeps
+ * at most half the distance to the next seed on either side).
+ */
+export function hitWidths(xs: number[], isSeed: boolean[], step: number): number[] {
+  const base = hitWidth(step);
+  const seeds = xs.map((_, i) => i).filter((i) => isSeed[i]);
+  const widths = xs.map(() => base);
+  seeds.forEach((i, k) => {
+    const wanted = Math.max(SEED_R * 2, base);
+    const left = k > 0 ? xs[i] - xs[seeds[k - 1]] : Infinity;
+    const right = k < seeds.length - 1 ? xs[seeds[k + 1]] - xs[i] : Infinity;
+    widths[i] = Math.max(Math.min(wanted, left, right), 0.5);
+  });
+  return widths;
+}
+
 /** A seed is drawn large; an ordinary track shrinks with the room it has. */
 export function dotRadius(step: number, isSeed: boolean): number {
   return isSeed ? SEED_R : Math.max(1.5, Math.min(3.5, step * 0.4));

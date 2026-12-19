@@ -534,15 +534,17 @@ const boxOf = (page: Page, testId: string) => page.getByTestId(testId).boundingB
 
 // The row is fully visible inside the track list's scroll box and not behind the pinned header.
 async function expectRowBelowPinnedHeader(page: Page, index: number) {
-  const place = await page.evaluate((i) => {
+  const place = () => page.evaluate((i) => {
     const box = document.querySelector('[data-testid="tracks-scroll"]')!.getBoundingClientRect();
     const header = document.querySelector('[data-testid="track-table"] thead th')!.getBoundingClientRect();
     const row = document.querySelector(`tr[data-index="${i}"]`)!.getBoundingClientRect();
     return { rowTop: row.top, rowBottom: row.bottom, headerTop: header.top, headerBottom: header.bottom, boxBottom: box.bottom, boxTop: box.top };
   }, index);
-  expect(Math.abs(place.headerTop - place.boxTop), "the pinned header sits at the top of the scroll box").toBeLessThanOrEqual(1);
-  expect(place.rowTop, `row ${index} is not under the pinned header`).toBeGreaterThanOrEqual(place.headerBottom - 0.5);
-  expect(place.rowBottom, `row ${index} is inside the scroll box`).toBeLessThanOrEqual(place.boxBottom + 0.5);
+  // The list scrolls a moment after the click (an effect after the highlight is drawn), so wait for it.
+  await expect.poll(async () => { const p = await place(); return p.rowTop - p.headerBottom; }, { message: `row ${index} is not under the pinned header` }).toBeGreaterThanOrEqual(-0.5);
+  const final = await place();
+  expect(Math.abs(final.headerTop - final.boxTop), "the pinned header sits at the top of the scroll box").toBeLessThanOrEqual(1);
+  expect(final.rowBottom, `row ${index} is inside the scroll box`).toBeLessThanOrEqual(final.boxBottom + 0.5);
 }
 
 async function expectMapInsideItsSection(page: Page) {
@@ -624,9 +626,17 @@ test("clicking a track row presses its dot, and a dot or a seed reaches its row"
   await expect(page.locator('tr[data-index="10"]')).toHaveAttribute("data-highlighted", "true");
 });
 
-test("the Map is reachable by keyboard: Tab lands on a band or dot with a visible ring, Enter selects, the caption says so", async ({ page }) => {
+test("the Map takes two tab stops: Tab reaches a band, then a dot, arrows move within a group, Enter selects, the ring shows", async ({ page }) => {
   await openSeedsMode(page, {}, MAP_30);
-  const first = page.getByTestId("map-band").first();
+  const bands = page.getByTestId("map-band");
+  const dots = page.getByTestId("map-dot");
+  // Exactly one member of each group is a tab stop.
+  await expect(page.locator('[data-testid="map-band"][tabindex="0"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="map-dot"][tabindex="0"]')).toHaveCount(1);
+  await expect(page.getByRole("group", { name: "Bridges" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Tracks" })).toBeVisible();
+
+  const first = bands.first();
   await first.focus();
   const ring = await first.evaluate((el) => { const s = getComputedStyle(el); return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) }; });
   expect(ring.style).not.toBe("none");
@@ -634,18 +644,38 @@ test("the Map is reachable by keyboard: Tab lands on a band or dot with a visibl
   await page.keyboard.press("Enter");
   await expect(first).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("map-caption")).toHaveText((await first.getAttribute("aria-label"))!);
-  // Tab walks the bands, then the dots: the first dot is reached within the five bands.
-  let onDot = false;
-  for (let i = 0; i < 12 && !onDot; i++) {
-    await page.keyboard.press("Tab");
-    onDot = (await page.evaluate(() => document.activeElement?.getAttribute("data-testid"))) === "map-dot";
-  }
-  expect(onDot, "Tab reaches a dot after the bands").toBe(true);
-  await expect(page.locator('[data-testid="map-dot"]:focus')).toHaveCount(1);
-  const dotRing = await page.locator('[data-testid="map-dot"]:focus').evaluate((el) => getComputedStyle(el).outlineStyle);
+
+  // Arrows walk the bands without selecting another one.
+  await page.keyboard.press("ArrowRight");
+  await expect(bands.nth(1)).toBeFocused();
+  await expect(first).toHaveAttribute("aria-pressed", "true");
+  await expect(bands.nth(1)).toHaveAttribute("aria-pressed", "false");
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+
+  // One Tab leaves the bands for the dots (all 5 bands are skipped), and the dots are ONE stop.
+  await page.keyboard.press("Tab");
+  await expect(dots.first()).toBeFocused();
+  const dotRing = await dots.first().evaluate((el) => getComputedStyle(el).outlineStyle);
   expect(dotRing).not.toBe("none");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(dots.nth(2)).toBeFocused();
+  await expect(page.locator('[data-testid="map-dot"][aria-pressed="true"]')).toHaveCount(0);
+  await page.keyboard.press("End");
+  await expect(dots.nth(29)).toBeFocused();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowRight");
   await page.keyboard.press("Enter");
-  await expect(page.locator('[data-testid="map-dot"][aria-pressed="true"]')).toHaveCount(1);
+  await expect(dots.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("map-caption")).toContainText("Track 2: Song 1");
+  // Tab again goes straight out of the Map: not onto another dot.
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-testid"))).not.toBe("map-dot");
+  expect(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="map-plot"]'))).toBe(false);
+  // And Shift+Tab comes back to the dot that was last used, not the first.
+  await page.keyboard.press("Shift+Tab");
+  await expect(dots.nth(1)).toBeFocused();
 });
 
 test("the drag bar and the arrow keys resize the Map; folding returns every height", async ({ page }) => {
@@ -698,14 +728,31 @@ test("a 200-track playlist at 1024 wide: no overlapping seed labels or hit areas
   await expect(page.getByTestId("map-badge")).toHaveCount(5);
   await expectMapInsideItsSection(page);
   const verdict = await page.evaluate(() => {
-    const rects = (id: string) => [...document.querySelectorAll(`[data-testid="${id}"]`)].map((el) => el.getBoundingClientRect());
-    const overlapsNext = (list: DOMRect[]) => list.filter((r, i) => i > 0 && r.left < list[i - 1].right - 0.01).length;
-    const labels = rects("map-seed-label");
-    return { labels: labels.length, labelOverlaps: overlapsNext(labels), dotOverlaps: overlapsNext(rects("map-dot")) };
+    const els = (id: string) => [...document.querySelectorAll(`[data-testid="${id}"]`)];
+    const overlapsNext = (list: Element[]) => list.filter((el, i) => i > 0 && el.getBoundingClientRect().left < list[i - 1].getBoundingClientRect().right - 0.01).length;
+    const dots = els("map-dot");
+    // A seed's click area is wider than its neighbours' and stacked above them; every other pair of
+    // neighbours, and every pair of seeds, must not overlap.
+    const plainPairs = dots.filter((d, i) => i > 0 && d.getAttribute("data-seed") !== "true" && dots[i - 1].getAttribute("data-seed") !== "true");
+    const plainOverlaps = plainPairs.filter((d) => d.getBoundingClientRect().left < dots[dots.indexOf(d) - 1].getBoundingClientRect().right - 0.01).length;
+    // A seed is only ever held under its dot's 12 px by a neighbouring seed closer than that.
+    const seeds = dots.filter((d) => d.getAttribute("data-seed") === "true").map((d) => d.getBoundingClientRect());
+    const centre = (r: DOMRect) => r.left + r.width / 2;
+    const seedShortfalls = seeds.filter((r, i) => {
+      const nearest = Math.min(...seeds.filter((_, j) => j !== i).map((o) => Math.abs(centre(o) - centre(r))));
+      return r.width < Math.min(12, nearest) - 0.1; // the browser snaps boxes to 1/64 px
+    });
+    return {
+      labels: els("map-seed-label").length,
+      labelOverlaps: overlapsNext(els("map-seed-label")),
+      dotOverlaps: plainOverlaps + overlapsNext(dots.filter((d) => d.getAttribute("data-seed") === "true")),
+      narrowSeeds: seedShortfalls.length,
+    };
   });
   expect(verdict.labels).toBeGreaterThanOrEqual(5);
   expect(verdict.labelOverlaps).toBe(0);
   expect(verdict.dotOverlaps).toBe(0);
+  expect(verdict.narrowSeeds, "every seed click area is at least as wide as its dot").toBe(0);
   expect(await scrollsSideways(page)).toEqual({ page: false, stack: false, column: false });
   await page.getByTestId("map-plot").screenshot({ path: testInfo.outputPath("map-200-plot.png") });
   await page.screenshot({ path: testInfo.outputPath("map-200-1024.png") });
@@ -734,6 +781,101 @@ async function expectNothingCutOff(page: Page) {
   expect(await scrollsSideways(page)).toEqual({ page: false, stack: false, column: false });
   expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
 }
+
+// Seeds close together at the start and a short bridge near the end, so a bridge can fit in the list.
+const SCROLL_30 = mappedPlaylist(30, 5, { weak: [8, 17, 22], seeds: [0, 4, 9, 15, 20, 25, 29] });
+
+test("a band or row already on screen leaves the list still; one that is not brings the whole bridge up under the header", async ({ page }, testInfo) => {
+  await openSeedsMode(page, {}, SCROLL_30);
+  // Settings folded (it already is when a playlist is restored; fold it if not) leaves more room for the list.
+  if ((await page.getByTestId("fold-settings").getAttribute("aria-expanded")) === "true") await page.getByTestId("fold-settings").click();
+  await expect(page.getByTestId("fold-settings")).toHaveAttribute("aria-expanded", "false");
+  await page.getByTestId("fold-seeds").click(); // and so does folding Seeds
+  await expect(page.getByTestId("fold-seeds")).toHaveAttribute("aria-expanded", "false");
+  const scroll = page.getByTestId("tracks-scroll");
+  // A list that must NOT move is read after the effects that would move it have had every chance to run.
+  const top = async () => {
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    return scroll.evaluate((el) => el.scrollTop);
+  };
+  const bands = page.getByTestId("map-band");
+  const clickBand = async (n: number) => {
+    const band = bands.nth(n);
+    await band.click({ position: { x: ((await band.boundingBox())!.width) / 2, y: 6 } });
+  };
+  expect(await top()).toBe(0);
+
+  // A band whose rows are all on screen already: the list does not move.
+  await clickBand(0); // tracks 2 to 4
+  await expect(page.locator('tr[data-highlighted="true"]')).toHaveCount(3);
+  expect(await top()).toBe(0);
+  // A click on a table row (always on screen) does not move it either.
+  await page.locator('tr[data-index="2"]').locator("td").nth(2).click();
+  await expect(page.locator('tr[data-highlighted="true"]')).toHaveCount(1);
+  expect(await top()).toBe(0);
+
+  // A bridge further down (tracks 22 to 25, 4 rows): the first row goes directly under the pinned header
+  // and, because the bridge fits, its last row is fully inside the box.
+  await clickBand(4);
+  const label = (await bands.nth(4).getAttribute("aria-label"))!;
+  const [, firstTrack, lastTrack] = label.match(/tracks (\d+) to (\d+)/)!.map(Number);
+  await expect(page.locator('tr[data-highlighted="true"]')).toHaveCount(lastTrack - firstTrack + 1);
+  await expect.poll(top).toBeGreaterThan(0);
+  const place = await page.evaluate(([a, b]) => {
+    const box = document.querySelector('[data-testid="tracks-scroll"]')!.getBoundingClientRect();
+    const header = document.querySelector('[data-testid="track-table"] thead th')!.getBoundingClientRect();
+    const first = document.querySelector(`tr[data-index="${a}"]`)!.getBoundingClientRect();
+    const last = document.querySelector(`tr[data-index="${b}"]`)!.getBoundingClientRect();
+    return { gap: first.top - header.bottom, lastBottom: last.bottom, boxBottom: box.bottom, fits: last.bottom - first.top <= box.bottom - header.bottom };
+  }, [firstTrack - 1, lastTrack - 1]);
+  expect(place.fits, "the bridge is short enough to fit in the list").toBe(true);
+  expect(Math.abs(place.gap), "the first row sits directly under the pinned header").toBeLessThanOrEqual(3);
+  expect(place.lastBottom, "the last row is fully inside the box").toBeLessThanOrEqual(place.boxBottom + 0.5);
+  await page.screenshot({ path: testInfo.outputPath("map-30-bridge-fits.png") });
+
+  // Rows of the current bridge are on screen: choosing one of them, or the same bridge again, does not scroll.
+  const before = await top();
+  await page.locator(`tr[data-index="${firstTrack}"]`).locator("td").nth(2).click();
+  await expect(page.locator('tr[data-highlighted="true"]')).toHaveCount(1);
+  expect(await top()).toBe(before);
+});
+
+test("clicking just beside a seed dot at 200 tracks selects that seed, not a neighbour", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 1000 });
+  await openSeedsMode(page, {}, mappedPlaylist(200, 14));
+  const seedIndex = 14;
+  const seedDot = page.getByTestId("map-dot").nth(seedIndex);
+  await expect(seedDot).toHaveAttribute("data-seed", "true");
+  const box = (await seedDot.boundingBox())!;
+  expect(box.width, "a seed's click area is at least as wide as its drawn dot").toBeGreaterThanOrEqual(12);
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  for (const dx of [-4, 4]) {
+    await page.mouse.click(cx + dx, cy);
+    await expect(seedDot).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("map-caption")).toContainText(`Track ${seedIndex + 1}: Song ${seedIndex}`);
+    await page.mouse.click(cx + dx, cy); // clear it again
+    await expect(seedDot).toHaveAttribute("aria-pressed", "false");
+  }
+});
+
+test("the seed search list still opens over the Map, which has seeds stacked above its dots", async ({ page }) => {
+  await openSeedsMode(page, {}, MAP_30);
+  const input = page.getByTestId("seed-search-input");
+  await input.fill("res");
+  const list = input.locator("xpath=following-sibling::ul");
+  await expect(list).toBeVisible();
+  const covered = await list.evaluate((ul) => {
+    const box = ul.getBoundingClientRect();
+    return [...ul.querySelectorAll("li")].filter((li) => {
+      const r = li.getBoundingClientRect();
+      if (r.top < box.top || r.bottom > box.bottom + 0.5) return false;
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !(hit && ul.contains(hit));
+    }).length;
+  });
+  expect(covered).toBe(0);
+});
 
 // ---- The Map on the phone ------------------------------------------------------------------------
 

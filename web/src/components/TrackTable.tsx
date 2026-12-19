@@ -24,10 +24,19 @@ export interface TrackTableProps {
   // The column headers stick to the top of the scroll area that holds the table.
   stickyHeader?: boolean;
   // Rows (by playlist order, inclusive) the Map has picked. They are marked and, when the range
-  // changes, the first one is scrolled into view.
+  // changes, the list scrolls to show them unless they are already fully visible.
   highlight?: { start: number; end: number } | null;
   // A click on a row, with the track's index in the playlist (not its place in a sorted table).
   onRowSelect?: (index: number) => void;
+}
+
+/** The nearest ancestor that scrolls vertically: the list's own box, found without a test id. */
+function scrollParent(el: HTMLElement): HTMLElement | null {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const overflow = getComputedStyle(p).overflowY;
+    if (overflow === "auto" || overflow === "scroll") return p;
+  }
+  return null;
 }
 
 export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader, highlight, onRowSelect }: TrackTableProps) {
@@ -35,15 +44,34 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader,
   const tableRef = useRef<HTMLTableElement>(null);
   const start = highlight?.start ?? null;
   const end = highlight?.end ?? null;
+  // When the Map picks a new range: if the first and last highlighted rows (as the table shows them
+  // now, sorted or not) are both fully visible between the pinned header and the bottom of the
+  // list's scroll box, leave the list alone; otherwise bring the first one to the top, directly
+  // under the pinned header (its scroll margin is the header's height). A range taller than the
+  // box simply starts at the top. Runs only when the range changes.
   useEffect(() => {
     if (start === null) return;
     const table = tableRef.current;
-    const row = table?.querySelector<HTMLElement>(`tr[data-index="${start}"]`);
-    if (!table || !row || typeof row.scrollIntoView !== "function") return;
-    // A pinned header covers the top of the scroll box: keep the row clear of it.
-    row.style.scrollMarginTop = stickyHeader ? `${table.tHead?.offsetHeight ?? 0}px` : "";
-    row.scrollIntoView({ block: "nearest" });
+    if (!table) return;
+    const marked = table.querySelectorAll<HTMLElement>('tbody tr[data-highlighted="true"]');
+    const first = marked[0];
+    const last = marked[marked.length - 1];
+    if (!first || !last || typeof first.scrollIntoView !== "function") return;
+    const box = scrollParent(table);
+    if (!box) {
+      first.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    const boxRect = box.getBoundingClientRect();
+    const pinned = stickyHeader ? table.tHead : null;
+    // The header cells are what stick (the thead itself scrolls away), so measure one of them.
+    const pinnedCell = pinned?.querySelector("th");
+    const top = pinnedCell ? pinnedCell.getBoundingClientRect().bottom : boxRect.top;
+    if (first.getBoundingClientRect().top >= top - 0.5 && last.getBoundingClientRect().bottom <= boxRect.bottom + 0.5) return;
+    first.style.scrollMarginTop = `${pinned?.offsetHeight ?? 0}px`;
+    first.scrollIntoView({ block: "start" });
   }, [start, end, stickyHeader]);
+
   const player = usePlayer();
   // Fewer genre chips on the narrow phone column; the rest fold into "+N".
   const isDesktop = useMediaQuery("(min-width: 1024px)");

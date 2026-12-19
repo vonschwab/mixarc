@@ -67,11 +67,18 @@ describe("PlaylistMap drawing", () => {
     expect(screen.queryAllByTestId("map-badge")).toHaveLength(0);
   });
 
-  it("gives each dot a hit area that never overlaps its neighbour, at most 24 px", () => {
+  it("gives each ordinary dot a hit area that never overlaps its neighbour, at most 24 px (a seed's is wider and stacked above)", () => {
     renderMap(Array.from({ length: 200 }, (_, i) => t(i, { is_seed: i % 25 === 0, energy: Math.sin(i / 7), transition_score: 0.9 })));
-    const dots = screen.getAllByTestId("map-dot").map(box);
-    for (let i = 1; i < dots.length; i++) expect(dots[i].left).toBeGreaterThanOrEqual(dots[i - 1].left + dots[i - 1].width - 1e-6);
-    for (const d of dots) expect(d.width).toBeLessThanOrEqual(24);
+    const all = screen.getAllByTestId("map-dot");
+    const plain = all.filter((d) => d.getAttribute("data-seed") !== "true").map(box);
+    // Neighbours in the playlist (not across a seed, whose own area sits above its two neighbours).
+    all.forEach((d, i) => {
+      if (i === 0 || d.getAttribute("data-seed") === "true" || all[i - 1].getAttribute("data-seed") === "true") return;
+      const a = box(all[i - 1]);
+      expect(box(d).left).toBeGreaterThanOrEqual(a.left + a.width - 1e-6);
+    });
+    for (const d of plain) expect(d.width).toBeLessThanOrEqual(24);
+    for (const d of all.map(box)) expect(d.width).toBeLessThanOrEqual(24);
   });
 
   it("gives every dot the full 24 px in a 30-track playlist", () => {
@@ -103,6 +110,15 @@ describe("PlaylistMap selecting", () => {
     fireEvent.keyDown(seed, { key: "Enter" });
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(onSelect).toHaveBeenCalledWith({ kind: "seed", index: 3 });
+  });
+
+  it("ignores a held-down Enter: it selects once, not on every key repeat", () => {
+    const { onSelect } = renderMap(SIX);
+    const seed = screen.getAllByTestId("map-dot")[3];
+    fireEvent.keyDown(seed, { key: "Enter" });
+    fireEvent.keyDown(seed, { key: "Enter", repeat: true });
+    fireEvent.keyDown(seed, { key: "Enter", repeat: true });
+    expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
   it("selects an ordinary track by clicking its dot", () => {
@@ -161,10 +177,17 @@ describe("PlaylistMap selecting", () => {
     expect(screen.getAllByTestId("map-dot")[1].getAttribute("aria-label")).toBe("Track 2: T1 by A1");
   });
 
-  it("makes every dot and band a button a keyboard can reach", () => {
+  it("makes every dot and band a button", () => {
     renderMap(SIX);
     expect(screen.getAllByRole("button")).toHaveLength(8);
-    for (const el of screen.getAllByRole("button")) expect(el.getAttribute("tabindex")).not.toBe("-1");
+  });
+
+  it("gives the caption its full text as a tooltip, since a long one is clipped", () => {
+    renderMap(SIX, { selection: { kind: "seed", index: 3 } });
+    expect(screen.getByTestId("map-caption").getAttribute("title")).toBe("Track 4: T3 by A3, energy +1.0, handoff 0.60");
+    cleanup();
+    renderMap(SIX);
+    expect(screen.getByTestId("map-caption").hasAttribute("title")).toBe(false);
   });
 
   it("is display-only when not interactive: no buttons, no caption, nothing to select", () => {
@@ -174,6 +197,111 @@ describe("PlaylistMap selecting", () => {
     expect(screen.getAllByTestId("map-band")).toHaveLength(2);
     fireEvent.click(screen.getAllByTestId("map-dot")[1]);
     expect(onSelect).not.toHaveBeenCalled();
+  });
+});
+
+describe("PlaylistMap keyboard: two tab stops", () => {
+  const stops = (id: string) => screen.getAllByTestId(id).filter((el) => el.getAttribute("tabindex") === "0");
+  const others = (id: string) => screen.getAllByTestId(id).filter((el) => el.getAttribute("tabindex") === "-1");
+
+  it("makes the bands one tab stop and the dots another, each in a named group", () => {
+    renderMap(SIX);
+    expect(stops("map-band")).toEqual([screen.getAllByTestId("map-band")[0]]);
+    expect(others("map-band")).toHaveLength(1);
+    expect(stops("map-dot")).toEqual([screen.getAllByTestId("map-dot")[0]]);
+    expect(others("map-dot")).toHaveLength(5);
+    expect(screen.getByRole("group", { name: "Bridges" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Tracks" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Bridges" }).contains(screen.getAllByTestId("map-band")[1])).toBe(true);
+    expect(screen.getByRole("group", { name: "Tracks" }).contains(screen.getAllByTestId("map-dot")[5])).toBe(true);
+  });
+
+  it("puts the tab stop on the selected member of a group", () => {
+    renderMap(SIX, { selection: { kind: "seed", index: 3 } });
+    expect(stops("map-dot")).toEqual([screen.getAllByTestId("map-dot")[3]]);
+    expect(stops("map-band")).toEqual([screen.getAllByTestId("map-band")[0]]);
+    cleanup();
+    renderMap(SIX, { selection: { kind: "bridge", bridge: 1 } });
+    expect(stops("map-band")).toEqual([screen.getAllByTestId("map-band")[1]]);
+    expect(stops("map-dot")).toEqual([screen.getAllByTestId("map-dot")[0]]);
+  });
+
+  it("moves between dots with the arrow keys, Home and End, without selecting", () => {
+    const { onSelect } = renderMap(SIX);
+    const dots = screen.getAllByTestId("map-dot");
+    dots[0].focus();
+    fireEvent.keyDown(dots[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(dots[1]);
+    fireEvent.keyDown(dots[1], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(dots[2]);
+    fireEvent.keyDown(dots[2], { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(dots[1]);
+    fireEvent.keyDown(dots[1], { key: "End" });
+    expect(document.activeElement).toBe(dots[5]);
+    fireEvent.keyDown(dots[5], { key: "ArrowRight" }); // stops at the end
+    expect(document.activeElement).toBe(dots[5]);
+    fireEvent.keyDown(dots[5], { key: "Home" });
+    expect(document.activeElement).toBe(dots[0]);
+    fireEvent.keyDown(dots[0], { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(dots[0]);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("moves between bands the same way, and never from one group to the other", () => {
+    renderMap(SIX);
+    const bands = screen.getAllByTestId("map-band");
+    bands[0].focus();
+    fireEvent.keyDown(bands[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(bands[1]);
+    fireEvent.keyDown(bands[1], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(bands[1]);
+    fireEvent.keyDown(bands[1], { key: "Home" });
+    expect(document.activeElement).toBe(bands[0]);
+  });
+
+  it("keeps the tab stop on the member that was last focused", () => {
+    renderMap(SIX);
+    const dots = screen.getAllByTestId("map-dot");
+    dots[0].focus();
+    fireEvent.keyDown(dots[0], { key: "ArrowRight" });
+    fireEvent.keyDown(dots[1], { key: "ArrowRight" });
+    expect(stops("map-dot")).toEqual([dots[2]]);
+    expect(others("map-dot")).toHaveLength(5);
+  });
+
+  it("follows a selection made elsewhere (a table row) with its tab stop", () => {
+    const view = render(<PlaylistMap tracks={SIX} selection={null} onSelect={() => {}} />);
+    expect(stops("map-dot")).toEqual([screen.getAllByTestId("map-dot")[0]]);
+    view.rerender(<PlaylistMap tracks={SIX} selection={{ kind: "track", index: 4 }} onSelect={() => {}} />);
+    expect(stops("map-dot")).toEqual([screen.getAllByTestId("map-dot")[4]]);
+  });
+
+  it("leaves the other keys alone, so Tab and typing still work", () => {
+    renderMap(SIX);
+    const dots = screen.getAllByTestId("map-dot");
+    dots[0].focus();
+    expect(fireEvent.keyDown(dots[0], { key: "Tab" })).toBe(true); // not default-prevented
+    expect(document.activeElement).toBe(dots[0]);
+  });
+
+  it("has no tab stops at all when display-only", () => {
+    renderMap(SIX, { interactive: false });
+    expect(screen.queryByRole("group", { name: "Bridges" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Tracks" })).toBeNull();
+    for (const el of screen.getAllByTestId("map-dot")) expect(el.hasAttribute("tabindex")).toBe(false);
+  });
+});
+
+describe("PlaylistMap seed click areas", () => {
+  it("gives a seed's button at least its dot's width at 200 tracks, above the ordinary dots", () => {
+    renderMap(Array.from({ length: 200 }, (_, i) => t(i, { is_seed: i % 14 === 0, energy: Math.sin(i / 7), transition_score: 0.9 })));
+    const dots = screen.getAllByTestId("map-dot");
+    const seeds = dots.filter((d) => d.getAttribute("data-seed") === "true");
+    for (const seed of seeds) expect(parseFloat(seed.style.width)).toBeGreaterThanOrEqual(12);
+    for (const seed of seeds) expect(seed.className).toContain("z-10");
+    expect(parseFloat(dots[5].style.width)).toBeLessThan(5);
+    const boxes = seeds.map(box);
+    for (let i = 1; i < boxes.length; i++) expect(boxes[i].left).toBeGreaterThanOrEqual(boxes[i - 1].left + boxes[i - 1].width - 1e-6);
   });
 });
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   PAD_X, MAX_HIT, BADGE_H,
   plotX, plotY, nullY, stepOf, hitWidth, dotRadius, energyRuns, linePath, bandSpan,
-  keepSeedLabels, bandLabelFits, placeBadges, dotLabel, bandLabel, formatEnergy,
+  keepSeedLabels, bandLabelFits, placeBadges, dotLabel, bandLabel, formatEnergy, hitWidths, SEED_R,
 } from "./playlistMapLayout";
 import type { MapPoint } from "./playlistMap";
 
@@ -54,6 +54,42 @@ describe("playlistMapLayout: hit areas", () => {
     expect(dotRadius(25, true)).toBeGreaterThan(dotRadius(25, false));
     expect(dotRadius(3, false)).toBeLessThan(dotRadius(25, false));
     expect(dotRadius(0.1, false)).toBeGreaterThan(0);
+  });
+});
+
+describe("playlistMapLayout: seed hit areas", () => {
+  const layout = (count: number, seeds: number[], width = 700) => {
+    const step = stepOf(count, width);
+    const xs = Array.from({ length: count }, (_, i) => plotX(i / (count - 1), width));
+    const isSeed = xs.map((_, i) => seeds.includes(i));
+    return { step, xs, isSeed, widths: hitWidths(xs, isSeed, step) };
+  };
+
+  it("makes a seed's click area at least as wide as its dot at 200 tracks, where an ordinary dot's is a few px", () => {
+    const { widths } = layout(200, [0, 14, 28, 42, 199]);
+    for (const i of [0, 14, 28, 42, 199]) expect(widths[i]).toBeGreaterThanOrEqual(SEED_R * 2);
+    expect(widths[5]).toBeLessThan(5);
+  });
+
+  it("keeps ordinary dots at min(24, step) and gives a seed the full 24 px when there is room", () => {
+    const { widths, step } = layout(30, [0, 10, 29], 800);
+    expect(widths[3]).toBe(hitWidth(step));
+    expect(widths[10]).toBe(24);
+  });
+
+  it("never lets two seeds' click areas overlap, even when the seeds are neighbours", () => {
+    const { widths, xs } = layout(200, [10, 11, 12, 50, 52, 120]);
+    const seeds = [10, 11, 12, 50, 52, 120];
+    for (let k = 1; k < seeds.length; k++) {
+      const a = seeds[k - 1], b = seeds[k];
+      expect(xs[b] - widths[b] / 2).toBeGreaterThanOrEqual(xs[a] + widths[a] / 2 - 1e-9);
+    }
+  });
+
+  it("returns one finite positive width per track", () => {
+    const { widths } = layout(2, [0, 1]);
+    expect(widths).toHaveLength(2);
+    for (const w of widths) { expect(Number.isFinite(w)).toBe(true); expect(w).toBeGreaterThan(0); }
   });
 });
 
