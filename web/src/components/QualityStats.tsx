@@ -17,7 +17,7 @@ export interface QualityStatsProps {
   tidalButtonRef: Ref<HTMLButtonElement>;
 }
 
-function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }) {
+export function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }) {
   const [open, setOpen] = useState(false);
   if (!receipt) return null;
   const bits: string[] = [];
@@ -44,67 +44,81 @@ function ReceiptLine({ receipt }: { receipt: Receipt | null | undefined }) {
   );
 }
 
+const stat = (label: string, value: string) => (
+  // Spans, so the numbers can sit inside a button (the Tracks fold button) without invalid markup.
+  <span className="flex min-w-0 max-w-full shrink-0 flex-col">
+    <span className="max-w-48 truncate text-2xs uppercase tracking-wide text-faint" title={label}>{label}</span>
+    <span className="font-mono text-accent text-xs">{value}</span>
+  </span>
+);
+
+/** The numbers, as a run of stats with no wrapper (the caller owns the row they sit in). */
+export function PlaylistStats({ metrics, count, tracks, radioChannelName }: {
+  metrics?: MetricsOut;
+  count: number;
+  tracks: TrackOut[];
+  radioChannelName?: string;
+}) {
+  if (!metrics || count === 0) return null;
+  return (
+    <>
+      {stat("tracks", String(count))}
+      {stat("mean T", fmt(metrics.mean_transition))}
+      {stat("min T", fmt(metrics.min_transition))}
+      {metrics.p10_transition != null && stat("p10", fmt(metrics.p10_transition))}
+      {metrics.p90_transition != null && stat("p90", fmt(metrics.p90_transition))}
+      {stat("artists", String(metrics.distinct_artists ?? "—"))}
+      {radioChannelName && stat(radioChannelName, `${Math.round(tracks.reduce((ms, track) => ms + (track.duration_ms ?? 0), 0) / 60000)} min · 90 min target`)}
+    </>
+  );
+}
+
+export function ExportButtons({ disabled, onExportM3U8, onExportPlex, onExportTidal, onExportRadio, tidalButtonRef }: {
+  disabled: boolean;
+  onExportM3U8: () => void;
+  onExportPlex: () => void;
+  onExportTidal: () => void;
+  onExportRadio?: () => void;
+  tidalButtonRef: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <div aria-label="Playlist exports" role="group" className="flex flex-wrap gap-1.5">
+      <button type="button" data-testid="export-m3u8" onClick={onExportM3U8} disabled={disabled} className={btnCompact}>
+        ↓ M3U8
+      </button>
+      <button type="button" data-testid="export-plex" onClick={onExportPlex} disabled={disabled} className={btnCompact}>
+        → Plex
+      </button>
+      <button type="button" data-testid="export-tidal" ref={tidalButtonRef} onClick={onExportTidal} disabled={disabled} className={btnCompact}>
+        → TIDAL
+      </button>
+      {onExportRadio && (
+        <button type="button" data-testid="export-radio" onClick={onExportRadio} disabled={disabled} className={btnCompact}>
+          Radio Mode
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function QualityStats({
   metrics, receipt, count, tracks, onExportM3U8, onExportPlex, onExportTidal, onExportRadio, radioChannelName, tidalButtonRef,
 }: QualityStatsProps) {
   if (!metrics || count === 0) return null;
-  const disabled = tracks.length === 0;
-
-  const stat = (label: string, value: string) => (
-    <div className="flex min-w-0 max-w-full flex-col">
-      <span className="max-w-48 truncate text-2xs uppercase tracking-wide text-faint" title={label}>{label}</span>
-      <span className="font-mono text-accent text-xs">{value}</span>
-    </div>
-  );
 
   return (
     <div className="@container flex flex-col px-3 py-2 border-b border-border bg-panel2">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        {stat("tracks", String(count))}
-        {stat("mean T", fmt(metrics.mean_transition))}
-        {stat("min T", fmt(metrics.min_transition))}
-        {metrics.p10_transition != null && stat("p10", fmt(metrics.p10_transition))}
-        {metrics.p90_transition != null && stat("p90", fmt(metrics.p90_transition))}
-        {stat("artists", String(metrics.distinct_artists ?? "—"))}
-        {radioChannelName && stat(radioChannelName, `${Math.round(tracks.reduce((ms, track) => ms + (track.duration_ms ?? 0), 0) / 60000)} min · 90 min target`)}
-        <div aria-label="Playlist exports" role="group" className="flex w-full flex-wrap gap-1.5 @xl:ml-auto @xl:w-auto">
-          <button
-            type="button"
-            data-testid="export-m3u8"
-            onClick={onExportM3U8}
-            disabled={disabled}
-            className={btnCompact}
-          >
-            ↓ M3U8
-          </button>
-          <button
-            type="button"
-            data-testid="export-plex"
-            onClick={onExportPlex}
-            disabled={disabled}
-            className={btnCompact}
-          >
-            → Plex
-          </button>
-          <button
-            type="button"
-            data-testid="export-tidal"
-            ref={tidalButtonRef}
-            onClick={onExportTidal}
-            disabled={disabled}
-            className={btnCompact}
-          >
-            → TIDAL
-          </button>
-          {onExportRadio && <button
-            type="button"
-            data-testid="export-radio"
-            onClick={onExportRadio}
-            disabled={disabled}
-            className={btnCompact}
-          >
-            Radio Mode
-          </button>}
+        <PlaylistStats metrics={metrics} count={count} tracks={tracks} radioChannelName={radioChannelName} />
+        <div className="w-full @xl:ml-auto @xl:w-auto">
+          <ExportButtons
+            disabled={tracks.length === 0}
+            onExportM3U8={onExportM3U8}
+            onExportPlex={onExportPlex}
+            onExportTidal={onExportTidal}
+            onExportRadio={onExportRadio}
+            tidalButtonRef={tidalButtonRef}
+          />
         </div>
       </div>
       <ReceiptLine receipt={receipt} />

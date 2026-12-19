@@ -21,9 +21,11 @@ export interface TrackTableProps {
   blacklisted?: Set<string>;
   // x/y are viewport coordinates used to anchor the context menu at the cursor.
   onContextAction?: (track: TrackOut, index: number, x: number, y: number) => void;
+  // The column headers stick to the top of the scroll area that holds the table.
+  stickyHeader?: boolean;
 }
 
-export function TrackTable({ tracks, blacklisted, onContextAction }: TrackTableProps) {
+export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader }: TrackTableProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const player = usePlayer();
   // Fewer genre chips on the narrow phone column; the rest fold into "+N".
@@ -167,7 +169,9 @@ export function TrackTable({ tracks, blacklisted, onContextAction }: TrackTableP
                   <th
                     key={h.id}
                     onClick={h.column.getToggleSortingHandler()}
-                    className={`px-3 py-2 text-2xs uppercase tracking-wide text-faint cursor-pointer select-none ${extra}`}
+                    className={`px-3 py-2 text-2xs uppercase tracking-wide text-faint cursor-pointer select-none ${
+                      stickyHeader ? "sticky top-0 z-10 bg-panel shadow-[inset_0_-1px_0_var(--color-border)]" : ""
+                    } ${extra}`}
                   >
                     {flexRender(h.column.columnDef.header, h.getContext())}
                   </th>

@@ -6,7 +6,8 @@ import { GenerateControls } from "./components/GenerateControls";
 import { SeedTrackSection } from "./components/SeedTrackSection";
 import { CentreStack } from "./components/CentreStack";
 import { TrackTable } from "./components/TrackTable";
-import { QualityStats } from "./components/QualityStats";
+import { ExportButtons, PlaylistStats, QualityStats, ReceiptLine } from "./components/QualityStats";
+import { PlaylistNotices, noticeCount } from "./components/PlaylistNotices";
 import { LogPanel } from "./components/LogPanel";
 import { JobsPanel } from "./components/JobsPanel";
 import { ToolsPanel } from "./components/ToolsPanel";
@@ -29,8 +30,6 @@ import { ExportPlexDialog } from "./components/ExportPlexDialog";
 import { ExportTidalDialog } from "./components/ExportTidalDialog";
 import { ExportRadioDialog } from "./components/ExportRadioDialog";
 import { ExportM3U8Dialog } from "./components/ExportM3U8Dialog";
-import { DegradedNotice } from "./components/DegradedNotice";
-import { RelaxationNotice } from "./components/RelaxationNotice";
 import { GeneratingIndicator } from "./components/GeneratingIndicator";
 import { defaultPlaylistName, defaultRadioShowName } from "./lib/playlistName";
 import { replacePlaylistTrack } from "./lib/playlistEdit";
@@ -413,48 +412,75 @@ export default function App() {
     return <SetupPage status={setupStatus} onSetupComplete={refetchSetupStatus} />;
   }
 
-  // Everything under the controls: the progress indicator, or the playlist's stats and tracks.
-  const belowControls = (
-    <>
-      {busy ? (
-        <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
-          <GeneratingIndicator status={logs[logs.length - 1]} />
-        </div>
-      ) : (isDesktop || controlsCollapsed) && (
-        <>
-          <QualityStats
-            metrics={playlist?.metrics}
-            receipt={playlist?.receipt}
-            count={playlist?.track_count ?? 0}
-            tracks={playlist?.tracks ?? []}
-            onExportM3U8={() => setM3u8Open(true)}
-            onExportPlex={() => setPlexOpen(true)}
-            onExportTidal={() => setTidalOpen(true)}
-            onExportRadio={() => setRadioOpen(true)}
-            radioChannelName={playlist?.radio_channel?.name}
-            tidalButtonRef={tidalButton}
-          />
-          <DegradedNotice warnings={playlist?.warnings ?? []} />
-          {playlist?.history_status?.stale && (
-            <p role="status" className="border-b border-border px-3 py-2 text-xs text-warn">
-              Last.fm history was incomplete when this playlist was built. Some recent plays may be missing.
-            </p>
-          )}
-          <RelaxationNotice relaxations={playlist?.relaxations ?? []} />
-          {saveProblem && saveProblem.jobId === playlist?.job_id && (
-            <p role="alert" data-testid="save-problem" className="border-b border-border bg-warn/10 px-3 py-2 text-xs text-warn">
-              {saveProblem.message}
-            </p>
-          )}
-          <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
-            <TrackTable
-              tracks={playlist?.tracks ?? []}
-              blacklisted={blacklisted}
-              onContextAction={openMenu}
+  const trackTable = (stickyHeader: boolean) => (
+    <TrackTable
+      tracks={playlist?.tracks ?? []}
+      blacklisted={blacklisted}
+      onContextAction={openMenu}
+      stickyHeader={stickyHeader}
+    />
+  );
+
+  // Desktop: the Tracks section. The header carries the stats and the exports; the body is the
+  // receipt line, the notices and the one scroll area that holds the table.
+  const tracksSection = {
+    header: {
+      summary: !playlist
+        ? "No playlist yet"
+        : playlist.metrics && playlist.track_count > 0
+          ? <PlaylistStats
+              metrics={playlist.metrics}
+              count={playlist.track_count}
+              tracks={playlist.tracks}
+              radioChannelName={playlist.radio_channel?.name}
             />
-          </div>
-        </>
-      )}
+          : `${playlist.track_count} tracks`,
+      right: playlist && (
+        <ExportButtons
+          disabled={playlist.tracks.length === 0}
+          onExportM3U8={() => setM3u8Open(true)}
+          onExportPlex={() => setPlexOpen(true)}
+          onExportTidal={() => setTidalOpen(true)}
+          onExportRadio={() => setRadioOpen(true)}
+          tidalButtonRef={tidalButton}
+        />
+      ),
+      warnings: noticeCount(playlist, saveProblem),
+    },
+    body: (
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="shrink-0 px-3 empty:hidden"><ReceiptLine receipt={playlist?.receipt} /></div>
+        <div className="max-h-[50%] shrink-0 overflow-y-auto overscroll-contain empty:hidden">
+          <PlaylistNotices playlist={playlist} saveProblem={saveProblem} />
+        </div>
+        <div data-testid="tracks-scroll" className="isolate min-h-0 flex-1 overflow-auto overscroll-contain">
+          {trackTable(true)}
+        </div>
+      </div>
+    ),
+  };
+
+  // The phone: the old structure, stats then notices then the list (once a playlist is open).
+  const phoneBelowControls = busy ? (
+    <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
+      <GeneratingIndicator status={logs[logs.length - 1]} />
+    </div>
+  ) : controlsCollapsed && (
+    <>
+      <QualityStats
+        metrics={playlist?.metrics}
+        receipt={playlist?.receipt}
+        count={playlist?.track_count ?? 0}
+        tracks={playlist?.tracks ?? []}
+        onExportM3U8={() => setM3u8Open(true)}
+        onExportPlex={() => setPlexOpen(true)}
+        onExportTidal={() => setTidalOpen(true)}
+        onExportRadio={() => setRadioOpen(true)}
+        radioChannelName={playlist?.radio_channel?.name}
+        tidalButtonRef={tidalButton}
+      />
+      <PlaylistNotices playlist={playlist} saveProblem={saveProblem} />
+      <div className="min-h-0 flex-1 overflow-auto overscroll-contain">{trackTable(false)}</div>
     </>
   );
 
@@ -496,7 +522,8 @@ export default function App() {
           tab === "tools" ? (
             <ToolsPanel externalBusy={busy} refreshJobs={refreshJobs} />
           ) : (
-            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+            <div className={`flex h-full min-h-0 min-w-0 flex-col ${
+              isDesktop ? "overflow-y-auto overflow-x-hidden overscroll-contain" : "overflow-hidden"}`}>
               {controlsCollapsed && !busy && (
                 <div
                   data-testid="controls-summary"
@@ -574,10 +601,11 @@ export default function App() {
                       />
                     )
                     : null}
-                >
-                  {belowControls}
-                </CentreStack>
-              ) : belowControls}
+                  busy={busy}
+                  busyStatus={logs[logs.length - 1]}
+                  tracks={tracksSection}
+                />
+              ) : phoneBelowControls}
             </div>
           )
         }

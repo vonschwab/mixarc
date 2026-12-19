@@ -11,6 +11,9 @@ function renderStack(over: {
   seeds?: ((panel: SeedPanel) => React.ReactNode) | null;
   toggleFold?: (id: "seeds" | "map" | "tracks") => void;
   setHeight?: (id: "seeds" | "map", px: number) => void;
+  busy?: boolean;
+  busyStatus?: string;
+  warnings?: number;
 } = {}) {
   const setHeight = over.setHeight ?? vi.fn();
   const toggleFold = over.toggleFold ?? vi.fn();
@@ -24,9 +27,22 @@ function renderStack(over: {
         )
       : over.seeds;
   render(
-    <CentreStack layout={over.layout ?? DEFAULT_LAYOUT} toggleFold={toggleFold} setHeight={setHeight} seeds={seeds}>
-      <p data-testid="below">stats and tracks</p>
-    </CentreStack>,
+    <CentreStack
+      layout={over.layout ?? DEFAULT_LAYOUT}
+      toggleFold={toggleFold}
+      setHeight={setHeight}
+      seeds={seeds}
+      busy={over.busy ?? false}
+      busyStatus={over.busyStatus}
+      tracks={{
+        header: {
+          summary: <span data-testid="tracks-summary">30 tracks</span>,
+          right: <button data-testid="export-m3u8">export</button>,
+          warnings: over.warnings ?? 0,
+        },
+        body: <p data-testid="below">stats and tracks</p>,
+      }}
+    />,
   );
   return { setHeight, toggleFold };
 }
@@ -78,5 +94,60 @@ describe("CentreStack", () => {
     const cls = screen.getByTestId("centre-stack").className;
     expect(cls).toContain("overflow-y-auto");
     expect(cls).toContain("overscroll-contain");
+  });
+
+  it("shows the Tracks section with its summary, export buttons and body", () => {
+    renderStack();
+    expect(screen.getByTestId("section-tracks")).toBeTruthy();
+    expect(screen.getByTestId("tracks-summary")).toBeTruthy();
+    expect(screen.getByTestId("below")).toBeTruthy();
+  });
+
+  it("shows the progress indicator and no Tracks section while busy", () => {
+    renderStack({ busy: true, busyStatus: "scoring bridges" });
+    expect(screen.queryByTestId("section-tracks")).toBeNull();
+    expect(screen.getByTestId("generating-indicator")).toBeTruthy();
+    expect(screen.getByText("scoring bridges")).toBeTruthy();
+  });
+
+  it("marks a folded Tracks section that has warnings", () => {
+    renderStack({ layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, tracks: true } }, warnings: 2 });
+    const mark = screen.getByTestId("tracks-warnings");
+    expect(mark.textContent).toBe("\u26a0 2");
+    expect(mark.getAttribute("aria-label")).toBe("2 playlist warnings");
+    expect(screen.getByTestId("fold-tracks").contains(mark)).toBe(true);
+  });
+
+  it("says warning in the singular for one", () => {
+    renderStack({ layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, tracks: true } }, warnings: 1 });
+    expect(screen.getByTestId("tracks-warnings").getAttribute("aria-label")).toBe("1 playlist warning");
+  });
+
+  it("has no warning mark while Tracks is open", () => {
+    renderStack({ warnings: 2 });
+    expect(screen.queryByTestId("tracks-warnings")).toBeNull();
+  });
+
+  it("has no warning mark when folded with no warnings", () => {
+    renderStack({ layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, tracks: true } }, warnings: 0 });
+    expect(screen.queryByTestId("tracks-warnings")).toBeNull();
+  });
+
+  it("keeps the export buttons out of the fold button", () => {
+    renderStack();
+    expect(screen.getByTestId("fold-tracks").contains(screen.getByTestId("export-m3u8"))).toBe(false);
+    expect(screen.getByTestId("section-tracks").contains(screen.getByTestId("export-m3u8"))).toBe(true);
+  });
+
+  it("folds Tracks through toggleFold", () => {
+    const { toggleFold } = renderStack();
+    fireEvent.click(screen.getByTestId("fold-tracks"));
+    expect(toggleFold).toHaveBeenCalledWith("tracks");
+  });
+
+  it("keeps the Tracks body mounted while folded", () => {
+    renderStack({ layout: { ...DEFAULT_LAYOUT, folded: { ...DEFAULT_LAYOUT.folded, tracks: true } } });
+    expect(screen.getByTestId("below")).toBeTruthy();
+    expect(screen.getByTestId("body-tracks").hasAttribute("hidden")).toBe(true);
   });
 });

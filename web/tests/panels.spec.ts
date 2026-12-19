@@ -124,13 +124,13 @@ const SEARCH_RESULTS = Array.from({ length: 6 }, (_, i) => ({
   ...seed(100 + i), title: `Result ${i + 1}`, artist: "Searched Artist",
 }));
 
-async function openSeedsMode(page: Page, extra: Record<string, unknown> = {}) {
+async function openSeedsMode(page: Page, extra: Record<string, unknown> = {}, stored: unknown = LONG_PLAYLIST) {
   await page.addInitScript(([playlist, seeds, extras]) => {
     localStorage.setItem("pg_current_playlist", JSON.stringify(playlist));
     localStorage.setItem("pg_mode", JSON.stringify("seeds"));
     localStorage.setItem("pg_seed_tracks", JSON.stringify(seeds));
     for (const [k, v] of Object.entries(extras as Record<string, unknown>)) localStorage.setItem(k, JSON.stringify(v));
-  }, [LONG_PLAYLIST, Array.from({ length: 8 }, (_, i) => seed(i + 1)), extra] as const);
+  }, [stored, Array.from({ length: 8 }, (_, i) => seed(i + 1)), extra] as const);
   await page.route("**/api/tracks/search?**", (route) =>
     route.fulfill({ json: { items: SEARCH_RESULTS, has_more: false } }));
   await page.route("**/api/audio/**", (route) => route.fulfill({ status: 404, body: "" }));
@@ -249,14 +249,206 @@ test("the drag bar and the arrow keys resize Seeds, and the height is remembered
   await expect(page.getByTestId("fold-seeds")).toHaveAttribute("aria-expanded", "false");
 });
 
-test("a short window keeps the track list and scrolls the column instead of squeezing it", async ({ page }) => {
-  await page.setViewportSize({ width: 1400, height: 640 });
-  await openSeedsMode(page, { pg_centre_layout: { seedsH: 400, mapH: 224 } });
-  const stack = page.getByTestId("centre-stack");
-  // Seeds was asked for 400 px but is fitted down; it never goes under its 72 px minimum.
-  expect((await page.getByTestId("body-seeds").boundingBox())!.height).toBeGreaterThanOrEqual(72);
-  // Whatever the fit, the first track can be brought on screen.
-  await page.getByTestId("track-table").locator("tbody tr").first().scrollIntoViewIfNeeded();
-  await expect(page.getByTestId("track-table").locator("tbody tr").first()).toBeInViewport();
-  expect(await stack.evaluate((el) => getComputedStyle(el).overflowY)).toBe("auto");
+// ---- Tracks as a section, and the short window (Task 6) --------------------------------------
+
+const heightOf = async (page: Page, id: string) => Math.round((await page.getByTestId(id).boundingBox())!.height);
+
+// The centre column is the stack's parent: Settings above, the stack under it.
+const column = (page: Page) => page.getByTestId("centre-stack").locator("xpath=..");
+
+const scrollsSideways = (page: Page) =>
+  page.evaluate(() => {
+    const wide = (el: Element | null) => !!el && el.scrollWidth > el.clientWidth;
+    const stack = document.querySelector('[data-testid="centre-stack"]');
+    return {
+      page: wide(document.documentElement),
+      stack: wide(stack),
+      column: wide(stack?.parentElement ?? null),
+    };
+  });
+
+test("everything open: the first track is on screen and each scroll area scrolls alone", async ({ page }, testInfo) => {
+  await openSeedsMode(page);
+  await expect(page.getByTestId("track-table").locator("tbody tr").first()).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1), "the page scrolls").toBe(true);
+  expect(await column(page).evaluate((el) => el.scrollHeight <= el.clientHeight + 1), "the column scrolls").toBe(true);
+  expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight <= el.clientHeight + 1), "the stack scrolls").toBe(true);
+
+  const seeds = page.getByTestId("body-seeds");
+  const tracks = page.getByTestId("tracks-scroll");
+  expect(await seeds.evaluate((el) => el.scrollHeight > el.clientHeight), "Seeds has more rows than room").toBe(true);
+  expect(await tracks.evaluate((el) => el.scrollHeight > el.clientHeight), "Tracks has more rows than room").toBe(true);
+  const top = (id: string) => page.getByTestId(id).evaluate((el) => el.scrollTop);
+
+  await tracks.evaluate((el) => { el.scrollTop = 300; });
+  expect(await top("tracks-scroll")).toBeGreaterThan(0);
+  expect(await top("body-seeds")).toBe(0);
+  await tracks.evaluate((el) => { el.scrollTop = 0; });
+  await seeds.evaluate((el) => { el.scrollTop = 60; });
+  expect(await top("body-seeds")).toBeGreaterThan(0);
+  expect(await top("tracks-scroll")).toBe(0);
+  await seeds.evaluate((el) => { el.scrollTop = 0; });
+
+  // Scrolled to the bottom, the column header is still pinned to the top of the scroll area.
+  await tracks.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const pinned = await tracks.evaluate((el) => {
+    const th = el.querySelector("thead th");
+    return th ? Math.round(th.getBoundingClientRect().top - el.getBoundingClientRect().top) : null;
+  });
+  expect(pinned).toBe(0);
+  await expect(page.getByTestId("track-table").locator("thead th").nth(2)).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: testInfo.outputPath("tracks-open.png") });
+});
+
+test("dragging Seeds down as far as it goes leaves Tracks its 96 px and nothing overflows", async ({ page }) => {
+  await openSeedsMode(page);
+  const bar = (await page.getByTestId("resize-seeds").boundingBox())!;
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2 + 2000, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(() => heightOf(page, "body-tracks")).toBeGreaterThanOrEqual(95);
+  expect(await heightOf(page, "body-tracks")).toBeLessThanOrEqual(97);
+  expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1)).toBe(true);
+});
+
+test("the keyboard folds Tracks and resizes Seeds", async ({ page }) => {
+  await openSeedsMode(page);
+  const fold = page.getByTestId("fold-tracks");
+  await fold.focus();
+  await page.keyboard.press("Enter");
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Enter");
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+
+  const start = await heightOf(page, "body-seeds");
+  await page.getByTestId("resize-seeds").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(() => heightOf(page, "body-seeds")).toBe(start + 32);
+});
+
+test("a click on the top edge of the Tracks header folds it and does not start a drag", async ({ page }) => {
+  await openSeedsMode(page);
+  const before = await heightOf(page, "body-seeds");
+  // y = 1 sits inside the 4 px the drag bar's target reaches over this header.
+  await page.getByTestId("fold-tracks").click({ position: { x: 24, y: 1 } });
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "false");
+  expect(await heightOf(page, "body-seeds")).toBe(before);
+});
+
+test("folding Tracks leaves empty space under its header and does not stretch Seeds", async ({ page }) => {
+  await openSeedsMode(page);
+  const before = await heightOf(page, "body-seeds");
+  await page.getByTestId("fold-tracks").click();
+  await expect(page.getByTestId("body-tracks")).toBeHidden();
+  expect(await heightOf(page, "body-seeds")).toBe(before);
+  const stack = (await page.getByTestId("centre-stack").boundingBox())!;
+  const header = (await page.getByTestId("section-tracks").boundingBox())!;
+  expect(header.y + header.height).toBeLessThan(stack.y + stack.height - 100);
+  // Seeds may still be dragged down into that space.
+  const bar = (await page.getByTestId("resize-seeds").boundingBox())!;
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2 + 2000, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(() => heightOf(page, "body-seeds")).toBeGreaterThan(before + 100);
+  expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+});
+
+test("with every section folded the headers stack from the top with no gap", async ({ page }, testInfo) => {
+  await openSeedsMode(page);
+  await page.getByTestId("fold-seeds").click();
+  await page.getByTestId("fold-tracks").click();
+  await expect(page.getByTestId("fold-seeds")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "false");
+  const stack = (await page.getByTestId("centre-stack").boundingBox())!;
+  const seeds = (await page.getByTestId("section-seeds").boundingBox())!;
+  const tracks = (await page.getByTestId("section-tracks").boundingBox())!;
+  expect(Math.abs(seeds.y - stack.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(tracks.y - (seeds.y + seeds.height))).toBeLessThanOrEqual(2);
+  await page.screenshot({ path: testInfo.outputPath("all-folded.png") });
+});
+
+test("after a reload every height and fold is as it was left", async ({ page }) => {
+  await openSeedsMode(page);
+  const start = await heightOf(page, "body-seeds");
+  await page.getByTestId("resize-seeds").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(() => heightOf(page, "body-seeds")).toBe(start + 32);
+  await page.reload();
+  await expect(page.getByTestId("section-seeds")).toBeVisible();
+  await expect.poll(() => heightOf(page, "body-seeds")).toBe(start + 32);
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "true");
+
+  await page.getByTestId("fold-tracks").click();
+  await page.getByTestId("fold-seeds").click();
+  await page.reload();
+  await expect(page.getByTestId("section-seeds")).toBeVisible();
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByTestId("fold-seeds")).toHaveAttribute("aria-expanded", "false");
+  // Opened again, Seeds is the height it was left at.
+  await page.getByTestId("fold-seeds").click();
+  await expect.poll(() => heightOf(page, "body-seeds")).toBe(start + 32);
+});
+
+test("a window too short for everything: Generate stays reachable and Tracks keeps 96 px", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1024, height: 600 });
+  await openSeedsMode(page);
+  await page.getByTestId("fold-settings").click();
+  await expect(page.getByTestId("fold-settings")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByTestId("generate-playlist")).toBeInViewport({ ratio: 1 });
+  expect(await heightOf(page, "body-tracks")).toBeGreaterThanOrEqual(96);
+  // Seeds is squeezed to fit (never under its 72 px minimum), so the stack has nothing to scroll here.
+  expect(await heightOf(page, "body-seeds")).toBeGreaterThanOrEqual(72);
+  expect(await heightOf(page, "body-seeds")).toBeLessThan(166);
+  expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  expect(await scrollsSideways(page)).toEqual({ page: false, stack: false, column: false });
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1), "the page scrolls").toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("short-window.png") });
+});
+
+test("a window shorter still: the stack and the column scroll instead of cutting anything off", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1024, height: 420 });
+  await openSeedsMode(page);
+  await page.getByTestId("fold-settings").click();
+  await expect(page.getByTestId("generate-playlist")).toBeInViewport({ ratio: 1 });
+  expect(await heightOf(page, "body-tracks")).toBeGreaterThanOrEqual(96);
+  expect(await heightOf(page, "body-seeds")).toBeGreaterThanOrEqual(72);
+  expect(await page.getByTestId("centre-stack").evaluate((el) => el.scrollHeight > el.clientHeight), "the stack scrolls").toBe(true);
+  expect(await column(page).evaluate((el) => el.scrollHeight > el.clientHeight), "the column scrolls").toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1), "the page scrolls").toBe(true);
+  // Everything can be reached: scroll the column, then the stack, then the list to their ends.
+  await column(page).evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.getByTestId("centre-stack").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.getByTestId("tracks-scroll").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(page.getByTestId("track-table").locator("tbody tr").last()).toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath("shorter-window.png") });
+});
+
+for (const width of [1024, 1280, 1920]) {
+  test(`nothing scrolls sideways at ${width} wide`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await openSeedsMode(page);
+    expect(await scrollsSideways(page)).toEqual({ page: false, stack: false, column: false });
+    await page.getByTestId("fold-tracks").click();
+    expect(await scrollsSideways(page)).toEqual({ page: false, stack: false, column: false });
+  });
+}
+
+test("a playlist with a warning shows the mark on the folded Tracks header", async ({ page }, testInfo) => {
+  const warned = { ...LONG_PLAYLIST, job_id: "j-warned", warnings: ["Artist gap broken between 4 and 6"] };
+  await openSeedsMode(page, { pg_centre_layout: { seedsH: 166, mapH: 224, folded: { seeds: false, map: false, tracks: true } } }, warned);
+  const mark = page.getByTestId("tracks-warnings");
+  await expect(mark).toBeVisible();
+  await expect(mark).toHaveText("⚠ 1");
+  await expect(mark).toHaveAttribute("aria-label", "1 playlist warning");
+  await page.screenshot({ path: testInfo.outputPath("tracks-folded-warning.png") });
+  // Opened, the notice itself is there and the mark is gone.
+  await page.getByTestId("fold-tracks").click();
+  await expect(page.getByTestId("degraded-notice")).toBeVisible();
+  await expect(mark).toHaveCount(0);
 });

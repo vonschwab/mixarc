@@ -83,3 +83,28 @@ describe("TrackTable track lengths", () => {
     expect(lengths()).toEqual(["6:40", "3:20", "1:30"]);
   });
 });
+
+describe("TrackTable sticky header", () => {
+  const headers = () => screen.getAllByRole("columnheader");
+
+  it("sticks every header cell when asked, on an opaque panel background", () => {
+    render(
+      <PlayerProvider>
+        <TrackTable tracks={[track()]} stickyHeader />
+      </PlayerProvider>,
+    );
+    for (const th of headers()) {
+      expect(th.className.split(/\s+/)).toContain("sticky");
+      expect(th.className.split(/\s+/)).toContain("bg-panel");
+    }
+  });
+
+  it("leaves the header cells alone by default", () => {
+    render(
+      <PlayerProvider>
+        <TrackTable tracks={[track()]} />
+      </PlayerProvider>,
+    );
+    for (const th of headers()) expect(th.className.split(/\s+/)).not.toContain("sticky");
+  });
+});
