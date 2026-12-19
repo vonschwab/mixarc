@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { computeAccessibleDescription, computeAccessibleName } from "dom-accessibility-api";
 import { Section } from "./Section";
 
 afterEach(() => cleanup());
@@ -69,6 +70,42 @@ describe("Section", () => {
     const btn = screen.getByTestId("fold-x");
     expect(btn.textContent).toContain("Things");
     expect(btn.textContent).toContain("8 seeds");
+  });
+
+  it("names the fold button by its title alone and describes it with the summary", () => {
+    renderSection({ summary: "8 seeds" });
+    const btn = screen.getByTestId("fold-x");
+    expect(computeAccessibleName(btn)).toBe("Things");
+    expect(computeAccessibleDescription(btn)).toBe("8 seeds");
+    expect(screen.getByRole("button", { name: "Things" })).toBe(btn);
+  });
+
+  it("reads a summary made of several nodes as one description", () => {
+    renderSection({ summary: <><span>30 tracks</span> <span>mean T 0.79</span></> });
+    const btn = screen.getByTestId("fold-x");
+    expect(computeAccessibleName(btn)).toBe("Things");
+    expect(computeAccessibleDescription(btn)).toContain("30 tracks");
+    expect(computeAccessibleDescription(btn)).toContain("mean T 0.79");
+  });
+
+  it("has no description reference when there is no summary", () => {
+    renderSection();
+    const btn = screen.getByTestId("fold-x");
+    expect(btn.hasAttribute("aria-describedby")).toBe(false);
+    expect(computeAccessibleName(btn)).toBe("Things");
+  });
+
+  it("gives each section its own title and summary ids", () => {
+    render(
+      <>
+        <Section id="a" title="A" summary="one" folded={false} onToggle={() => {}} bodyMin={72}><p /></Section>
+        <Section id="b" title="B" summary="two" folded={false} onToggle={() => {}} bodyMin={72}><p /></Section>
+      </>,
+    );
+    expect(computeAccessibleName(screen.getByTestId("fold-a"))).toBe("A");
+    expect(computeAccessibleName(screen.getByTestId("fold-b"))).toBe("B");
+    expect(computeAccessibleDescription(screen.getByTestId("fold-a"))).toBe("one");
+    expect(computeAccessibleDescription(screen.getByTestId("fold-b"))).toBe("two");
   });
 
   it("is a native focusable button, so Enter and Space operate it in a browser", () => {

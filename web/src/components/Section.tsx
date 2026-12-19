@@ -10,7 +10,7 @@ import type { ReactNode, Ref } from "react";
 export function Section(p: {
   id: string;
   title: string;
-  summary?: ReactNode; // text only: it sits inside the fold button
+  summary?: ReactNode; // text only: it sits inside the fold button, which it describes (the title names it)
   right?: ReactNode; // outside the button, so its own controls are not nested in it
   folded: boolean;
   onToggle: () => void;
@@ -46,6 +46,8 @@ export function Section(p: {
           data-testid={`fold-${p.id}`}
           aria-expanded={!p.folded}
           aria-controls={`${p.id}-body`}
+          aria-labelledby={`${p.id}-title`}
+          aria-describedby={p.summary != null ? `${p.id}-summary` : undefined}
           onClick={p.onToggle}
           className={`flex min-w-0 flex-auto items-center gap-2 px-3 text-left text-xs enabled:hover:bg-rowsel ${
             p.tallHeader ? "min-h-11" : "min-h-9 pointer-coarse:min-h-11"
@@ -54,8 +56,10 @@ export function Section(p: {
           <span aria-hidden="true" className="w-3 shrink-0 text-faint">
             {p.folded ? "▸" : "▾"}
           </span>
-          <span className="shrink-0 font-medium text-text">{p.title}</span>
-          {p.summary != null && <span className="min-w-0 truncate text-muted">{p.summary}</span>}
+          <span id={`${p.id}-title`} className="shrink-0 font-medium text-text">{p.title}</span>
+          {p.summary != null && (
+            <span id={`${p.id}-summary`} className="min-w-0 truncate text-muted">{p.summary}</span>
+          )}
         </button>
         {p.right != null && <div className="ml-auto flex shrink-0 items-center gap-2 px-3 py-0.5">{p.right}</div>}
       </div>
