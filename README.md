@@ -129,8 +129,9 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   a playlist is on screen) and Tracks fold down, and the Seeds and Map sizes can be dragged. The
   Seeds and Tracks lists each scroll on their own. The **Map** is a read-only chart of the whole
   playlist: an energy line, your seeds as large dots, the bridges between them as bands, and a
-  yellow badge on the weakest handoffs under 0.70, up to five. Your folds and sizes are
-  kept between visits, and a playlist made before the Map existed shows a sentence instead.
+  yellow badge on the weakest handoffs under 0.70, up to five. MixArc remembers which
+  sections you folded and how tall you made Seeds and Map; with no playlist on screen, Settings
+  starts open. A playlist made before the Map existed shows a sentence instead.
 - **Browser GUI.** Generate playlists, run library analysis/enrichment, review and adjudicate
   genres, and edit the taxonomy graph — all from a local web app. No desktop GUI dependency.
 
