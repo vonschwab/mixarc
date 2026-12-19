@@ -25,6 +25,9 @@ export function summarizeFolded(body: GenerateRequestBody, ctx: { radioChannelNa
     if (body.popularity_mode !== "oops" && body.popular_seeds_mode && body.popular_seeds_mode !== "off") {
       parts.push(`Popular seeds ${body.popular_seeds_mode === "fire" ? "🔥" : body.popular_seeds_mode}`);
     }
+    // The Style popover lives in the Artist-options row, so chosen tags fold away with it. (In
+    // Seeds mode it is in the dials row, which never folds.)
+    if (body.steering_tags && body.steering_tags.length > 0) parts.push(`Style: ${body.steering_tags.join(", ")}`);
   }
   parts.push(body.recency_enabled === false ? "Freshness off" : `Freshness ${body.recency_days ?? 14}d`);
   if (body.exclude_seed_tracks_from_recency) parts.push("Skip recent seeds");

@@ -814,17 +814,20 @@ export function GenerateControls({
       </div>
 
       {/* Folded: one line that says what the hidden rows hold. */}
-      {folded && fold && (
-        <button
-          type="button"
-          data-testid="settings-summary"
-          onClick={fold.onToggle}
-          title="Show all the settings"
-          className="block w-full min-h-6 pointer-coarse:min-h-11 border-b border-hairline bg-bg px-3 py-1 text-left text-xs text-muted hover:text-text"
-        >
-          {summarizeFolded(buildBody(seedEpoch), { radioChannelName })}
-        </button>
-      )}
+      {folded && fold && (() => {
+        const reminder = summarizeFolded(buildBody(seedEpoch), { radioChannelName });
+        return (
+          <button
+            type="button"
+            data-testid="settings-summary"
+            onClick={fold.onToggle}
+            title={reminder}
+            className="block w-full min-w-0 min-h-6 pointer-coarse:min-h-11 truncate border-b border-hairline bg-bg px-3 py-1 text-left text-xs text-muted hover:text-text"
+          >
+            {reminder}
+          </button>
+        );
+      })()}
 
       {/* ── Freshness + spacing ──────────────────────────────────────────── */}
       <div

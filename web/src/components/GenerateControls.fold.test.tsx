@@ -46,6 +46,8 @@ describe("GenerateControls fold", () => {
     expect(range.closest(".hidden")).toBeNull();
     const summary = screen.getByTestId("settings-summary");
     expect(summary.textContent).toBe("Freshness 14d");
+    expect(summary.getAttribute("title")).toBe("Freshness 14d"); // one line, cut with an ellipsis: the title has it all
+    expect(summary.className.split(/\s+/)).toContain("truncate");
     // The reminder line sits directly after the dials row.
     expect(summary.previousElementSibling?.contains(range)).toBe(true);
     const toggle = screen.getByTestId("fold-settings");

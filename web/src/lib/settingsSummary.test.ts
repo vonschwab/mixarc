@@ -49,6 +49,15 @@ describe("summarizeFolded", () => {
     expect(summarizeFolded({ ...base, mode: "artist" }, {})).toBe("Freshness 14d");
   });
 
+  it("names the Style tags a folded Artist row hides, after the other artist options", () => {
+    const artist: GenerateRequestBody = { ...base, mode: "artist", artist: "X", steering_tags: ["shoegaze", "slowcore"] };
+    expect(summarizeFolded(artist, {})).toBe("Style: shoegaze, slowcore · Freshness 14d");
+    expect(summarizeFolded({ ...artist, mode: "seeds" }, {})).toBe("Freshness 14d");
+    expect(summarizeFolded({ ...artist, artist_presence: "high", include_collaborations: true }, {}))
+      .toBe("Artist presence high · Include collaborations · Style: shoegaze, slowcore · Freshness 14d");
+    expect(summarizeFolded({ ...artist, steering_tags: [] }, {})).toBe("Freshness 14d");
+  });
+
   it("does not repeat a popular-seeds value that Oops, All Bangers forced", () => {
     expect(summarizeFolded({ ...base, mode: "artist", popularity_mode: "oops", popular_seeds_mode: "fire" }, {}))
       .toBe("Freshness 14d");
