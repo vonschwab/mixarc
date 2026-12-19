@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
-import { computeAccessibleDescription, computeAccessibleName } from "dom-accessibility-api";
 import { Section } from "./Section";
 
 afterEach(() => cleanup());
@@ -72,27 +71,25 @@ describe("Section", () => {
     expect(btn.textContent).toContain("8 seeds");
   });
 
+  // getByRole matches a string name exactly (whole string), so "Things" would not match "Things 8 seeds".
   it("names the fold button by its title alone and describes it with the summary", () => {
     renderSection({ summary: "8 seeds" });
     const btn = screen.getByTestId("fold-x");
-    expect(computeAccessibleName(btn)).toBe("Things");
-    expect(computeAccessibleDescription(btn)).toBe("8 seeds");
     expect(screen.getByRole("button", { name: "Things" })).toBe(btn);
+    expect(screen.getByRole("button", { name: "Things", description: "8 seeds" })).toBe(btn);
+    expect(screen.queryByRole("button", { name: "Things 8 seeds" })).toBeNull();
   });
 
   it("reads a summary made of several nodes as one description", () => {
     renderSection({ summary: <><span>30 tracks</span> <span>mean T 0.79</span></> });
-    const btn = screen.getByTestId("fold-x");
-    expect(computeAccessibleName(btn)).toBe("Things");
-    expect(computeAccessibleDescription(btn)).toContain("30 tracks");
-    expect(computeAccessibleDescription(btn)).toContain("mean T 0.79");
+    const btn = screen.getByRole("button", { name: "Things", description: /30 tracks\s+mean T 0\.79/ });
+    expect(btn).toBe(screen.getByTestId("fold-x"));
   });
 
   it("has no description reference when there is no summary", () => {
     renderSection();
-    const btn = screen.getByTestId("fold-x");
+    const btn = screen.getByRole("button", { name: "Things" });
     expect(btn.hasAttribute("aria-describedby")).toBe(false);
-    expect(computeAccessibleName(btn)).toBe("Things");
   });
 
   it("gives each section its own title and summary ids", () => {
@@ -102,10 +99,8 @@ describe("Section", () => {
         <Section id="b" title="B" summary="two" folded={false} onToggle={() => {}} bodyMin={72}><p /></Section>
       </>,
     );
-    expect(computeAccessibleName(screen.getByTestId("fold-a"))).toBe("A");
-    expect(computeAccessibleName(screen.getByTestId("fold-b"))).toBe("B");
-    expect(computeAccessibleDescription(screen.getByTestId("fold-a"))).toBe("one");
-    expect(computeAccessibleDescription(screen.getByTestId("fold-b"))).toBe("two");
+    expect(screen.getByRole("button", { name: "A", description: "one" })).toBe(screen.getByTestId("fold-a"));
+    expect(screen.getByRole("button", { name: "B", description: "two" })).toBe(screen.getByTestId("fold-b"));
   });
 
   it("is a native focusable button, so Enter and Space operate it in a browser", () => {
