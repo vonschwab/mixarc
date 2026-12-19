@@ -165,67 +165,67 @@ describe("TrackTable highlight", () => {
 
   describe("scrolling a new range into view", () => {
     // jsdom lays nothing out, so each test gives the scroll box, the pinned header and the rows a
-    // position. The box shows y 100..400 and the pinned header covers 100..130.
+    // position. The box shows y 100..400 and the pinned header cells cover 100..130. The box's own
+    // scrollTop starts at 50 (a plain property here; the real browser clamps it).
     const rect = (el: Element, top: number, bottom: number) => {
       (el as HTMLElement).getBoundingClientRect = () =>
         ({ top, bottom, left: 0, right: 0, width: 0, height: bottom - top, x: 0, y: top, toJSON() {} }) as DOMRect;
     };
+    const box = () => screen.getByTestId("scroller");
     const place = (rowTops: number[]) => {
-      rect(screen.getByTestId("scroller"), 100, 400);
+      rect(box(), 100, 400);
       rect(document.querySelector("thead th")!, 100, 130); // the cells stick; the thead itself scrolls away
       screen.getAllByRole("row").slice(1).forEach((row, i) => rect(row, rowTops[i], rowTops[i] + 60));
+      Object.defineProperty(box(), "scrollTop", { value: 50, writable: true, configurable: true });
     };
-    const scrolling = (highlight: { start: number; end: number } | null, rowTops: number[] | null, sticky = true) => {
-      const ui = (h: typeof highlight) => (
-        <PlayerProvider>
-          <div data-testid="scroller" style={{ overflowY: "auto" }}>
-            <TrackTable tracks={four()} stickyHeader={sticky} highlight={h} />
-          </div>
-        </PlayerProvider>
-      );
+    const ui = (h: { start: number; end: number } | null, sticky = true) => (
+      <PlayerProvider>
+        <div data-testid="scroller" style={{ overflowY: "auto" }}>
+          <TrackTable tracks={four()} stickyHeader={sticky} highlight={h} />
+        </div>
+      </PlayerProvider>
+    );
+    const scrolling = (highlight: { start: number; end: number } | null, rowTops: number[]) => {
       const view = render(ui(null));
-      if (rowTops) place(rowTops);
+      place(rowTops);
       view.rerender(ui(highlight));
-      return { view, ui };
+      return view;
     };
-    const calls = () => (Element.prototype.scrollIntoView as unknown as ReturnType<typeof vi.fn>).mock;
+    const scrollTop = () => (box() as unknown as { scrollTop: number }).scrollTop;
+    // The page around the list must never be scrolled: only the box's own scrollTop may change.
+    const scrollIntoView = () => (Element.prototype.scrollIntoView as unknown as ReturnType<typeof vi.fn>);
+    const stubScrollIntoView = () => { Element.prototype.scrollIntoView = vi.fn(); };
 
     it("does not scroll when the whole range is already between the pinned header and the bottom of the box", () => {
-      Element.prototype.scrollIntoView = vi.fn();
+      stubScrollIntoView();
       scrolling({ start: 1, end: 2 }, [140, 200, 260, 320]); // rows 1 and 2 sit at 200..320
-      expect(calls().calls).toHaveLength(0);
+      expect(scrollTop()).toBe(50);
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
 
-    it("scrolls the first highlighted row to the top, under the pinned header, when the last row is below the box", () => {
-      Element.prototype.scrollIntoView = vi.fn();
-      scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]); // row 3 ends at 420 > 400
-      expect(calls().calls).toEqual([[{ block: "start" }]]);
-      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[3]);
-      expect((calls().contexts[0] as HTMLElement).style.scrollMarginTop).toMatch(/px$/);
+    it("scrolls the box so the first highlighted row is directly under the pinned header, when the last row is below the box", () => {
+      stubScrollIntoView();
+      scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]); // row 3 ends at 420 > 400; row 2 starts at 300
+      expect(scrollTop()).toBe(50 + (300 - 130));
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
 
-    it("scrolls when the first row is hidden behind the pinned header", () => {
-      Element.prototype.scrollIntoView = vi.fn();
+    it("scrolls back up when the first row is hidden behind the pinned header", () => {
+      stubScrollIntoView();
       scrolling({ start: 1, end: 1 }, [0, 110, 200, 260]); // row 1 starts at 110 < 130
-      expect(calls().calls).toEqual([[{ block: "start" }]]);
+      expect(scrollTop()).toBe(50 + (110 - 130));
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
 
     it("scrolls a range taller than the box, starting at its top", () => {
-      Element.prototype.scrollIntoView = vi.fn();
+      stubScrollIntoView();
       scrolling({ start: 0, end: 3 }, [300, 360, 420, 480]);
-      expect(calls().calls).toEqual([[{ block: "start" }]]);
-      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[1]);
+      expect(scrollTop()).toBe(50 + (300 - 130));
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
 
     it("takes the first and last highlighted rows as they are in the table now, when it is sorted", () => {
-      Element.prototype.scrollIntoView = vi.fn();
-      const ui = (h: { start: number; end: number } | null) => (
-        <PlayerProvider>
-          <div data-testid="scroller" style={{ overflowY: "auto" }}>
-            <TrackTable tracks={four()} stickyHeader highlight={h} />
-          </div>
-        </PlayerProvider>
-      );
+      stubScrollIntoView();
       const view = render(ui(null));
       fireEvent.click(screen.getByText("Length"));
       fireEvent.click(screen.getByText("Length")); // shortest first: Delta, Charlie, Bravo, Alpha
@@ -233,24 +233,35 @@ describe("TrackTable highlight", () => {
       rect(screen.getAllByRole("row")[2], 150, 210); // Charlie stays inside the box ...
       rect(screen.getAllByRole("row")[3], 500, 560); // ... Bravo, the last highlighted row in the table, is far below
       view.rerender(ui({ start: 1, end: 2 }));
-      expect(calls().calls).toHaveLength(1);
-      expect(calls().contexts[0]).toBe(screen.getAllByRole("row")[2]); // Charlie is first in the table now
+      expect(scrollTop()).toBe(50 + (150 - 130)); // Charlie is first in the table now
+      expect(scrollIntoView()).not.toHaveBeenCalled();
+    });
+
+    it("measures against the top of the box when the header is not pinned", () => {
+      stubScrollIntoView();
+      const view = render(ui(null, false));
+      place([0, 0, 450, 0]); // row 2 is below the box (100..400)
+      view.rerender(ui({ start: 2, end: 2 }, false));
+      expect(scrollTop()).toBe(50 + (450 - 100));
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
 
     it("scrolls only when the range changes, not on the same range again, a clear, or a re-render", () => {
-      Element.prototype.scrollIntoView = vi.fn();
-      const { view, ui } = scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]);
-      expect(calls().calls).toHaveLength(1);
+      stubScrollIntoView();
+      const view = scrolling({ start: 2, end: 3 }, [0, 140, 300, 360]);
+      const after = scrollTop();
+      expect(after).toBe(220);
+      (box() as unknown as { scrollTop: number }).scrollTop = 7; // the listener scrolls on their own
       view.rerender(ui({ start: 2, end: 3 }));
       view.rerender(ui(null));
-      expect(calls().calls).toHaveLength(1);
+      expect(scrollTop()).toBe(7);
     });
 
-    it("falls back to scrolling the row into view when no ancestor scrolls", () => {
-      Element.prototype.scrollIntoView = vi.fn();
+    it("does nothing when no ancestor scrolls", () => {
+      stubScrollIntoView();
       const view = render(<PlayerProvider><TrackTable tracks={four()} highlight={null} /></PlayerProvider>);
       view.rerender(<PlayerProvider><TrackTable tracks={four()} highlight={{ start: 1, end: 1 }} /></PlayerProvider>);
-      expect(calls().calls).toEqual([[{ block: "nearest" }]]);
+      expect(scrollIntoView()).not.toHaveBeenCalled();
     });
   });
 

@@ -532,6 +532,26 @@ const MAP_30 = mappedPlaylist(30, 5, { weak: [8, 17, 22], noEnergy: [13], seeds:
 
 const boxOf = (page: Page, testId: string) => page.getByTestId(testId).boundingBox().then((b) => b!);
 
+// Where everything that could scroll sits: every ancestor of the track list up to the document
+// (overflow:hidden ones too), the window, the app's top bar and the Map. Choosing a bridge may move
+// the list's own scroll box and nothing else.
+async function pageScroll(page: Page) {
+  return page.evaluate(() => {
+    const chain: string[] = [];
+    let depth = 0;
+    for (let el = document.querySelector('[data-testid="tracks-scroll"]')!.parentElement; el; el = el.parentElement, depth++) {
+      chain.push(`${depth}:${el.tagName.toLowerCase()}${el.getAttribute("data-testid") ? `#${el.getAttribute("data-testid")}` : ""}=${el.scrollTop}`);
+    }
+    return {
+      chain,
+      scrollY: window.scrollY,
+      scrollingElement: document.scrollingElement?.scrollTop ?? 0,
+      topBar: document.querySelector("header")!.getBoundingClientRect().top,
+      mapPlot: document.querySelector('[data-testid="map-plot"]')?.getBoundingClientRect().top ?? null,
+    };
+  });
+}
+
 // The row is fully visible inside the track list's scroll box and not behind the pinned header.
 async function expectRowBelowPinnedHeader(page: Page, index: number) {
   const place = () => page.evaluate((i) => {
@@ -587,6 +607,7 @@ test("the Map shows the whole 30-track playlist inside its section, and a band b
   const [, first, last] = label.match(/tracks (\d+) to (\d+)/)!.map(Number);
   // Click the empty strip at the top of the band: a dot sits over its middle.
   const clickBand = async () => band.click({ position: { x: ((await band.boundingBox())!.width) / 2, y: 6 } });
+  const around = await pageScroll(page);
   await clickBand();
   await expect(band).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("map-caption")).toHaveText(label);
@@ -595,6 +616,9 @@ test("the Map shows the whole 30-track playlist inside its section, and a band b
   await expect(page.locator(`tr[data-index="${first - 1}"]`)).toHaveAttribute("data-highlighted", "true");
   await expect(rows.nth(first - 2)).not.toHaveAttribute("data-highlighted", "true");
   await expectRowBelowPinnedHeader(page, first - 1);
+  expect(await scroll.evaluate((el) => el.scrollTop), "the list itself moved").toBeGreaterThan(0);
+  // Nothing around the list moved: no ancestor, not the window, not the top bar, not the Map.
+  expect(await pageScroll(page), "choosing a bridge scrolled something besides the track list").toEqual(around);
   await page.screenshot({ path: testInfo.outputPath("map-30-bridge-selected.png") });
   await testInfo.attach("map-30-bridge-selected", { path: testInfo.outputPath("map-30-bridge-selected.png"), contentType: "image/png" });
 
@@ -838,6 +862,41 @@ test("a band or row already on screen leaves the list still; one that is not bri
   await page.locator(`tr[data-index="${firstTrack}"]`).locator("td").nth(2).click();
   await expect(page.locator('tr[data-highlighted="true"]')).toHaveCount(1);
   expect(await top()).toBe(before);
+});
+
+test("a short window where the stack scrolls: choosing a bridge moves only the list, not the stack or the Map", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1024, height: 600 });
+  await openSeedsMode(page, {}, MAP_30);
+  await page.getByTestId("fold-settings").click(); // Settings open: the stack has more than fits
+  await expect(page.getByTestId("fold-settings")).toHaveAttribute("aria-expanded", "true");
+  const stack = page.getByTestId("centre-stack");
+  expect(await stack.evaluate((el) => el.scrollHeight > el.clientHeight), "the stack scrolls here").toBe(true);
+  // Scroll the stack so the Map's plot starts a little below the stack's top edge.
+  await stack.evaluate((el) => {
+    const plot = document.querySelector('[data-testid="map-plot"]')!.getBoundingClientRect();
+    el.scrollTop += plot.top - el.getBoundingClientRect().top - 20;
+  });
+  const stackTop = () => stack.evaluate((el) => el.scrollTop);
+  expect(await stackTop(), "the stack is scrolled, not at its start").toBeGreaterThan(0);
+  const band = page.getByTestId("map-band").nth(1); // tracks 7 to 10: their rows are not in view
+  const label = (await band.getAttribute("aria-label"))!;
+  const [, firstTrack] = label.match(/tracks (\d+) to (\d+)/)!.map(Number);
+  await band.scrollIntoViewIfNeeded();
+  const around = await pageScroll(page);
+  const stackBefore = await stackTop();
+  const list = page.getByTestId("tracks-scroll");
+  expect(await list.evaluate((el) => el.scrollTop)).toBe(0);
+  await band.click({ position: { x: ((await band.boundingBox())!.width) / 2, y: 6 } });
+  await expect(band).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => list.evaluate((el) => el.scrollTop), { message: "the list moved" }).toBeGreaterThan(0);
+  expect(await stackTop(), "the stack did not move").toBe(stackBefore);
+  expect(await pageScroll(page), "nothing around the list moved").toEqual(around);
+  const gap = await page.evaluate((index) => {
+    const header = document.querySelector('[data-testid="track-table"] thead th')!.getBoundingClientRect();
+    return document.querySelector(`tr[data-index="${index}"]`)!.getBoundingClientRect().top - header.bottom;
+  }, firstTrack - 1);
+  expect(Math.abs(gap), "the bridge's first row is directly under the pinned header").toBeLessThanOrEqual(3);
+  await page.screenshot({ path: testInfo.outputPath("map-short-window-bridge.png") });
 });
 
 test("clicking just beside a seed dot at 200 tracks selects that seed, not a neighbour", async ({ page }) => {

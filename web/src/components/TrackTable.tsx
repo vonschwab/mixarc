@@ -46,9 +46,10 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader,
   const end = highlight?.end ?? null;
   // When the Map picks a new range: if the first and last highlighted rows (as the table shows them
   // now, sorted or not) are both fully visible between the pinned header and the bottom of the
-  // list's scroll box, leave the list alone; otherwise bring the first one to the top, directly
-  // under the pinned header (its scroll margin is the header's height). A range taller than the
-  // box simply starts at the top. Runs only when the range changes.
+  // list's scroll box, leave the list alone; otherwise scroll that box so the first one sits
+  // directly under the pinned header (a range taller than the box simply starts at the top).
+  // Only the box's own scrollTop is set: scrollIntoView would also scroll every scrollable (or
+  // overflow-hidden) ancestor, the page around the list included. Runs only when the range changes.
   useEffect(() => {
     if (start === null) return;
     const table = tableRef.current;
@@ -56,20 +57,15 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader,
     const marked = table.querySelectorAll<HTMLElement>('tbody tr[data-highlighted="true"]');
     const first = marked[0];
     const last = marked[marked.length - 1];
-    if (!first || !last || typeof first.scrollIntoView !== "function") return;
     const box = scrollParent(table);
-    if (!box) {
-      first.scrollIntoView({ block: "nearest" });
-      return;
-    }
+    if (!first || !last || !box) return;
     const boxRect = box.getBoundingClientRect();
-    const pinned = stickyHeader ? table.tHead : null;
     // The header cells are what stick (the thead itself scrolls away), so measure one of them.
-    const pinnedCell = pinned?.querySelector("th");
+    const pinnedCell = stickyHeader ? table.tHead?.querySelector("th") : null;
     const top = pinnedCell ? pinnedCell.getBoundingClientRect().bottom : boxRect.top;
-    if (first.getBoundingClientRect().top >= top - 0.5 && last.getBoundingClientRect().bottom <= boxRect.bottom + 0.5) return;
-    first.style.scrollMarginTop = `${pinned?.offsetHeight ?? 0}px`;
-    first.scrollIntoView({ block: "start" });
+    const firstTop = first.getBoundingClientRect().top;
+    if (firstTop >= top - 0.5 && last.getBoundingClientRect().bottom <= boxRect.bottom + 0.5) return;
+    box.scrollTop += firstTop - top;
   }, [start, end, stickyHeader]);
 
   const player = usePlayer();
