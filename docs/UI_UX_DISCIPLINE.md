@@ -47,6 +47,27 @@ automates most of them.
   feedback on tap.
 - **T5 — Numeric fields declare `inputMode`** (`numeric`/`decimal`) so the phone shows the right
   keyboard.
+- **T6 — A drag bar exists only on desktop, and the keyboard can do everything the mouse can.**
+  It is a focusable `role="separator"` (`aria-orientation`, `aria-controls`, `aria-valuenow/min/max`).
+  Arrow keys move it 16 px a press, Home and End go to the smallest and largest size, Enter
+  restores the default, and so does a double-click. Its pointer target is at least 12 px
+  (`ResizeBar` draws an 8 px strip with a 16 px target), which T1's 24 px floor allows only because
+  it is desktop-only and the same size change is always available another way: each section it
+  resizes also folds with a normal-size button. It shows the global focus ring (C5). A drag bar
+  never appears on the phone; the phone folds or unfolds, it does not resize. *Verify:*
+  `web/src/components/ResizeBar.test.tsx` (keys, double-click, ARIA values) and the drag-bar
+  specs in `web/tests/panels.spec.ts`; Tab to a bar at 1400 px and press each key; at 390 px
+  confirm the `resize-seeds` and `resize-map` bars do not exist.
+- **T7 — A mark inside a chart may be smaller than 24 px only when a control of normal size
+  selects the same thing.** On the playlist Map a dot is the same size as the space between
+  tracks, at most 24 px, so at 200 tracks it is narrow. That is allowed because every track is also
+  a full-size row in the track list and every bridge is also a band. Rules for such marks: ordinary
+  dots never overlap; a seed's click area is at least as wide as its visible dot and sits above its
+  neighbours', and two seeds never overlap; the marks are reachable by keyboard (one Tab stop per
+  group of marks, arrows / Home / End inside it, Enter or Space selects); and the chart is read-only
+  on the phone, because there the dots cannot be reached reliably. *Verify:* the 200-track specs
+  in `web/tests/panels.spec.ts` ("no overlapping seed labels or hit areas", "clicking just beside
+  a seed dot") and `web/src/lib/playlistMapLayout.test.ts`.
 
 ### Viewport & layout (iOS Safari)
 

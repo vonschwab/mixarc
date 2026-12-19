@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Browser GUI
+
+- **The centre column is four sections: Settings, Seeds, Map and Tracks (desktop).** Each has its
+  own scroll, so a long seed list can no longer push the track list off the screen, and each folds
+  to one line. Seeds and Map have a drag bar under them (arrow keys move it 16 px; Home and End go
+  to the smallest and largest size; Enter or a double-click restores the default). Tracks keeps at
+  least 96 px; in a window too short for everything the sections shrink to their minimums and then
+  the column scrolls, and Generate stays reachable. Sizes and folds are remembered between visits.
+- **Settings folds behind a reminder.** The first row and the Range / Flow / Pace row always stay.
+  The Radio row, the Artist options and the Freshness row fold into one line that names what is
+  hidden. Settings folds by itself once a playlist is on screen, and a "Changed since this
+  playlist" tag appears when the form no longer matches the request that made it. Generate is not
+  relabelled.
+- **Seeds are one line each.** Title, artist, up to three genre chips then "+N", and First / Last.
+  The seed search stays in the header, usable while Seeds is folded.
+- **The Map.** A read-only chart of the whole playlist: an energy line; seeds as large dots with the
+  artist underneath (in Artist, Genre and History modes, the anchor tracks the generator chose);
+  bridges as tinted bands; a yellow badge with the score on the five weakest handoffs under 0.70;
+  a gap in the line for a track with no energy reading. Click a dot or a band to highlight those
+  rows in Tracks (only the track list scrolls); click a row to mark its dot. It changes nothing in
+  the playlist. On a phone it is a folded strip above the track list, for looking only.
+- **Warnings sit with the tracks.** The degraded-playlist, old-history, relaxed-constraints and
+  save-failed notices are above the list inside Tracks (at most half of it, scrolling on their own),
+  and a folded Tracks header shows "⚠ n".
+- **Restart MixArc once.** New playlists carry each track's energy and a seed flag only after
+  MixArc is restarted. A playlist made before that, or by a MixArc that has not been restarted
+  since, shows "No map for this playlist" and otherwise works as before; generate again to get the
+  map.
+- **New rules in `docs/UI_UX_DISCIPLINE.md`** (T6, T7) for drag bars and for chart marks.
+
 ### Artist mode
 
 - **Multi-artist blend.** Artist mode accepts 2+ artists and builds every pier from the
