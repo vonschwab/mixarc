@@ -32,6 +32,9 @@ export function replacePlaylistTrack(playlist: PlaylistOut, position: number, ca
     file_path: candidate.file_path,
     transition_score: candidate.incoming_transition ?? null,
     bpm: candidate.bpm ?? null,
+    energy: candidate.energy ?? null,
+    // The slot keeps its role; a playlist that never recorded seeds stays unknown.
+    is_seed: playlist.tracks[position].is_seed ?? null,
   };
   tracks[position + 1] = { ...tracks[position + 1], transition_score: candidate.outgoing_transition ?? null };
 

@@ -112,6 +112,10 @@ export interface TrackOut {
   popularity_rank?: number | null;
   /** Undefined on playlists saved before tracks carried a tempo. */
   bpm?: number | null;
+  /** Library-wide z-score. Absent or null: not known (older playlist, or no reading). */
+  energy?: number | null;
+  /** Whether the generator placed this track as a seed. Absent or null: not recorded. */
+  is_seed?: boolean | null;
   genres: string[];
 }
 
@@ -195,6 +199,8 @@ export interface CandidateOut {
   incoming_transition?: number | null;
   outgoing_transition?: number | null;
   bpm?: number | null;
+  /** Library-wide z-score. Absent or null: not known. */
+  energy?: number | null;
   // Identity the exporters resolve on — must be stamped onto the replaced track,
   // or Plex/M3U export keeps the old track's file_path.
   file_path: string;

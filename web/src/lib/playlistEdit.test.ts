@@ -67,3 +67,28 @@ it("leaves pace blank for a playlist saved before tracks carried a tempo", () =>
   const pace = replacePlaylistTrack(pacedPlaylist([undefined, undefined, undefined]), 1, swap).receipt!.pace;
   expect(pace.bpm_std).toBeNull();
 });
+
+function seededPlaylist(isSeed: Array<boolean | undefined>): PlaylistOut {
+  return {
+    name: "Mix", track_count: isSeed.length,
+    tracks: isSeed.map((seed, position) => ({
+      position, is_seed: seed, energy: 0.1, transition_score: position ? 0.5 : null, rating_key: String(position),
+      title: "Track", artist: "A", album: "", genres: [], file_path: "", duration_ms: 1,
+    })),
+    metrics: {},
+  };
+}
+
+it("gives the replacement the candidate's energy and keeps the slot's seed role", () => {
+  const result = replacePlaylistTrack(seededPlaylist([true, false, true, false, true]), 2, { ...swap, energy: -0.6 });
+  expect(result.tracks[2].energy).toBe(-0.6);
+  expect(result.tracks[2].is_seed).toBe(true);
+});
+
+it("records an unknown energy as null when the candidate carries none", () => {
+  expect(replacePlaylistTrack(seededPlaylist([true, false, false, true]), 1, swap).tracks[1].energy).toBeNull();
+});
+
+it("leaves the seed role unknown for a playlist that never recorded seeds", () => {
+  expect(replacePlaylistTrack(seededPlaylist([undefined, undefined, undefined]), 1, swap).tracks[1].is_seed).toBeNull();
+});
