@@ -61,3 +61,49 @@ it("turns a selection into track rows", () => {
   expect(selectionRange(m, { kind: "bridge", bridge: 9 })).toBeNull();
   expect(selectionRange(m, null)).toBeNull();
 });
+
+// ---- Characterisation: behaviour the code already has, pinned.
+
+// Fails if a bridge could only begin after the first seed, or the last one were never closed.
+it("makes a bridge of the tracks before the first seed and of those after the last", () => {
+  const m = buildMapModel([
+    t(0, { is_seed: false, energy: 0 }), t(1, { is_seed: false, energy: 0 }), t(2, { is_seed: true, energy: 0 }),
+    t(3, { is_seed: false, energy: 0 }), t(4, { is_seed: true, energy: 0 }),
+    t(5, { is_seed: false, energy: 0 }), t(6, { is_seed: false, energy: 0 }),
+  ]);
+  expect(m.bridges).toEqual([{ n: 1, start: 0, end: 1 }, { n: 2, start: 3, end: 3 }, { n: 3, start: 5, end: 6 }]);
+});
+// Fails if the closing step ran only when the playlist ends on a non-seed, or the opening one needed a seed first.
+it("has a leading bridge alone, and a trailing bridge alone", () => {
+  expect(buildMapModel([t(0, { is_seed: false, energy: 0 }), t(1, { is_seed: true, energy: 0 })]).bridges)
+    .toEqual([{ n: 1, start: 0, end: 0 }]);
+  expect(buildMapModel([t(0, { is_seed: true, energy: 0 }), t(1, { is_seed: false, energy: 0 })]).bridges)
+    .toEqual([{ n: 1, start: 1, end: 1 }]);
+});
+// Fails if isNumber became a bare typeof check: -Infinity would be a badge and NaN would be the weakest.
+it("never badges or reports a handoff that is not a finite number", () => {
+  const m = buildMapModel([
+    t(0, { energy: 0 }), t(1, { energy: 0, transition_score: NaN }), t(2, { energy: 0, transition_score: Infinity }),
+    t(3, { energy: 0, transition_score: -Infinity }), t(4, { energy: 0, transition_score: 0.5 }),
+  ]);
+  expect(m.badges).toEqual([{ index: 4, score: 0.5 }]);
+  expect(m.weakest).toBe(0.5);
+  expect(m.points.map((p) => p.handoff)).toEqual([null, null, null, null, 0.5]);
+});
+// Fails if the tie-break by track index were dropped or reversed (equal scores would keep the later tracks).
+it("gives the badges at a tie to the earlier tracks", () => {
+  // Under 0.70: 0.6 at 1, five of 0.5 at 2 to 6, 0.4 at 7. Room for five: 0.4, then the first four 0.5s.
+  const scores = [0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4];
+  const m = buildMapModel([t(0, { energy: 0 }), ...scores.map((s, i) => t(i + 1, { energy: 0, transition_score: s }))]);
+  expect(m.badges).toEqual([2, 3, 4, 5, 7].map((index) => ({ index, score: scores[index - 1] })));
+});
+// Fails if weakest started from 0, or fell back to NaN or Infinity, when nothing has a score.
+it("has no weakest handoff when no track has a finite score", () => {
+  const m = buildMapModel([
+    t(0, { energy: 0 }), t(1, { energy: 0 }), t(2, { energy: 0, transition_score: null }),
+    t(3, { energy: 0, transition_score: NaN }), t(4, { energy: 0, transition_score: Infinity }),
+  ]);
+  expect(m.weakest).toBeNull();
+  expect(m.badges).toEqual([]);
+  expect(buildMapModel([t(0, { energy: 0 })]).weakest).toBeNull();
+});
