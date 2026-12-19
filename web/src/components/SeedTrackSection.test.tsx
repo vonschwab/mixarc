@@ -25,6 +25,11 @@ const seed: SeedTrack = {
 };
 const second: SeedTrack = { ...seed, track_id: "t2", title: "Cobalt", artist: "Seam", album: "The Problem with Me" };
 
+function panelOf(over: Partial<SeedPanel> = {}): SeedPanel {
+  return { folded: false, onToggle: () => {}, height: 166, bodyRef: { current: null }, ...over };
+}
+
+// The component has two renderings: the desktop panel (a `panel` prop, the default here) and the phone.
 function renderSection(props: Partial<Parameters<typeof SeedTrackSection>[0]> = {}) {
   return render(
     <PlayerProvider>
@@ -35,10 +40,15 @@ function renderSection(props: Partial<Parameters<typeof SeedTrackSection>[0]> = 
         onClear={() => {}}
         locks={{}}
         onToggleLock={() => {}}
+        panel={panelOf()}
         {...props}
       />
     </PlayerProvider>,
   );
+}
+
+function renderPhone(props: Partial<Parameters<typeof SeedTrackSection>[0]> = {}) {
+  return renderSection({ panel: undefined, ...props });
 }
 
 it("shows albums in search results so the listener can pick the right release", async () => {
@@ -132,7 +142,7 @@ describe("SeedTrackSection First/Last locks", () => {
     expect(idle).toContain("w-16");
     rerender(
       <PlayerProvider>
-        <SeedTrackSection tracks={[seed, second]} onAdd={() => {}} onRemove={() => {}} onClear={() => {}} locks={{ t1: 0 }} onToggleLock={() => {}} />
+        <SeedTrackSection tracks={[seed, second]} onAdd={() => {}} onRemove={() => {}} onClear={() => {}} locks={{ t1: 0 }} onToggleLock={() => {}} panel={panelOf()} />
       </PlayerProvider>,
     );
     expect(widthClasses("First: open the playlist with Sundown")).toEqual(idle);
@@ -147,10 +157,10 @@ describe("SeedTrackSection First/Last locks", () => {
   });
 
   it("uses 44px targets on the phone layout and a compact target on desktop", () => {
-    const { unmount } = renderSection({ mobile: true });
+    const { unmount } = renderPhone();
     expect(screen.getByRole("button", { name: "First: open the playlist with Sundown" }).className).toContain("min-h-11");
     unmount();
-    renderSection({ mobile: false });
+    renderSection();
     const desktop = screen.getByRole("button", { name: "First: open the playlist with Sundown" });
     expect(desktop.className).toContain("min-h-6");
     expect(desktop.className).toContain("pointer-coarse:min-h-11");
@@ -160,9 +170,6 @@ describe("SeedTrackSection First/Last locks", () => {
 const manyGenres = ["dream pop", "shoegaze", "slowcore", "indie pop", "folk", "ambient"];
 const rich: SeedTrack = { ...seed, genres: manyGenres };
 
-function panelOf(over: Partial<SeedPanel> = {}): SeedPanel {
-  return { folded: false, onToggle: () => {}, height: 166, bodyRef: { current: null }, ...over };
-}
 
 describe("seedsSummary", () => {
   const named = (id: string, title: string): SeedTrack => ({ ...seed, track_id: id, title });
@@ -226,10 +233,17 @@ describe("SeedTrackSection as a panel (desktop)", () => {
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps remove visible to a touch pointer and First / Last as before", () => {
-    renderSection({ panel: panelOf() });
-    expect(screen.getAllByTitle("Remove seed")[0].className).toContain("pointer-coarse:opacity-60");
-    expect(screen.getByRole("button", { name: "First: open the playlist with Sundown" })).toBeTruthy();
+  it("gives the play and remove buttons a 24 px target on a mouse", () => {
+    renderSection({ tracks: [seed] });
+    for (const el of [screen.getByRole("button", { name: "Play Sundown" }), screen.getByTitle("Remove seed")]) {
+      expect(el.className).toContain("min-h-6");
+      expect(el.className).toContain("min-w-6");
+    }
+  });
+
+  it("gives every genre chip its full name as a title, since a long one is cut", () => {
+    renderSection({ tracks: [rich] });
+    for (const g of manyGenres.slice(0, 3)) expect(screen.getByText(g).getAttribute("title")).toBe(g);
   });
 
   it("offers Clear all in the header and says so when empty", () => {
@@ -253,12 +267,21 @@ describe("SeedTrackSection as a panel (desktop)", () => {
   });
 });
 
-describe("SeedTrackSection without a panel (phone, and the old path)", () => {
-  it("shows all six genre chips and no section chrome", () => {
-    renderSection({ tracks: [rich] });
+describe("SeedTrackSection on the phone (no panel)", () => {
+  it("has no section chrome and shows two genre chips then a count", () => {
+    renderPhone({ tracks: [rich] });
     const row = screen.getByTestId("seed-row");
-    for (const g of manyGenres) expect(row.textContent).toContain(g);
-    expect(screen.queryByTestId("genre-overflow")).toBeNull();
+    for (const g of manyGenres.slice(0, 2)) expect(row.textContent).toContain(g);
+    expect(row.textContent).not.toContain("slowcore");
+    expect(screen.getByTestId("genre-overflow").textContent).toBe("+4");
     expect(screen.queryByTestId("section-seeds")).toBeNull();
+  });
+
+  it("keeps remove a visible 44 px target and states the seed count", () => {
+    renderPhone();
+    const remove = screen.getAllByTitle("Remove seed")[0];
+    expect(remove.className).toContain("size-11");
+    expect(remove.className).not.toContain("opacity-0");
+    expect(screen.getByRole("status").textContent).toContain("2 seeds selected");
   });
 });

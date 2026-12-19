@@ -17,7 +17,7 @@ export function GenreChips({
   return (
     <>
       {shown.map((g, i) => (
-        <span key={`${g}-${i}`} className={chipClass}>
+        <span key={`${g}-${i}`} className={chipClass} title={g}>
           {g}
         </span>
       ))}

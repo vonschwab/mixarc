@@ -552,7 +552,6 @@ export default function App() {
                       onClear={clearSeeds}
                       locks={seedLocks}
                       onToggleLock={toggleLock}
-                      mobile
                     />
                   )}
                 </GenerateControls>
