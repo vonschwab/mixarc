@@ -130,6 +130,17 @@ describe("ResizeBar", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("ends a drag when the browser takes the pointer away, so the next drag works", () => {
+    const { bar, onChange } = setup();
+    fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1 });
+    fireEvent.lostPointerCapture(bar, { pointerId: 1 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 1 });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.pointerDown(bar, { clientY: 200, pointerId: 2 });
+    fireEvent.pointerMove(bar, { clientY: 210, pointerId: 2 });
+    expect(onChange).toHaveBeenLastCalledWith(176);
+  });
+
   it("starts a drag only with the primary button", () => {
     const { bar, onChange } = setup();
     fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1, button: 2 });

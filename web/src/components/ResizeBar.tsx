@@ -99,6 +99,7 @@ export function ResizeBar(p: {
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
       onDoubleClick={() => moveTo(() => p.defaultValue)}
       className="relative h-2 shrink-0 cursor-row-resize touch-none bg-hairline before:absolute before:inset-x-0 before:-inset-y-1 before:content-[''] hover:bg-border focus-visible:bg-accent active:bg-accent"
     />
