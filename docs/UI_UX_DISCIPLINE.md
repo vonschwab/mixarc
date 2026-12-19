@@ -31,7 +31,8 @@ automates most of them.
 - **T1 — Primary controls ≥ 44×44 CSS px; nothing interactive below 24×24.** 44px for anything
   tapped often or blind (Generate, tab bars, player transport, dialog primary buttons); 24px is
   the WCAG 2.5.8 legal floor for dense secondary controls (table-row icons), and an undersized
-  control's 24px circle may not overlap a neighbor's. *Verify:* `measurements.json` from the
+  control's 24px circle may not overlap a neighbor's. Exceptions: T6 (desktop drag bars), T7
+  (chart marks). *Verify:* `measurements.json` from the
   sweep — no `smallTargets` entry under 24, none under 44 for primary/nav/transport.
 - **T2 — Every `<input>`/`<select>`/`<textarea>` computes to ≥ 16px font-size on touch**, or iOS
   zooms the page on focus. A `@media (pointer: coarse)` override is acceptable; the computed
@@ -51,9 +52,10 @@ automates most of them.
   It is a focusable `role="separator"` (`aria-orientation`, `aria-controls`, `aria-valuenow/min/max`).
   Arrow keys move it 16 px a press, Home and End go to the smallest and largest size, Enter
   restores the default, and so does a double-click. Its pointer target is at least 12 px
-  (`ResizeBar` draws an 8 px strip with a 16 px target), which T1's 24 px floor allows only because
-  it is desktop-only and the same size change is always available another way: each section it
-  resizes also folds with a normal-size button. It shows the global focus ring (C5). A drag bar
+  (`ResizeBar` draws an 8 px strip with a target of up to 16 px, about 12 px where a section header
+  overlaps it). This is an exception to T1's 24 px floor, allowed because the bar is desktop-only
+  and the same size change is always available another way: each section it resizes also folds
+  with a normal-size button. It shows the global focus ring (C5). A drag bar
   never appears on the phone; the phone folds or unfolds, it does not resize. *Verify:*
   `web/src/components/ResizeBar.test.tsx` (keys, double-click, ARIA values) and the drag-bar
   specs in `web/tests/panels.spec.ts`; Tab to a bar at 1400 px and press each key; at 390 px
@@ -65,9 +67,12 @@ automates most of them.
   dots never overlap; a seed's click area is at least as wide as its visible dot and sits above its
   neighbours', and two seeds never overlap; the marks are reachable by keyboard (one Tab stop per
   group of marks, arrows / Home / End inside it, Enter or Space selects); and the chart is read-only
-  on the phone, because there the dots cannot be reached reliably. *Verify:* the 200-track specs
-  in `web/tests/panels.spec.ts` ("no overlapping seed labels or hit areas", "clicking just beside
-  a seed dot") and `web/src/lib/playlistMapLayout.test.ts`.
+  on the phone, because there the dots cannot be reached reliably. This is an exception to T1's
+  24 px floor. *Verify:* not by the phone sweep (it runs at 390 px, where the Map's dots and the
+  drag bars are not targets) but by the 200-track specs in `web/tests/panels.spec.ts` ("no
+  overlapping seed labels or hit areas", "clicking just beside a seed dot") and
+  `web/src/lib/playlistMapLayout.test.ts`; also confirm each mark's track row or bridge band is
+  full-size.
 
 ### Viewport & layout (iOS Safari)
 

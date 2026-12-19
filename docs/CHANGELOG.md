@@ -4,12 +4,16 @@
 
 ### Browser GUI
 
-- **The centre column is four sections: Settings, Seeds, Map and Tracks (desktop).** Each has its
-  own scroll, so a long seed list can no longer push the track list off the screen, and each folds
-  to one line. Seeds and Map have a drag bar under them (arrow keys move it 16 px; Home and End go
-  to the smallest and largest size; Enter or a double-click restores the default). Tracks keeps at
-  least 96 px; in a window too short for everything the sections shrink to their minimums and then
-  the column scrolls, and Generate stays reachable. Sizes and folds are remembered between visits.
+- **The centre column is four sections: Settings, Seeds, Map and Tracks (desktop).** Seeds is there
+  in Seeds mode, and the Map appears once a playlist is on screen. Seeds and Tracks each scroll on
+  their own, so a long seed list can no longer push the track list off the screen. Seeds, Map and
+  Tracks fold to one line; Settings folds down to its first two rows and a one-line reminder. Seeds
+  and Map have a drag bar under them (arrow keys move it 16 px; Home and End go to the smallest and
+  largest size; Enter or a double-click restores the default). Tracks keeps at least 96 px; in a
+  window too short for everything the sections shrink to their minimums and then the column
+  scrolls, and Generate stays reachable. MixArc remembers the Seeds, Map and Tracks folds, the Seeds
+  and Map sizes, and Settings' fold while a playlist is on screen (without a playlist Settings
+  opens each visit).
 - **Settings folds behind a reminder.** The first row and the Range / Flow / Pace row always stay.
   The Radio row, the Artist options and the Freshness row fold into one line that names what is
   hidden. Settings folds by itself once a playlist is on screen, and a "Changed since this
@@ -19,7 +23,7 @@
   The seed search stays in the header, usable while Seeds is folded.
 - **The Map.** A read-only chart of the whole playlist: an energy line; seeds as large dots with the
   artist underneath (in Artist, Genre and History modes, the anchor tracks the generator chose);
-  bridges as tinted bands; a yellow badge with the score on the five weakest handoffs under 0.70;
+  bridges as tinted bands; a yellow badge with the score on the weakest handoffs under 0.70, up to five;
   a gap in the line for a track with no energy reading. Click a dot or a band to highlight those
   rows in Tracks (only the track list scrolls); click a row to mark its dot. It changes nothing in
   the playlist. On a phone it is a folded strip above the track list, for looking only.

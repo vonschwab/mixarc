@@ -125,17 +125,12 @@ matrix, the 15-stage analyze pipeline, and CLI generation examples, see **Quick 
   MusicBrainz/Discogs/Last.fm collection, Claude-based album-grain genre adjudication, publish —
   as one resumable, fingerprint-gated command. Claude calls run through the Agent SDK against a
   Claude subscription, no separate API billing.
-- **Four sections in the centre column (desktop).** The centre column is Settings, Seeds, Map
-  and Tracks, each with its own scroll. Every section folds to one line with its button, and
-  Seeds and Map can be made taller or shorter with the bar under them (drag it, or focus it and use
-  the arrow keys; Enter or a double-click puts the size back). Settings keeps its first two rows
-  and folds the rest behind a one-line reminder; it folds by itself once a playlist is on screen,
-  and says "Changed since this playlist" when the form no longer matches what made it. Your sizes
-  and folds are remembered. The **Map** is a read-only chart of the whole playlist: an energy line,
-  your seeds as large dots, the bridges between them as bands, and a yellow badge on each of the
-  five weakest handoffs under 0.70. Click a dot or a band and those tracks light up in the list.
-  A playlist made before the Map existed shows a sentence instead; generate again to get one.
-  On a phone the sections do not resize, and the Map is a folded, look-only strip above the tracks.
+- **Foldable sections in the centre column (desktop).** Settings, Seeds (in Seeds mode), Map (once
+  a playlist is on screen) and Tracks fold down, and the Seeds and Map sizes can be dragged. The
+  Seeds and Tracks lists each scroll on their own. The **Map** is a read-only chart of the whole
+  playlist: an energy line, your seeds as large dots, the bridges between them as bands, and a
+  yellow badge on the weakest handoffs under 0.70, up to five. Your folds and sizes are
+  kept between visits, and a playlist made before the Map existed shows a sentence instead.
 - **Browser GUI.** Generate playlists, run library analysis/enrichment, review and adjudicate
   genres, and edit the taxonomy graph — all from a local web app. No desktop GUI dependency.
 
