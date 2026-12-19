@@ -101,3 +101,30 @@ describe("desktop Settings fold", () => {
     expect((screen.getByTestId("seed-input") as HTMLInputElement).value).toBe("Acetone");
   });
 });
+
+describe("desktop Seeds section", () => {
+  const seeds = [
+    { track_id: "a", title: "Alpha", artist: "Artist a", album: "Album a", genres: [], duration_ms: 1000, file_path: "/a.flac" },
+    { track_id: "b", title: "Bravo", artist: "Artist b", album: "Album b", genres: [], duration_ms: 1000, file_path: "/b.flac" },
+  ];
+
+  it("shows the seed list as a foldable section in Seeds mode", async () => {
+    localStorage.setItem("pg_mode", JSON.stringify("seeds"));
+    localStorage.setItem("pg_seed_tracks", JSON.stringify(seeds));
+    await mountApp();
+    expect(screen.getByTestId("section-seeds")).toBeTruthy();
+    expect(screen.getAllByTestId("seed-row")).toHaveLength(2);
+    expect(screen.getByTestId("fold-seeds").textContent).toContain("2 seeds");
+    fireEvent.click(screen.getByTestId("fold-seeds"));
+    expect(screen.getByTestId("fold-seeds").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByTestId("body-seeds").hasAttribute("hidden")).toBe(true);
+    expect(screen.queryByTestId("resize-seeds")).toBeNull();
+  });
+
+  it("has no Seeds section in the other modes", async () => {
+    localStorage.setItem("pg_mode", JSON.stringify("artist"));
+    await mountApp();
+    expect(screen.queryByTestId("section-seeds")).toBeNull();
+    expect(screen.getByTestId("centre-stack")).toBeTruthy();
+  });
+});

@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import type { Ref } from "react";
 import { api } from "../lib/api";
 import { usePlayer } from "../contexts/PlayerContext";
 import type { SeedPositions, SeedTrack, TrackOut } from "../lib/types";
 import type { SeedLockSlot } from "../lib/seedLocks";
 import { GenreChips } from "./GenreChips";
+import { Section } from "./Section";
+import { SEEDS_MIN } from "../lib/centreLayout";
 import { useInfiniteSearch } from "../lib/useInfiniteSearch";
 import { btnToggle, btnToggleOff, btnToggleOn, chip as CHIP } from "../lib/ui";
 
@@ -18,6 +21,22 @@ function seedToTrackOut(seed: SeedTrack, index: number): TrackOut {
     file_path: seed.file_path,
     genres: seed.genres,
   };
+}
+
+/** Desktop only: the list renders itself as a foldable Section of the centre column. */
+export type SeedPanel = { folded: boolean; onToggle: () => void; height: number; bodyRef: Ref<HTMLDivElement> };
+
+/** The one line the Seeds header shows: how many, and which are pinned first / last. */
+// Lives beside the component it summarises; a pure helper, so fast refresh is not a concern.
+// eslint-disable-next-line react-refresh/only-export-components
+export function seedsSummary(tracks: SeedTrack[], locks: SeedPositions): string {
+  if (tracks.length === 0) return "No seeds yet";
+  let text = `${tracks.length} ${tracks.length === 1 ? "seed" : "seeds"}`;
+  const first = tracks.find((t) => locks[t.track_id] === 0);
+  const last = tracks.find((t) => locks[t.track_id] === -1);
+  if (first) text += ` \u00b7 ${first.title} first`;
+  if (last) text += ` \u00b7 ${last.title} last`;
+  return text;
 }
 
 // First / Last toggles for one seed row. Each is always visible (never
@@ -72,6 +91,7 @@ export function SeedTrackSection({
   locks,
   onToggleLock,
   mobile = false,
+  panel,
 }: {
   tracks: SeedTrack[];
   onAdd: (track: SeedTrack) => void;
@@ -80,6 +100,7 @@ export function SeedTrackSection({
   locks: SeedPositions;
   onToggleLock: (id: string, slot: SeedLockSlot) => void;
   mobile?: boolean;
+  panel?: SeedPanel;
 }) {
   // First/Last only mean something when there is a middle to leave unpinned.
   const lockable = tracks.length >= 2;
@@ -136,7 +157,10 @@ export function SeedTrackSection({
   }
 
   const searchBox = (
-    <div ref={dropdownRef} className={mobile ? "min-w-0" : "relative min-w-0 flex-1 px-3 py-[5px]"}>
+    <div
+      ref={dropdownRef}
+      className={mobile ? "min-w-0" : panel ? "relative w-64 min-w-0" : "relative min-w-0 flex-1 px-3 py-[5px]"}
+    >
       <input
         ref={inputRef}
         data-testid="seed-search-input"
@@ -155,7 +179,11 @@ export function SeedTrackSection({
           }}
           className={`mt-1 bg-panel border border-border rounded overflow-auto overscroll-contain ${mobile
             ? "max-h-[min(15rem,35dvh)]"
-            : "absolute z-20 left-3 right-3 max-h-60 shadow-xl"}`}
+            : panel
+              // Anchored to the box in the header (not to the body), so the section's body and the
+              // sections below can neither clip it nor paint over it.
+              ? "absolute z-20 right-0 top-full w-[26rem] max-w-[calc(100vw-2rem)] max-h-60 shadow-xl"
+              : "absolute z-20 left-3 right-3 max-h-60 shadow-xl"}`}
         >
           {search.items.map((r) => (
             <li key={r.track_id} className="border-b border-hairline last:border-b-0">
@@ -206,6 +234,97 @@ export function SeedTrackSection({
       Clear all
     </button>
   );
+
+  if (panel) {
+    return (
+      <Section
+        id="seeds"
+        title="Seeds"
+        summary={seedsSummary(tracks, locks)}
+        right={<>{searchBox}{clearButton}</>}
+        folded={panel.folded}
+        onToggle={panel.onToggle}
+        bodyHeight={panel.height}
+        bodyMin={SEEDS_MIN}
+        bodyRef={panel.bodyRef}
+      >
+        {tracks.length === 0 ? (
+          <div className="px-4 py-5 text-center text-sm text-faint">
+            Search for tracks to add as seeds. MixArc places them in the order that flows best.
+          </div>
+        ) : (
+          <>
+            {lockable && (
+              <p data-testid="seed-lock-hint" className="border-b border-hairline bg-bg px-3 py-1.5 text-xs text-faint">
+                First and Last pin a seed to the start or end of the playlist. The other seeds are placed where the playlist flows best.
+              </p>
+            )}
+            <div className="bg-bg text-xs">
+              {tracks.map((t, i) => {
+                const isCurrent = player.current?.rating_key === t.track_id;
+                const isPlaying = isCurrent && player.playing;
+                const byline = `${t.artist}${t.album ? ` \u2014 ${t.album}` : ""}`;
+                return (
+                  <div
+                    key={t.track_id}
+                    data-testid="seed-row"
+                    className={`group flex min-h-8 items-center gap-2 whitespace-nowrap border-b border-hairline px-3 ${isCurrent ? "bg-rowsel" : "hover:bg-panel2"}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCurrent && isPlaying) player.setPlaying(false);
+                        else if (isCurrent) player.setPlaying(true);
+                        else player.load(trackOuts, i);
+                      }}
+                      className={`w-5 shrink-0 text-center text-sm leading-none pointer-coarse:size-11 ${isCurrent
+                        ? "text-accent" : "text-faint opacity-30 group-hover:opacity-80 pointer-coarse:opacity-60"}`}
+                      aria-label={`${isPlaying ? "Pause" : "Play"} ${t.title}`}
+                      title={isPlaying ? "Pause" : "Play"}
+                    >
+                      {isPlaying ? "\u275a\u275a" : "\u25b6"}
+                    </button>
+                    <span className={`w-5 shrink-0 text-right font-mono text-2xs ${isCurrent ? "text-accent" : "text-faint"}`}>{i + 1}</span>
+                    <span
+                      title={t.title}
+                      className={`min-w-0 flex-[3] truncate font-medium ${isCurrent ? "text-accent" : "text-text"}`}
+                    >
+                      {t.title}
+                    </span>
+                    <span title={byline} className="min-w-0 flex-[2] truncate text-faint">{byline}</span>
+                    <span className="flex min-w-0 shrink gap-1 overflow-hidden">
+                      <GenreChips
+                        genres={canonGenres[t.track_id] ?? t.genres}
+                        chipClass={`${CHIP} max-w-28 truncate`}
+                        cap={3}
+                      />
+                    </span>
+                    {lockable && (
+                      <SeedLockButtons
+                        title={t.title}
+                        heldValue={locks[t.track_id]}
+                        mobile={false}
+                        onToggle={(slot) => onToggleLock(t.track_id, slot)}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onRemove(t.track_id)}
+                      className="w-5 shrink-0 text-center text-base leading-none text-faint opacity-0 hover:!opacity-100 hover:text-danger group-hover:opacity-60 pointer-coarse:size-11 pointer-coarse:opacity-60"
+                      title="Remove seed"
+                      aria-label={`Remove seed ${t.title}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </Section>
+    );
+  }
 
   return (
     <section aria-label="Seed tracks" className="border-b border-border">

@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
-import { SeedTrackSection } from "./SeedTrackSection";
+import { SeedTrackSection, seedsSummary, type SeedPanel } from "./SeedTrackSection";
 import { PlayerProvider } from "../contexts/PlayerContext";
 import { api } from "../lib/api";
 import type { SeedPositions, SeedTrack } from "../lib/types";
@@ -154,5 +154,111 @@ describe("SeedTrackSection First/Last locks", () => {
     const desktop = screen.getByRole("button", { name: "First: open the playlist with Sundown" });
     expect(desktop.className).toContain("min-h-6");
     expect(desktop.className).toContain("pointer-coarse:min-h-11");
+  });
+});
+
+const manyGenres = ["dream pop", "shoegaze", "slowcore", "indie pop", "folk", "ambient"];
+const rich: SeedTrack = { ...seed, genres: manyGenres };
+
+function panelOf(over: Partial<SeedPanel> = {}): SeedPanel {
+  return { folded: false, onToggle: () => {}, height: 166, bodyRef: { current: null }, ...over };
+}
+
+describe("seedsSummary", () => {
+  const named = (id: string, title: string): SeedTrack => ({ ...seed, track_id: id, title });
+
+  it("says so when there are no seeds", () => {
+    expect(seedsSummary([], {})).toBe("No seeds yet");
+  });
+
+  it("counts one seed and several", () => {
+    expect(seedsSummary([seed], {})).toBe("1 seed");
+    expect(seedsSummary([seed, second], {})).toBe("2 seeds");
+  });
+
+  it("names the seed locked first and the one locked last", () => {
+    const tracks = [named("a", "Ontario Gothic"), named("b", "B"), named("c", "C"), named("d", "D"), named("e", "Another 9 Days")];
+    expect(seedsSummary(tracks, { a: 0, e: -1 })).toBe("5 seeds \u00b7 Ontario Gothic first \u00b7 Another 9 Days last");
+  });
+
+  it("names a lone last lock", () => {
+    expect(seedsSummary([named("a", "A"), named("b", "B")], { a: -1 })).toBe("2 seeds \u00b7 A last");
+  });
+});
+
+describe("SeedTrackSection as a panel (desktop)", () => {
+  it("renders as a Seeds section with the summary in its header", () => {
+    renderSection({ panel: panelOf(), locks: { t1: 0 } });
+    expect(screen.getByTestId("section-seeds")).toBeTruthy();
+    expect(screen.getByTestId("fold-seeds").textContent).toContain("2 seeds \u00b7 Sundown first");
+  });
+
+  it("caps genre chips at three and counts the rest", () => {
+    renderSection({ tracks: [rich], panel: panelOf() });
+    const row = screen.getByTestId("seed-row");
+    for (const g of manyGenres.slice(0, 3)) expect(row.textContent).toContain(g);
+    expect(row.textContent).not.toContain("indie pop");
+    expect(screen.getByTestId("genre-overflow").textContent).toBe("+3");
+  });
+
+  it("keeps every row on one line and gives the full text as a title", () => {
+    renderSection({ tracks: [{ ...rich, title: "A very long recording title" }], panel: panelOf() });
+    const row = screen.getByTestId("seed-row");
+    expect(row.className).toContain("whitespace-nowrap");
+    const titled = row.querySelector('[title="A very long recording title"]');
+    expect(titled).toBeTruthy();
+    expect(titled!.className).toContain("truncate");
+  });
+
+  it("keeps the rows mounted and the search usable while folded", () => {
+    renderSection({ panel: panelOf({ folded: true }) });
+    const body = screen.getByTestId("body-seeds");
+    expect(body.hasAttribute("hidden")).toBe(true);
+    expect(body.querySelectorAll('[data-testid="seed-row"]').length).toBe(2);
+    const input = screen.getByTestId("seed-search-input");
+    expect(input.closest("[hidden]")).toBeNull();
+  });
+
+  it("folds from the header button", () => {
+    const onToggle = vi.fn();
+    renderSection({ panel: panelOf({ onToggle }) });
+    fireEvent.click(screen.getByTestId("fold-seeds"));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps remove visible to a touch pointer and First / Last as before", () => {
+    renderSection({ panel: panelOf() });
+    expect(screen.getAllByTitle("Remove seed")[0].className).toContain("pointer-coarse:opacity-60");
+    expect(screen.getByRole("button", { name: "First: open the playlist with Sundown" })).toBeTruthy();
+  });
+
+  it("offers Clear all in the header and says so when empty", () => {
+    const onClear = vi.fn();
+    const { unmount } = renderSection({ panel: panelOf(), onClear });
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    unmount();
+    renderSection({ tracks: [], panel: panelOf() });
+    expect(screen.queryByRole("button", { name: "Clear all" })).toBeNull();
+    expect(screen.getByText(/Search for tracks to add as seeds/)).toBeTruthy();
+  });
+
+  it("still adds a track from the search list", async () => {
+    vi.mocked(api.searchTracks).mockResolvedValueOnce({ items: [rich], has_more: false });
+    const onAdd = vi.fn();
+    renderSection({ tracks: [], panel: panelOf({ folded: true }), onAdd });
+    fireEvent.change(screen.getByTestId("seed-search-input"), { target: { value: "sun" } });
+    fireEvent.click(await screen.findByText(rich.album));
+    expect(onAdd).toHaveBeenCalledExactlyOnceWith(rich);
+  });
+});
+
+describe("SeedTrackSection without a panel (phone, and the old path)", () => {
+  it("shows all six genre chips and no section chrome", () => {
+    renderSection({ tracks: [rich] });
+    const row = screen.getByTestId("seed-row");
+    for (const g of manyGenres) expect(row.textContent).toContain(g);
+    expect(screen.queryByTestId("genre-overflow")).toBeNull();
+    expect(screen.queryByTestId("section-seeds")).toBeNull();
   });
 });

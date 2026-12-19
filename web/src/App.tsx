@@ -4,6 +4,7 @@ import { Shell } from "./components/Shell";
 import { AdvancedPanel } from "./components/AdvancedPanel";
 import { GenerateControls } from "./components/GenerateControls";
 import { SeedTrackSection } from "./components/SeedTrackSection";
+import { CentreStack } from "./components/CentreStack";
 import { TrackTable } from "./components/TrackTable";
 import { QualityStats } from "./components/QualityStats";
 import { LogPanel } from "./components/LogPanel";
@@ -143,7 +144,7 @@ export default function App() {
     if (!desktopRef.current) setControlsOpen(false);
   }, [setUnsavedJobId]);
   const controlsCollapsed = !isDesktop && !controlsOpen && playlist != null;
-  const { settingsFolded, toggleSettings } = useCentreLayout(playlist != null);
+  const { layout, settingsFolded, toggleSettings, toggleFold, setHeight } = useCentreLayout(playlist != null);
   const [logs, setLogs] = useState<string[]>([]);
   const logRequest = useRef(0);
   // The Jobs list is the server's list (live jobs plus saved playlists); nothing is
@@ -412,6 +413,51 @@ export default function App() {
     return <SetupPage status={setupStatus} onSetupComplete={refetchSetupStatus} />;
   }
 
+  // Everything under the controls: the progress indicator, or the playlist's stats and tracks.
+  const belowControls = (
+    <>
+      {busy ? (
+        <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
+          <GeneratingIndicator status={logs[logs.length - 1]} />
+        </div>
+      ) : (isDesktop || controlsCollapsed) && (
+        <>
+          <QualityStats
+            metrics={playlist?.metrics}
+            receipt={playlist?.receipt}
+            count={playlist?.track_count ?? 0}
+            tracks={playlist?.tracks ?? []}
+            onExportM3U8={() => setM3u8Open(true)}
+            onExportPlex={() => setPlexOpen(true)}
+            onExportTidal={() => setTidalOpen(true)}
+            onExportRadio={() => setRadioOpen(true)}
+            radioChannelName={playlist?.radio_channel?.name}
+            tidalButtonRef={tidalButton}
+          />
+          <DegradedNotice warnings={playlist?.warnings ?? []} />
+          {playlist?.history_status?.stale && (
+            <p role="status" className="border-b border-border px-3 py-2 text-xs text-warn">
+              Last.fm history was incomplete when this playlist was built. Some recent plays may be missing.
+            </p>
+          )}
+          <RelaxationNotice relaxations={playlist?.relaxations ?? []} />
+          {saveProblem && saveProblem.jobId === playlist?.job_id && (
+            <p role="alert" data-testid="save-problem" className="border-b border-border bg-warn/10 px-3 py-2 text-xs text-warn">
+              {saveProblem.message}
+            </p>
+          )}
+          <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
+            <TrackTable
+              tracks={playlist?.tracks ?? []}
+              blacklisted={blacklisted}
+              onContextAction={openMenu}
+            />
+          </div>
+        </>
+      )}
+    </>
+  );
+
   return (
     <PlayerProvider>
       <Shell
@@ -498,7 +544,7 @@ export default function App() {
                     ? (busy ? null : (jobs.find((j) => j.job_id === playlist?.job_id)?.request_params ?? null))
                     : undefined}
                 >
-                  {mode === "seeds" && (
+                  {mode === "seeds" && !isDesktop && (
                     <SeedTrackSection
                       tracks={seedTracks}
                       onAdd={addSeed}
@@ -506,50 +552,33 @@ export default function App() {
                       onClear={clearSeeds}
                       locks={seedLocks}
                       onToggleLock={toggleLock}
-                      mobile={!isDesktop}
+                      mobile
                     />
                   )}
                 </GenerateControls>
               </div>
-              {busy ? (
-                <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
-                  <GeneratingIndicator status={logs[logs.length - 1]} />
-                </div>
-              ) : (isDesktop || controlsCollapsed) && (
-                <>
-                  <QualityStats
-                    metrics={playlist?.metrics}
-                    receipt={playlist?.receipt}
-                    count={playlist?.track_count ?? 0}
-                    tracks={playlist?.tracks ?? []}
-                    onExportM3U8={() => setM3u8Open(true)}
-                    onExportPlex={() => setPlexOpen(true)}
-                    onExportTidal={() => setTidalOpen(true)}
-                    onExportRadio={() => setRadioOpen(true)}
-                    radioChannelName={playlist?.radio_channel?.name}
-                    tidalButtonRef={tidalButton}
-                  />
-                  <DegradedNotice warnings={playlist?.warnings ?? []} />
-                  {playlist?.history_status?.stale && (
-                    <p role="status" className="border-b border-border px-3 py-2 text-xs text-warn">
-                      Last.fm history was incomplete when this playlist was built. Some recent plays may be missing.
-                    </p>
-                  )}
-                  <RelaxationNotice relaxations={playlist?.relaxations ?? []} />
-                  {saveProblem && saveProblem.jobId === playlist?.job_id && (
-                    <p role="alert" data-testid="save-problem" className="border-b border-border bg-warn/10 px-3 py-2 text-xs text-warn">
-                      {saveProblem.message}
-                    </p>
-                  )}
-                  <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
-                    <TrackTable
-                      tracks={playlist?.tracks ?? []}
-                      blacklisted={blacklisted}
-                      onContextAction={openMenu}
-                    />
-                  </div>
-                </>
-              )}
+              {isDesktop ? (
+                <CentreStack
+                  layout={layout}
+                  toggleFold={toggleFold}
+                  setHeight={setHeight}
+                  seeds={mode === "seeds"
+                    ? (panel) => (
+                      <SeedTrackSection
+                        tracks={seedTracks}
+                        onAdd={addSeed}
+                        onRemove={removeSeed}
+                        onClear={clearSeeds}
+                        locks={seedLocks}
+                        onToggleLock={toggleLock}
+                        panel={panel}
+                      />
+                    )
+                    : null}
+                >
+                  {belowControls}
+                </CentreStack>
+              ) : belowControls}
             </div>
           )
         }
