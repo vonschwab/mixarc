@@ -1,6 +1,10 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { KEY_STEP, nextHeight } from "../lib/centreLayout";
+
+function finiteOr0(n: number): number {
+  return Number.isFinite(n) ? n : 0;
+}
 
 /**
  * The drag bar between two sections: an 8 px strip with a 16 px pointer target.
@@ -17,15 +21,30 @@ export function ResizeBar(p: {
   getRoom: () => number; // px it may still grow right now
   onChange: (px: number) => void;
 }) {
-  const drag = useRef<{ startY: number; start: number; room: number } | null>(null);
+  const drag = useRef<{ pointerId: number; startY: number; start: number; room: number } | null>(null);
+  // What the body measures on screen, read after each commit (never while rendering:
+  // the body's height is only final once React has committed it).
+  const [shown, setShown] = useState({ now: p.min, max: p.min });
 
-  const now = Math.max(p.min, Math.round(p.getActual()));
-  const max = now + Math.max(p.getRoom(), 0);
+  useLayoutEffect(() => {
+    const actual = p.getActual();
+    if (!Number.isFinite(actual)) return;
+    const now = Math.max(p.min, Math.round(actual));
+    const max = now + Math.max(finiteOr0(p.getRoom()), 0);
+    setShown((s) => (s.now === now && s.max === max ? s : { now, max }));
+  }, [p]); // p is a new object on every parent render, so this runs after each one
+
+  // The one place a height is reported, for keys and pointer alike: a non-finite
+  // start or delta reports nothing, a non-finite room counts as no room.
+  function report(start: number, delta: number, room: number) {
+    if (!Number.isFinite(start) || !Number.isFinite(delta)) return;
+    p.onChange(nextHeight({ start, delta, min: p.min, room: finiteOr0(room) }));
+  }
 
   function moveTo(target: (start: number, room: number) => number) {
     const start = p.getActual();
-    const room = p.getRoom();
-    p.onChange(nextHeight({ start, delta: target(start, room) - start, min: p.min, room }));
+    const room = finiteOr0(p.getRoom());
+    report(start, target(start, room) - start, room);
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
@@ -41,20 +60,21 @@ export function ResizeBar(p: {
   }
 
   function onPointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 || drag.current) return; // primary button only; one drag at a time
     // jsdom (and very old browsers) have no pointer capture.
     if (typeof e.currentTarget.setPointerCapture === "function") e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { startY: e.clientY, start: p.getActual(), room: p.getRoom() };
+    drag.current = { pointerId: e.pointerId, startY: e.clientY, start: p.getActual(), room: p.getRoom() };
     e.preventDefault();
   }
 
   function onPointerMove(e: PointerEvent<HTMLDivElement>) {
     const d = drag.current;
-    if (!d) return;
-    p.onChange(nextHeight({ start: d.start, delta: e.clientY - d.startY, min: p.min, room: d.room }));
+    if (!d || e.pointerId !== d.pointerId) return;
+    report(d.start, e.clientY - d.startY, d.room);
   }
 
   function endDrag(e: PointerEvent<HTMLDivElement>) {
-    if (!drag.current) return;
+    if (!drag.current || e.pointerId !== drag.current.pointerId) return;
     drag.current = null;
     const el = e.currentTarget;
     if (typeof el.releasePointerCapture === "function" && el.hasPointerCapture?.(e.pointerId)) {
@@ -70,10 +90,10 @@ export function ResizeBar(p: {
       data-testid={`resize-${p.id}`}
       aria-label={p.label}
       aria-controls={p.controls}
-      aria-valuenow={now}
+      aria-valuenow={shown.now}
       aria-valuemin={p.min}
-      aria-valuemax={max}
-      aria-valuetext={`${now} pixels`}
+      aria-valuemax={shown.max}
+      aria-valuetext={`${shown.now} pixels`}
       onKeyDown={onKeyDown}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

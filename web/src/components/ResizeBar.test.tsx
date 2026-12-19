@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { ResizeBar } from "./ResizeBar";
@@ -106,18 +107,111 @@ describe("ResizeBar", () => {
     expect(onChange).toHaveBeenLastCalledWith(72);
   });
 
-  it("reads the height and room once, at pointer down", () => {
+  it("reads the height and room once at pointer down, not on each move", () => {
     const getActual = vi.fn(() => 166);
     const getRoom = vi.fn(() => 40);
     const { bar } = setup({ getActual, getRoom });
-    const renderCalls = getActual.mock.calls.length;
+    getActual.mockClear();
+    getRoom.mockClear();
     fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1 });
-    const afterDown = getActual.mock.calls.length;
-    expect(afterDown).toBe(renderCalls + 1);
+    expect(getActual).toHaveBeenCalledTimes(1);
+    expect(getRoom).toHaveBeenCalledTimes(1);
     fireEvent.pointerMove(bar, { clientY: 110, pointerId: 1 });
     fireEvent.pointerMove(bar, { clientY: 120, pointerId: 1 });
-    expect(getActual.mock.calls.length).toBe(afterDown);
-    expect(getRoom).toHaveBeenCalled();
+    expect(getActual).toHaveBeenCalledTimes(1);
+    expect(getRoom).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores moves after pointercancel", () => {
+    const { bar, onChange } = setup();
+    fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1 });
+    fireEvent.pointerCancel(bar, { pointerId: 1 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 1 });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("starts a drag only with the primary button", () => {
+    const { bar, onChange } = setup();
+    fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1, button: 2 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 1 });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("follows only the pointer that started the drag", () => {
+    const { bar, onChange } = setup();
+    fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 2 });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.pointerUp(bar, { pointerId: 2 });
+    fireEvent.pointerCancel(bar, { pointerId: 2 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 1 });
+    expect(onChange).toHaveBeenLastCalledWith(196); // drag 1 is still alive
+    fireEvent.pointerUp(bar, { pointerId: 1 });
+    fireEvent.pointerMove(bar, { clientY: 140, pointerId: 1 });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a second pointerdown during a drag instead of re-baselining", () => {
+    const { bar, onChange } = setup();
+    fireEvent.pointerDown(bar, { clientY: 100, pointerId: 1 });
+    fireEvent.pointerDown(bar, { clientY: 150, pointerId: 2 });
+    fireEvent.pointerMove(bar, { clientY: 130, pointerId: 1 });
+    expect(onChange).toHaveBeenLastCalledWith(196); // baseline is still y=100
+  });
+
+  it("never reports NaN: a non-finite height reports nothing, a non-finite room counts as 0", () => {
+    const bad = setup({ getActual: () => NaN });
+    fireEvent.keyDown(bad.bar, { key: "ArrowDown" });
+    fireEvent.keyDown(bad.bar, { key: "End" });
+    fireEvent.doubleClick(bad.bar);
+    fireEvent.pointerDown(bad.bar, { clientY: 100, pointerId: 1 });
+    fireEvent.pointerMove(bad.bar, { clientY: 130, pointerId: 1 });
+    expect(bad.onChange).not.toHaveBeenCalled();
+    expect(bad.bar.getAttribute("aria-valuenow")).not.toContain("NaN");
+    expect(bad.bar.getAttribute("aria-valuemax")).not.toContain("NaN");
+    cleanup();
+
+    const noRoom = setup({ getRoom: () => NaN });
+    expect(noRoom.bar.getAttribute("aria-valuemax")).toBe("166");
+    fireEvent.keyDown(noRoom.bar, { key: "ArrowDown" });
+    expect(noRoom.onChange).toHaveBeenLastCalledWith(166); // cannot grow
+    fireEvent.keyDown(noRoom.bar, { key: "ArrowUp" });
+    expect(noRoom.onChange).toHaveBeenLastCalledWith(150);
+  });
+
+  it("reports the new height and room after the change is committed, not the old one", () => {
+    // The body is a real element whose height React sets on commit, as in the
+    // app. A bar that reads it while rendering sees the height from before.
+    function Harness() {
+      const [h, setH] = useState(166);
+      const body = useRef<HTMLDivElement>(null);
+      return (
+        <div>
+          <div ref={body} id="seeds-body" style={{ height: h }} />
+          <ResizeBar
+            id="seeds"
+            label="Resize Seeds"
+            controls="seeds-body"
+            min={72}
+            defaultValue={166}
+            getActual={() => (body.current ? parseFloat(body.current.style.height) : 0)}
+            getRoom={() => 40}
+            onChange={setH}
+          />
+        </div>
+      );
+    }
+    render(<Harness />);
+    const bar = screen.getByTestId("resize-seeds");
+    expect(bar.getAttribute("aria-valuenow")).toBe("166");
+    expect(bar.getAttribute("aria-valuemax")).toBe("206");
+    fireEvent.keyDown(bar, { key: "ArrowDown" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("182");
+    expect(bar.getAttribute("aria-valuemax")).toBe("222");
+    expect(bar.getAttribute("aria-valuetext")).toBe("182 pixels");
+    fireEvent.keyDown(bar, { key: "Home" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("72");
+    expect(bar.getAttribute("aria-valuemax")).toBe("112");
   });
 
   it("ignores a move with no pointer down, and a move after release", () => {
