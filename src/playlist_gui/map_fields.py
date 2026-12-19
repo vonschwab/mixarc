@@ -84,5 +84,9 @@ def stamp_map_fields(
             track["is_seed"] = None
         return
     seeds = {str(s) for s in pier_seed_ids}
+    if not seeds:
+        logger.warning(
+            "Map seeds empty: the generation report lists no seeds; the playlist map will show no seed marks or bridges"
+        )
     for track in tracks:
         track["is_seed"] = str(track.get("rating_key")) in seeds

@@ -63,6 +63,22 @@ def test_unknown_seeds_are_none_and_warned(tmp_path, caplog):
     assert sum("Map seeds unknown" in r.message for r in caplog.records) == 1
 
 
+def test_an_empty_seed_list_is_warned_and_marks_no_track(tmp_path, caplog):
+    art = _sidecar(tmp_path, ["a"], [1.0])
+    tracks = [{"rating_key": "a"}, {"rating_key": "b"}]
+    with caplog.at_level(logging.WARNING):
+        stamp_map_fields(tracks, pier_seed_ids=[], artifact_path=art)
+    assert [t["is_seed"] for t in tracks] == [False, False]
+    assert sum("Map seeds empty" in r.message for r in caplog.records) == 1
+
+
+def test_a_non_empty_seed_list_does_not_warn_about_empty_seeds(tmp_path, caplog):
+    art = _sidecar(tmp_path, ["a"], [1.0])
+    with caplog.at_level(logging.WARNING):
+        stamp_map_fields([{"rating_key": "a"}], pier_seed_ids=["a"], artifact_path=art)
+    assert not any("Map seeds" in r.message for r in caplog.records)
+
+
 def test_the_energy_file_is_read_once_per_version(tmp_path, monkeypatch):
     art = _sidecar(tmp_path, ["a", "b"], [1.0, 2.0])
     calls = []
@@ -95,6 +111,24 @@ def test_post_order_validation_records_the_pier_seeds_on_the_report():
         ordered_tracks=[{"rating_key": "a"}, {"rating_key": "b"}], expected_length=2,
         excluded_track_ids=set(), exempt_pier_track_ids={"b", "a"})
     assert gen._last_ds_report["pier_seed_ids"] == ["a", "b"]
+
+
+def test_post_order_validation_with_no_exempt_piers_keeps_the_baseline_seeds():
+    gen = make_synthetic_generator()
+    gen._last_ds_report = {"metrics": {}, "pier_seed_ids": ["a", "b"]}
+    gen._post_order_validate_ds_output(
+        ordered_tracks=[{"rating_key": "a"}, {"rating_key": "b"}], expected_length=2,
+        excluded_track_ids=set(), exempt_pier_track_ids=set())
+    assert gen._last_ds_report["pier_seed_ids"] == ["a", "b"]
+
+
+def test_post_order_validation_replaces_the_baseline_when_it_has_piers():
+    gen = make_synthetic_generator()
+    gen._last_ds_report = {"metrics": {}, "pier_seed_ids": ["a", "b"]}
+    gen._post_order_validate_ds_output(
+        ordered_tracks=[{"rating_key": "a"}, {"rating_key": "c"}], expected_length=2,
+        excluded_track_ids=set(), exempt_pier_track_ids={"c"})
+    assert gen._last_ds_report["pier_seed_ids"] == ["c"]
 
 
 def test_post_order_validation_without_a_report_does_not_crash():

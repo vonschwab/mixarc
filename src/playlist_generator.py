@@ -1469,9 +1469,12 @@ class PlaylistGenerator:
         After DS ordering completes, we validate only; we never filter/drop/reorder.
         """
         # The playlist Map marks seeds from this set. _maybe_generate_ds_playlist records a
-        # baseline; the validating call sites overwrite it with their exempt-pier set.
+        # baseline; the validating call sites overwrite it with their exempt-pier set, but an
+        # empty set never wipes a good baseline.
         if getattr(self, "_last_ds_report", None) is not None:
-            self._last_ds_report["pier_seed_ids"] = anchor_ids_for_report(exempt_pier_track_ids)
+            exempt_ids_for_report = anchor_ids_for_report(exempt_pier_track_ids)
+            if exempt_ids_for_report:
+                self._last_ds_report["pier_seed_ids"] = exempt_ids_for_report
 
         ordered_ids: List[str] = []
         for t in ordered_tracks:
