@@ -64,6 +64,8 @@ function same(a: unknown, b: unknown): boolean {
 const IGNORED = new Set(["seed_epoch", "seed_tracks"]);
 
 /** True when the controls would make the same request the stored playlist was made from. */
+// Known limit: a stored request holds the server's defaults (`model_dump()`), so a playlist stored before
+// the browser began always sending some field compares as "changed" on that field.
 export function sameRequest(current: GenerateRequestBody, stored: Record<string, unknown>): boolean {
   const now = current as unknown as Record<string, unknown>;
   const keys = new Set([...Object.keys(now), ...Object.keys(stored)]);
