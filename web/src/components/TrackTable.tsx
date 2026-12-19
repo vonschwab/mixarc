@@ -28,6 +28,9 @@ export interface TrackTableProps {
   highlight?: { start: number; end: number } | null;
   // A click on a row, with the track's index in the playlist (not its place in a sorted table).
   onRowSelect?: (index: number) => void;
+  // False while the list is folded away (still mounted, but not laid out). Opening it with a range
+  // picked brings that range into view the same way a new pick does. Default: showing.
+  showing?: boolean;
 }
 
 /** The nearest ancestor that scrolls vertically: the list's own box, found without a test id. */
@@ -39,7 +42,7 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
-export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader, highlight, onRowSelect }: TrackTableProps) {
+export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader, highlight, onRowSelect, showing = true }: TrackTableProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const tableRef = useRef<HTMLTableElement>(null);
   const start = highlight?.start ?? null;
@@ -49,9 +52,10 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader,
   // list's scroll box, leave the list alone; otherwise scroll that box so the first one sits
   // directly under the pinned header (a range taller than the box simply starts at the top).
   // Only the box's own scrollTop is set: scrollIntoView would also scroll every scrollable (or
-  // overflow-hidden) ancestor, the page around the list included. Runs only when the range changes.
+  // overflow-hidden) ancestor, the page around the list included. Runs when the range changes and
+  // when the list is opened (a range picked while it was folded away could not be measured then).
   useEffect(() => {
-    if (start === null) return;
+    if (start === null || !showing) return;
     const table = tableRef.current;
     if (!table) return;
     const marked = table.querySelectorAll<HTMLElement>('tbody tr[data-highlighted="true"]');
@@ -66,7 +70,7 @@ export function TrackTable({ tracks, blacklisted, onContextAction, stickyHeader,
     const firstTop = first.getBoundingClientRect().top;
     if (firstTop >= top - 0.5 && last.getBoundingClientRect().bottom <= boxRect.bottom + 0.5) return;
     box.scrollTop += firstTop - top;
-  }, [start, end, stickyHeader]);
+  }, [start, end, stickyHeader, showing]);
 
   const player = usePlayer();
   // Fewer genre chips on the narrow phone column; the rest fold into "+N".

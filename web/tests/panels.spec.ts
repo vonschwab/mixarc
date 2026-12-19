@@ -864,6 +864,34 @@ test("a band or row already on screen leaves the list still; one that is not bri
   expect(await top()).toBe(before);
 });
 
+test("a bridge chosen while Tracks is folded comes into view when Tracks is opened", async ({ page }, testInfo) => {
+  await openSeedsMode(page, {}, SCROLL_30);
+  if ((await page.getByTestId("fold-settings").getAttribute("aria-expanded")) === "true") await page.getByTestId("fold-settings").click();
+  await page.getByTestId("fold-seeds").click();
+  await page.getByTestId("fold-tracks").click();
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "false");
+  const around = await pageScroll(page);
+  // A late bridge, clicked beside its dots (dots sit above the bands and take clicks in the middle).
+  const band = page.getByTestId("map-band").nth(4);
+  await band.click({ position: { x: 12, y: 30 } });
+  await expect(band).toHaveAttribute("aria-pressed", "true");
+  const label = (await band.getAttribute("aria-label"))!;
+  const [, firstTrack] = label.match(/tracks (\d+) to (\d+)/)!.map(Number);
+  // The click does not open Tracks: that fold is the listener's choice.
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "false");
+  await page.getByTestId("fold-tracks").click();
+  await expect(page.getByTestId("fold-tracks")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator('tr[data-highlighted="true"]').first()).toBeVisible();
+  await expect.poll(() => page.getByTestId("tracks-scroll").evaluate((el) => el.scrollTop), { message: "the list moved to the bridge" }).toBeGreaterThan(0);
+  const gap = async () => page.evaluate((index) => {
+    const header = document.querySelector('[data-testid="track-table"] thead th')!.getBoundingClientRect();
+    return document.querySelector(`tr[data-index="${index}"]`)!.getBoundingClientRect().top - header.bottom;
+  }, firstTrack - 1);
+  expect(Math.abs(await gap()), "the bridge's first row is directly under the pinned header").toBeLessThanOrEqual(3);
+  expect(await pageScroll(page), "nothing around the list moved").toEqual(around);
+  await page.screenshot({ path: testInfo.outputPath("map-bridge-chosen-while-folded.png") });
+});
+
 test("a short window where the stack scrolls: choosing a bridge moves only the list, not the stack or the Map", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1024, height: 600 });
   await openSeedsMode(page, {}, MAP_30);

@@ -257,6 +257,24 @@ describe("TrackTable highlight", () => {
       expect(scrollTop()).toBe(7);
     });
 
+    it("waits while the list is folded away, then brings the range into view when it is opened", () => {
+      stubScrollIntoView();
+      const folded = (h: { start: number; end: number } | null, showing: boolean) => (
+        <PlayerProvider>
+          <div data-testid="scroller" style={{ overflowY: "auto" }}>
+            <TrackTable tracks={four()} stickyHeader highlight={h} showing={showing} />
+          </div>
+        </PlayerProvider>
+      );
+      const view = render(folded(null, false));
+      place([0, 140, 300, 360]);
+      view.rerender(folded({ start: 2, end: 3 }, false)); // picked while folded: nothing to measure
+      expect(scrollTop()).toBe(50);
+      view.rerender(folded({ start: 2, end: 3 }, true)); // opened: row 3 ends below the box
+      expect(scrollTop()).toBe(50 + (300 - 130));
+      expect(scrollIntoView()).not.toHaveBeenCalled();
+    });
+
     it("does nothing when no ancestor scrolls", () => {
       stubScrollIntoView();
       const view = render(<PlayerProvider><TrackTable tracks={four()} highlight={null} /></PlayerProvider>);

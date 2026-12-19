@@ -459,6 +459,7 @@ export default function App() {
       blacklisted={blacklisted}
       onContextAction={openMenu}
       stickyHeader={desktop}
+      showing={!desktop || !layout.folded.tracks}
       highlight={desktop ? selectionRange(mapModel, mapSelection) : null}
       onRowSelect={desktop ? (index) => setMapSelection({ kind: "track", index }) : undefined}
     />
